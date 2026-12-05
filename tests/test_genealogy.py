@@ -2,6 +2,11 @@ import tempfile
 import unittest
 from pathlib import Path
 import sqlite3
+import base64
+from io import BytesIO
+import json
+
+from PIL import Image
 
 from genealogy import (
     GenealogyStore,
@@ -9,6 +14,13 @@ from genealogy import (
     format_life_date,
     resolve_graph_genders,
 )
+from graph_routing import graph_routing_dimensions, route_family_connectors
+
+
+def _sample_photo(color=(120, 80, 40)) -> bytes:
+    output = BytesIO()
+    Image.new("RGB", (4, 4), color).save(output, format="JPEG")
+    return output.getvalue()
 
 
 class GraphLayoutTests(unittest.TestCase):
@@ -106,6 +118,262 @@ class GraphLayoutTests(unittest.TestCase):
         self.assertEqual(genders["unknown"], "")
 
 
+class GraphRoutingTests(unittest.TestCase):
+    def test_unroutable_family_paths_fall_back_to_marked_bridges(self):
+        layout = {
+            "parent1": (6, 10),
+            "parent2": (6, 11),
+            "child1": (5, 9),
+            "child2": (5, 14),
+            "parent3": (6, 12),
+            "parent4": (6, 13),
+            "child3": (5, 10),
+        }
+        families = [
+            {
+                "id": "family-a",
+                "partner1Id": "parent1",
+                "partner2Id": "parent2",
+                "children": [{"childId": "child1"}, {"childId": "child2"}],
+            },
+            {
+                "id": "family-b",
+                "partner1Id": "parent3",
+                "partner2Id": "parent4",
+                "children": [{"childId": "child3"}],
+            },
+        ]
+        positions = {
+            person_id: (109 if generation == 6 else 843, 49 + (row - 9) * 154)
+            for person_id, (generation, row) in layout.items()
+        }
+
+        routes = route_family_connectors(
+            layout,
+            families,
+            positions,
+            card_width=218,
+            card_height=98,
+            column_step=734,
+            grid_step=8,
+            clearance=10,
+        )
+
+        self.assertEqual(len(routes), 2)
+        self.assertEqual(
+            sum(len(spoke.bridges) for route in routes for spoke in route.spokes),
+            2,
+        )
+
+    def test_multirow_sibling_family_routes_without_crossings(self):
+        layout = {
+            "father": (4, 6),
+            "mother": (4, 7),
+            "sibling1": (3, 3),
+            "sibling2": (3, 5),
+            "sibling3": (3, 6),
+        }
+        family = {
+            "id": "siblings",
+            "partner1Id": "father",
+            "partner2Id": "mother",
+            "children": [
+                {"childId": "sibling1"},
+                {"childId": "sibling2"},
+                {"childId": "sibling3"},
+            ],
+        }
+        positions = {
+            "father": (109, 1021),
+            "mother": (109, 1175),
+            "sibling1": (843, 559),
+            "sibling2": (843, 867),
+            "sibling3": (843, 1021),
+        }
+
+        routes = route_family_connectors(
+            layout,
+            [family],
+            positions,
+            card_width=218,
+            card_height=98,
+            column_step=734,
+            grid_step=8,
+            clearance=10,
+        )
+
+        segments = [
+            (spoke.person_id, first, second)
+            for route in routes
+            for spoke in route.spokes
+            for first, second in zip(spoke.points, spoke.points[1:])
+        ]
+        self.assertEqual(sum(len(route.spokes) for route in routes), 5)
+        for index, first in enumerate(segments):
+            for second in segments[index + 1:]:
+                if first[0] != second[0]:
+                    self.assertFalse(
+                        _segments_intersect(first[1], first[2], second[1], second[2]),
+                        f"Connectors intersect: {first} and {second}",
+                    )
+
+    def test_three_siblings_share_a_family_without_crossing_connectors(self):
+        people = [{"id": person_id} for person_id in (
+            "root",
+            "father",
+            "mother",
+            "sibling1",
+            "sibling2",
+        )]
+        families = [
+            {
+                "id": "shared-parents",
+                "partner1Id": "father",
+                "partner2Id": "mother",
+                "children": [
+                    {"childId": "root"},
+                    {"childId": "sibling1"},
+                    {"childId": "sibling2"},
+                ],
+            }
+        ]
+        layout = build_graph_layout(people, "root", families)
+        column_step, card_height, row_step = graph_routing_dimensions(layout, families)
+        max_generation = max(generation for generation, _row in layout.values())
+        positions = {
+            person_id: (
+                48 + (max_generation - generation) * column_step + 109,
+                48 + row * row_step + card_height / 2,
+            )
+            for person_id, (generation, row) in layout.items()
+        }
+
+        routes = route_family_connectors(
+            layout,
+            families,
+            positions,
+            card_width=218,
+            card_height=card_height,
+            column_step=column_step,
+            grid_step=8,
+            clearance=10,
+        )
+
+        segments = [
+            (route.family_id, spoke.person_id, first, second)
+            for route in routes
+            for spoke in route.spokes
+            for first, second in zip(spoke.points, spoke.points[1:])
+        ]
+        self.assertEqual(sum(len(route.spokes) for route in routes), 5)
+        for index, first in enumerate(segments):
+            for second in segments[index + 1:]:
+                if first[:2] != second[:2]:
+                    self.assertFalse(
+                        _segments_intersect(first[2], first[3], second[2], second[3]),
+                        f"Connectors intersect: {first} and {second}",
+                    )
+
+    def test_deep_siblings_add_vertical_space_and_route_without_crossings(self):
+        people = [{"id": "root"}]
+        families = []
+        parent_id = "root"
+        for generation in range(10):
+            partner_id = f"partner-{generation}"
+            child_id = f"child-{generation}"
+            people.extend(({"id": partner_id}, {"id": child_id}))
+            children = [{"childId": child_id}]
+            if generation == 9:
+                sibling_ids = [f"deep-sibling-{index}" for index in range(3)]
+                people.extend({"id": sibling_id} for sibling_id in sibling_ids)
+                children.extend({"childId": sibling_id} for sibling_id in sibling_ids)
+            families.append(
+                {
+                    "id": f"family-{generation}",
+                    "partner1Id": parent_id,
+                    "partner2Id": partner_id,
+                    "children": children,
+                }
+            )
+            parent_id = child_id
+
+        layout = build_graph_layout(people, "root", families)
+        column_step, card_height, row_step = graph_routing_dimensions(layout, families)
+        self.assertGreater(row_step, card_height + 24)
+        max_generation = max(generation for generation, _row in layout.values())
+        positions = {
+            person_id: (
+                48 + (max_generation - generation) * column_step + 109,
+                48 + row * row_step + card_height / 2,
+            )
+            for person_id, (generation, row) in layout.items()
+        }
+
+        routes = route_family_connectors(
+            layout,
+            families,
+            positions,
+            card_width=218,
+            card_height=card_height,
+            column_step=column_step,
+            grid_step=8,
+            clearance=10,
+        )
+
+        segments = [
+            (route.family_id, spoke.person_id, first, second)
+            for route in routes
+            for spoke in route.spokes
+            for first, second in zip(spoke.points, spoke.points[1:])
+        ]
+        self.assertEqual(sum(len(route.spokes) for route in routes), 33)
+        for index, first in enumerate(segments):
+            for second in segments[index + 1:]:
+                if first[:2] != second[:2]:
+                    self.assertFalse(
+                        _segments_intersect(first[2], first[3], second[2], second[3]),
+                        f"Connectors intersect: {first} and {second}",
+                    )
+
+
+def _segments_intersect(
+    first_start: tuple[float, float],
+    first_end: tuple[float, float],
+    second_start: tuple[float, float],
+    second_end: tuple[float, float],
+) -> bool:
+    if first_start[0] == first_end[0] and second_start[0] == second_end[0]:
+        return (
+            first_start[0] == second_start[0]
+            and max(min(first_start[1], first_end[1]), min(second_start[1], second_end[1]))
+            <= min(max(first_start[1], first_end[1]), max(second_start[1], second_end[1]))
+        )
+    if first_start[1] == first_end[1] and second_start[1] == second_end[1]:
+        return (
+            first_start[1] == second_start[1]
+            and max(min(first_start[0], first_end[0]), min(second_start[0], second_end[0]))
+            <= min(max(first_start[0], first_end[0]), max(second_start[0], second_end[0]))
+        )
+    vertical_start, vertical_end = (
+        (first_start, first_end)
+        if first_start[0] == first_end[0]
+        else (second_start, second_end)
+    )
+    horizontal_start, horizontal_end = (
+        (second_start, second_end)
+        if first_start[0] == first_end[0]
+        else (first_start, first_end)
+    )
+    return (
+        min(vertical_start[1], vertical_end[1])
+        <= horizontal_start[1]
+        <= max(vertical_start[1], vertical_end[1])
+        and min(horizontal_start[0], horizontal_end[0])
+        <= vertical_start[0]
+        <= max(horizontal_start[0], horizontal_end[0])
+    )
+
+
 class GenealogyStoreTests(unittest.TestCase):
     def setUp(self):
         self.temp_dir = tempfile.TemporaryDirectory()
@@ -132,6 +400,12 @@ class GenealogyStoreTests(unittest.TestCase):
 
         with self.assertRaisesRegex(ValueError, "cyklus"):
             self.store.save_person(father_id, {"fatherId": child_id})
+
+    def test_appearance_mode_persists_and_rejects_unsupported_values(self):
+        self.store.appearance_mode = "Dark"
+        self.assertEqual(self.store.appearance_mode, "Dark")
+        with self.assertRaisesRegex(ValueError, "světlý nebo tmavý"):
+            self.store.appearance_mode = "System"
 
     def test_third_sibling_joins_the_same_family_and_is_linked_to_both_siblings(self):
         first_id = self.store.add_person({"firstName": "Anna"})
@@ -227,6 +501,137 @@ class GenealogyStoreTests(unittest.TestCase):
             self.assertEqual(restored.list_citations()[0]["pageFolio"], "fol. 12")
         finally:
             restored.close()
+
+    def test_photo_is_stored_once_and_backup_can_include_or_omit_images(self):
+        first_id = self.store.add_person({"firstName": "Anna"})
+        second_id = self.store.add_person({"firstName": "Jan"})
+        image_data = _sample_photo()
+        photo_id = self.store.add_photo("rodina.jpg", image_data, "image/jpeg")
+        duplicate_id = self.store.add_photo("kopie.jpg", image_data, "image/jpeg")
+        self.store.set_photo_person(photo_id, first_id, 0.1, 0.2, 0.3, 0.5)
+        self.store.set_photo_person(photo_id, second_id, 0.6, 0.2, 0.8, 0.5)
+
+        self.assertEqual(photo_id, duplicate_id)
+        self.assertEqual(len(self.store.list_photos()), 1)
+        self.assertNotIn("imageData", self.store.list_photos()[0])
+        self.assertEqual(len(self.store.get_photo(photo_id)["people"]), 2)
+        person_photos = self.store.list_person_photos(first_id)
+        self.assertEqual(len(person_photos), 1)
+        self.assertEqual(person_photos[0]["id"], photo_id)
+        self.assertEqual(self.store.get_photo(person_photos[0]["id"])["imageData"], image_data)
+        self.assertEqual(
+            (person_photos[0]["x1"], person_photos[0]["y1"],
+             person_photos[0]["x2"], person_photos[0]["y2"]),
+            (0.1, 0.2, 0.3, 0.5),
+        )
+
+        with_photos = self.store.export_backup()
+        self.assertEqual(len(with_photos["photos"]), 1)
+        self.assertEqual(len(with_photos["photoPeople"]), 2)
+
+        without_photos = self.store.export_backup(include_photos=False)
+        self.assertEqual(without_photos["photos"], [])
+        self.assertEqual(without_photos["photoPeople"], [])
+
+        restored = GenealogyStore(Path(self.temp_dir.name) / "restored.sqlite3")
+        try:
+            restored.import_backup(with_photos)
+            imported = restored.get_photo(photo_id)
+            self.assertEqual(imported["imageData"], image_data)
+            self.assertEqual(len(imported["people"]), 2)
+            restored.import_backup(without_photos)
+            self.assertEqual(restored.list_photos(), [])
+        finally:
+            restored.close()
+
+    def test_legacy_photo_backup_is_normalized_and_invalid_face_boxes_are_rejected(self):
+        person_id = self.store.add_person({"firstName": "Eva"})
+        legacy_photo_bytes = _sample_photo()
+        photo_data = base64.b64encode(legacy_photo_bytes).decode("ascii")
+        self.store.import_backup(
+            {
+                "people": {person_id: {"id": person_id, "firstName": "Eva"}},
+                "photos": [
+                    {
+                        "id": "old-photo",
+                        "title": "Rodinná fotografie",
+                        "dataUrl": f"data:image/jpeg;base64,{photo_data}",
+                        "tags": [{"personId": person_id, "x": 50, "y": 45}],
+                    }
+                ],
+            }
+        )
+
+        photo = self.store.get_photo("old-photo")
+        self.assertEqual(photo["imageData"], legacy_photo_bytes)
+        self.assertEqual(photo["people"][0]["personId"], person_id)
+
+        with self.assertRaisesRegex(ValueError, "Označení osoby"):
+            self.store.import_backup(
+                {
+                    "people": {person_id: {"id": person_id, "firstName": "Eva"}},
+                    "photos": [
+                        {
+                            "id": "invalid-photo",
+                            "mimeType": "image/jpeg",
+                            "imageDataBase64": photo_data,
+                        }
+                    ],
+                    "photoPeople": [
+                        {
+                            "photoId": "invalid-photo",
+                            "personId": person_id,
+                            "x1": 0.8,
+                            "y1": 0.2,
+                            "x2": 0.1,
+                            "y2": 0.6,
+                        }
+                    ],
+                }
+            )
+        self.assertEqual(self.store.get_photo("old-photo")["imageData"], legacy_photo_bytes)
+
+    def test_existing_database_photos_and_avatars_migrate_once(self):
+        person_id = self.store.add_person({"firstName": "Eva"})
+        photo_bytes = _sample_photo()
+        avatar_bytes = _sample_photo((20, 100, 160))
+        encoded_photo = base64.b64encode(photo_bytes).decode("ascii")
+        encoded_avatar = base64.b64encode(avatar_bytes).decode("ascii")
+        legacy_photo_data = f"data:image/jpeg;base64,{encoded_photo[:24]}\n{encoded_photo[24:]}"
+        self.store._set_metadata(
+            "photos",
+            json.dumps(
+                [
+                    {
+                        "id": "legacy-photo",
+                        "title": "Rodinná fotografie",
+                        "dataUrl": legacy_photo_data,
+                        "tags": [{"personId": person_id, "x": 50, "y": 45}],
+                    }
+                ]
+            ),
+        )
+        self.store._set_metadata("photos_normalized", "")
+        self.store.connection.execute(
+            "UPDATE persons SET avatar = ? WHERE id = ?",
+            (f"data:image/jpeg;base64,{encoded_avatar}", person_id),
+        )
+
+        self.store._migrate_legacy_photos()
+        self.store._migrate_legacy_photos()
+
+        self.assertEqual(len(self.store.list_photos()), 2)
+        self.assertEqual(
+            self.store.connection.execute("SELECT COUNT(*) FROM photo_people").fetchone()[0],
+            2,
+        )
+        self.assertEqual(self.store._get_metadata("photos"), "[]")
+        self.assertEqual(
+            self.store.connection.execute(
+                "SELECT avatar FROM persons WHERE id = ?", (person_id,)
+            ).fetchone()[0],
+            None,
+        )
 
     def test_legacy_database_migrates_without_losing_people_or_events(self):
         path = Path(self.temp_dir.name) / "legacy.sqlite3"

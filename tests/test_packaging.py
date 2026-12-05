@@ -9,7 +9,7 @@ import main
 class DatabasePathTests(unittest.TestCase):
     def test_frozen_app_stores_database_next_to_executable(self):
         with tempfile.TemporaryDirectory() as directory:
-            executable = Path(directory) / "Rodokmen.exe"
+            executable = Path(directory) / "RodokmenPlus.exe"
             with (
                 patch.object(main.sys, "frozen", True, create=True),
                 patch.object(main.sys, "executable", str(executable)),

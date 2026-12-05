@@ -16,6 +16,7 @@ from reportlab.pdfbase.ttfonts import TTFont
 from reportlab.pdfgen.canvas import Canvas
 
 from genealogy import build_graph_layout, format_life_date, resolve_graph_genders
+from graph_routing import graph_routing_dimensions, route_family_connectors
 
 
 LINEAGE_COLORS = {
@@ -106,8 +107,11 @@ def export_graph_pdf(
     max_generation = max(position[0] for position in layout.values())
     generation_span = max_generation - min_generation
     max_rows = max(position[1] for position in layout.values()) + 1
-    graph_width = 96 + generation_span * 282 + 218
-    graph_height = 96 + max_rows * 122
+    base_column_step, base_card_height, base_row_step = graph_routing_dimensions(
+        layout, families or []
+    )
+    graph_width = 96 + generation_span * base_column_step + 218
+    graph_height = 96 + max_rows * base_row_step
     page_size = (
         portrait(A0) if graph_width <= graph_height else landscape(A0)
     )
@@ -186,10 +190,20 @@ def export_graph_pdf(
         for person_id, (generation, row) in layout.items():
             generations.setdefault(generation, []).append(person_id)
             positions[person_id] = (
-                48 + (max_generation - generation) * 282 + 218 / 2,
-                48 + row * 122 + 98 / 2,
+                48 + (max_generation - generation) * base_column_step + 218 / 2,
+                48 + row * base_row_step + base_card_height / 2,
             )
 
+        routes = route_family_connectors(
+            layout,
+            families or [],
+            positions,
+            card_width=218,
+            card_height=base_card_height,
+            column_step=base_column_step,
+            grid_step=8,
+            clearance=10,
+        )
         pdf.saveState()
         pdf.setLineCap(1)
         union_codes = {
@@ -199,107 +213,92 @@ def export_graph_pdf(
             "biological": "BIO",
             "unknown": "?",
         }
-        for family in families or []:
-            partner_ids = [
-                partner_id
-                for partner_id in (family["partner1Id"], family["partner2Id"])
-                if partner_id in positions
-            ]
-            child_ids = [
-                item["childId"]
-                for item in family["children"]
-                if item["childId"] in positions
-            ]
-            if not child_ids and len(partner_ids) < 2:
-                continue
-
-            link_gap = 7 * scale
-            union_type = family["unionType"]
+        for route in routes:
+            union_type = route.union_type
             dash = {
                 "partnership": [6 * scale, 3 * scale],
                 "unmarried": [3 * scale, 3 * scale],
-                "biological": [1 * scale, 3 * scale],
                 "unknown": [2 * scale, 3 * scale],
             }.get(union_type)
+            for spoke in route.spokes:
+                pdf.setStrokeColor(
+                    HexColor("#7b858d" if spoke.role == "partner" else "#a5adb4")
+                )
+                pdf.setLineWidth(max(0.55, 1.5 * scale))
+                pdf.setDash(dash if spoke.role == "partner" and dash else [])
+                connector = pdf.beginPath()
+                connector.moveTo(page_x(spoke.points[0][0]), page_y(spoke.points[0][1]))
+                for x, y in spoke.points[1:]:
+                    connector.lineTo(page_x(x), page_y(y))
+                pdf.drawPath(connector, stroke=1, fill=0)
+
+            hub_x, hub_y = route.hub
+            hub_radius = route.hub_radius
+            pdf.setDash([])
             pdf.setStrokeColor(HexColor("#7b858d"))
-            pdf.setLineWidth(max(0.7, 1.4 * scale))
+            pdf.setFillColor(white)
+            pdf.rect(
+                page_x(hub_x - hub_radius),
+                page_y(hub_y + hub_radius),
+                2 * hub_radius * scale,
+                2 * hub_radius * scale,
+                fill=1,
+                stroke=1,
+            )
+            label_size = max(4, 8 * scale)
+            pdf.setFillColor(HexColor("#56616a"))
+            pdf.setFont(font_name, label_size)
+            pdf.drawCentredString(
+                page_x(hub_x),
+                page_y(hub_y) - label_size * 0.35,
+                union_codes.get(union_type, "?"),
+            )
 
-            if len(partner_ids) == 2:
-                first_x, first_y = positions[partner_ids[0]]
-                second_x, second_y = positions[partner_ids[1]]
-                join_x = max(first_x, second_x) + 109 + 14 * scale
-                top_y, bottom_y = sorted((first_y, second_y))
-                connector = pdf.beginPath()
-                for partner_x, partner_y in (
-                    (first_x, first_y),
-                    (second_x, second_y),
-                ):
-                    connector.moveTo(
-                        page_x(partner_x + 109 + link_gap), page_y(partner_y)
-                    )
-                    connector.lineTo(page_x(join_x), page_y(partner_y))
-                connector.moveTo(page_x(join_x), page_y(top_y))
-                connector.lineTo(page_x(join_x), page_y(bottom_y))
-                if dash:
-                    pdf.setDash(dash)
-                pdf.drawPath(connector, stroke=1, fill=0)
+        for route in routes:
+            for spoke in route.spokes:
+                color = HexColor(
+                    "#7b858d" if spoke.role == "partner" else "#a5adb4"
+                )
+                pdf.setStrokeColor(color)
+                pdf.setFillColor(white)
                 pdf.setDash([])
-                if union_type == "marriage":
-                    pdf.line(
-                        page_x(join_x + 3 * scale),
-                        page_y(top_y),
-                        page_x(join_x + 3 * scale),
-                        page_y(bottom_y),
+                pdf.setLineWidth(max(0.55, 1.5 * scale))
+                for bridge in spoke.bridges:
+                    bridge_x, bridge_y = bridge.point
+                    radius = 2.4 * scale
+                    pdf.circle(
+                        page_x(bridge_x),
+                        page_y(bridge_y),
+                        radius,
+                        stroke=0,
+                        fill=1,
                     )
-                center_y = (first_y + second_y) / 2
-                pdf.setFillColor(HexColor("#56616a"))
-                label_size = max(5, 8 * scale)
-                pdf.setFont(font_name, label_size)
-                pdf.drawString(
-                    page_x(join_x + 3 * scale),
-                    page_y(center_y) + label_size * 0.6,
-                    union_codes.get(union_type, "?"),
-                )
-                branch_x = join_x + 34 * scale
-                pdf.line(page_x(join_x), page_y(center_y), page_x(branch_x), page_y(center_y))
-                baseline_y = center_y
-            elif partner_ids:
-                parent_x, baseline_y = positions[partner_ids[0]]
-                branch_x = parent_x + 109 + 24 * scale
-                pdf.line(
-                    page_x(parent_x + 109 + link_gap),
-                    page_y(baseline_y),
-                    page_x(branch_x),
-                    page_y(baseline_y),
-                )
-            else:
-                child_centers = [positions[child_id] for child_id in child_ids]
-                branch_x = (
-                    min(point[0] for point in child_centers)
-                    - 109
-                    - link_gap
-                    - 12 * scale
-                )
-                top_y = min(point[1] for point in child_centers)
-                bottom_y = max(point[1] for point in child_centers)
-                pdf.setDash([2 * scale, 3 * scale])
-                pdf.line(page_x(branch_x), page_y(top_y), page_x(branch_x), page_y(bottom_y))
-                pdf.setDash([])
-                baseline_y = None
-
-            pdf.setStrokeColor(HexColor("#a5adb4"))
-            pdf.setLineWidth(max(0.55, 1.5 * scale))
-            for child_id in child_ids:
-                child_x, child_y = positions[child_id]
-                child_edge = child_x - 109 - link_gap
-                elbow_x = (branch_x + child_edge) / 2
-                start_y = baseline_y if baseline_y is not None else child_y
-                connector = pdf.beginPath()
-                connector.moveTo(page_x(branch_x), page_y(start_y))
-                connector.lineTo(page_x(elbow_x), page_y(start_y))
-                connector.lineTo(page_x(elbow_x), page_y(child_y))
-                connector.lineTo(page_x(child_edge), page_y(child_y))
-                pdf.drawPath(connector, stroke=1, fill=0)
+                    crossing = pdf.beginPath()
+                    if bridge.orientation == "horizontal":
+                        crossing.moveTo(
+                            page_x(bridge_x - radius), page_y(bridge_y)
+                        )
+                        crossing.curveTo(
+                            page_x(bridge_x - radius / 2),
+                            page_y(bridge_y - 2 * radius),
+                            page_x(bridge_x + radius / 2),
+                            page_y(bridge_y - 2 * radius),
+                            page_x(bridge_x + radius),
+                            page_y(bridge_y),
+                        )
+                    else:
+                        crossing.moveTo(
+                            page_x(bridge_x), page_y(bridge_y - radius)
+                        )
+                        crossing.curveTo(
+                            page_x(bridge_x + 2 * radius),
+                            page_y(bridge_y - radius / 2),
+                            page_x(bridge_x + 2 * radius),
+                            page_y(bridge_y + radius / 2),
+                            page_x(bridge_x),
+                            page_y(bridge_y + radius),
+                        )
+                    pdf.drawPath(crossing, stroke=1, fill=0)
 
         generation_names = {
             0: "Gen 0 · Kořen / další větve",
@@ -310,7 +309,9 @@ def export_graph_pdf(
         heading_size = max(5, 11 * scale)
         for generation, person_ids in generations.items():
             person_ids.sort(key=lambda person_id: layout[person_id][1])
-            heading_x = 48 + (max_generation - generation) * 282 + 109
+            heading_x = (
+                48 + (max_generation - generation) * base_column_step + 109
+            )
             pdf.setFillColor(HexColor("#68717a"))
             pdf.setFont(font_name, heading_size)
             pdf.drawCentredString(
@@ -323,7 +324,7 @@ def export_graph_pdf(
                 person = people_by_id[person_id]
                 center_x, center_y = positions[person_id]
                 left = center_x - 109
-                bottom = center_y - 49
+                bottom = center_y - base_card_height / 2
                 lineage_color = LINEAGE_COLORS.get(
                     person.get("lineage"), "#89939c"
                 )
@@ -338,9 +339,9 @@ def export_graph_pdf(
                 pdf.setLineWidth(max(0.7, (2 if person_id == root_id else 1.4) * scale))
                 pdf.roundRect(
                     page_x(left),
-                    page_y(bottom + 98),
+                    page_y(bottom + base_card_height),
                     218 * scale,
-                    98 * scale,
+                    base_card_height * scale,
                     5 * scale,
                     fill=1,
                     stroke=1,

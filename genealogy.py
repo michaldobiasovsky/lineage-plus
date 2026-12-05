@@ -3,6 +3,10 @@
 from __future__ import annotations
 
 import json
+import base64
+import hashlib
+from io import BytesIO
+import math
 import sqlite3
 import uuid
 from collections import defaultdict, deque
@@ -231,8 +235,9 @@ class GenealogyStore:
                 self.connection.execute("DELETE FROM legacy_people")
                 self.connection.execute("DROP TABLE IF EXISTS sibling_links")
                 self.connection.execute("DROP TABLE legacy_people")
+            self._migrate_legacy_photos()
             self.connection.execute(
-                "INSERT INTO metadata(key, value) VALUES ('schema_version', '1') "
+                "INSERT INTO metadata(key, value) VALUES ('schema_version', '2') "
                 "ON CONFLICT(key) DO UPDATE SET value = excluded.value"
             )
 
@@ -318,9 +323,33 @@ class GenealogyStore:
                 media_url TEXT NOT NULL DEFAULT ''
             )
             """,
+            """
+            CREATE TABLE IF NOT EXISTS photos (
+                id TEXT PRIMARY KEY,
+                filename TEXT NOT NULL,
+                mime_type TEXT NOT NULL,
+                sha256 TEXT NOT NULL UNIQUE,
+                image_data BLOB NOT NULL,
+                title TEXT NOT NULL DEFAULT '',
+                year TEXT NOT NULL DEFAULT '',
+                description TEXT NOT NULL DEFAULT ''
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS photo_people (
+                photo_id TEXT NOT NULL REFERENCES photos(id) ON DELETE CASCADE,
+                person_id TEXT NOT NULL REFERENCES persons(id) ON DELETE CASCADE,
+                x1 REAL NOT NULL CHECK (x1 >= 0 AND x1 < x2 AND x2 <= 1),
+                y1 REAL NOT NULL CHECK (y1 >= 0 AND y1 < y2 AND y2 <= 1),
+                x2 REAL NOT NULL CHECK (x2 <= 1),
+                y2 REAL NOT NULL CHECK (y2 <= 1),
+                PRIMARY KEY (photo_id, person_id)
+            )
+            """,
             "CREATE INDEX IF NOT EXISTS idx_family_children_child ON family_children(child_id)",
             "CREATE INDEX IF NOT EXISTS idx_events_person ON events(person_id)",
             "CREATE INDEX IF NOT EXISTS idx_events_family ON events(family_id)",
+            "CREATE INDEX IF NOT EXISTS idx_photo_people_person ON photo_people(person_id)",
         )
         for statement in statements:
             self.connection.execute(statement)
@@ -335,6 +364,87 @@ class GenealogyStore:
         self.connection.execute(
             "INSERT OR IGNORE INTO metadata(key, value) VALUES ('photos', '[]')"
         )
+        self.connection.execute(
+            "INSERT OR IGNORE INTO metadata(key, value) VALUES ('appearance_mode', 'Light')"
+        )
+
+    @staticmethod
+    def _decode_image_data_url(data_url: str) -> tuple[str, bytes]:
+        header, separator, payload = data_url.partition(",")
+        if not separator or not header.startswith("data:image/") or ";base64" not in header:
+            raise ValueError("Fotografie v záloze nemá platný obrazový formát.")
+        mime_type = header[5:].split(";", 1)[0].strip().lower()
+        try:
+            image_data = base64.b64decode("".join(payload.split()), validate=True)
+        except ValueError as error:
+            raise ValueError("Fotografie v záloze obsahuje neplatná obrazová data.") from error
+        if not image_data:
+            raise ValueError("Fotografie v záloze je prázdná.")
+        return mime_type, image_data
+
+    def _migrate_legacy_photos(self) -> None:
+        if self._get_metadata("photos_normalized") == "1":
+            return
+
+        legacy_photos = json.loads(self._get_metadata("photos") or "[]")
+        if not isinstance(legacy_photos, list):
+            raise ValueError("Archiv fotografií v databázi nemá platný formát.")
+
+        with self.connection:
+            for photo in legacy_photos:
+                if not isinstance(photo, dict) or not photo.get("dataUrl"):
+                    continue
+                mime_type, image_data = self._decode_image_data_url(str(photo["dataUrl"]))
+                photo_id = self.add_photo(
+                    str(photo.get("title") or photo.get("id") or "Fotografie"),
+                    image_data,
+                    mime_type,
+                    title=str(photo.get("title") or ""),
+                    year=str(photo.get("year") or ""),
+                    description=str(photo.get("description") or ""),
+                    photo_id=str(photo.get("id") or uuid.uuid4()),
+                )
+                for tag in photo.get("tags", []):
+                    if not isinstance(tag, dict):
+                        continue
+                    person_id = str(tag.get("personId") or "")
+                    if not self.connection.execute(
+                        "SELECT 1 FROM persons WHERE id = ?", (person_id,)
+                    ).fetchone():
+                        continue
+                    x = float(tag.get("x", 50))
+                    y = float(tag.get("y", 50))
+                    if x > 1 or y > 1:
+                        x, y = x / 100, y / 100
+                    half_width, half_height = 0.03, 0.04
+                    x1 = max(0.0, min(1.0 - 2 * half_width, x - half_width))
+                    y1 = max(0.0, min(1.0 - 2 * half_height, y - half_height))
+                    self.set_photo_person(
+                        photo_id, person_id, x1, y1, x1 + 2 * half_width, y1 + 2 * half_height
+                    )
+
+            avatar_rows = self.connection.execute(
+                "SELECT id, avatar FROM persons WHERE avatar LIKE 'data:image/%'"
+            ).fetchall()
+            for row in avatar_rows:
+                mime_type, image_data = self._decode_image_data_url(row["avatar"])
+                photo_id = self.add_photo(
+                    f"Fotografie osoby {row['id']}",
+                    image_data,
+                    mime_type,
+                    title="Fotografie osoby",
+                )
+                if not self.connection.execute(
+                    "SELECT 1 FROM photo_people WHERE photo_id = ? AND person_id = ?",
+                    (photo_id, row["id"]),
+                ).fetchone():
+                    self.set_photo_person(photo_id, row["id"], 0, 0, 1, 1)
+
+            self.connection.execute(
+                "UPDATE persons SET avatar = NULL WHERE avatar LIKE 'data:image/%'"
+            )
+            self._set_metadata("photos", "[]")
+            self._set_metadata("photos_normalized", "1")
 
     def _migrate_legacy_people(self) -> None:
         legacy_people = [
@@ -440,6 +550,228 @@ class GenealogyStore:
                 "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
                 (key, value),
             )
+
+    @property
+    def appearance_mode(self) -> str:
+        mode = self._get_metadata("appearance_mode")
+        return mode if mode in ("Light", "Dark") else "Light"
+
+    @appearance_mode.setter
+    def appearance_mode(self, mode: str) -> None:
+        if mode not in ("Light", "Dark"):
+            raise ValueError("Vzhled musí být světlý nebo tmavý.")
+        self._set_metadata("appearance_mode", mode)
+
+    def add_photo(
+        self,
+        filename: str,
+        image_data: bytes,
+        mime_type: str,
+        *,
+        title: str = "",
+        year: str = "",
+        description: str = "",
+        photo_id: str | None = None,
+    ) -> str:
+        if not image_data:
+            raise ValueError("Fotografie je prázdná.")
+        if not mime_type.startswith("image/"):
+            raise ValueError("Soubor není rozpoznán jako fotografie.")
+        self._validate_image_data(image_data)
+        digest = hashlib.sha256(image_data).hexdigest()
+        existing = self.connection.execute(
+            "SELECT id FROM photos WHERE sha256 = ?", (digest,)
+        ).fetchone()
+        if existing:
+            return str(existing["id"])
+        photo_id = photo_id or str(uuid.uuid4())
+        with self.connection:
+            self.connection.execute(
+                """
+                INSERT INTO photos (
+                    id, filename, mime_type, sha256, image_data, title, year, description
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(sha256) DO NOTHING
+                """,
+                (
+                    photo_id,
+                    Path(filename).name or "fotografie",
+                    mime_type,
+                    digest,
+                    sqlite3.Binary(image_data),
+                    title,
+                    year,
+                    description,
+                ),
+            )
+        row = self.connection.execute(
+            "SELECT id FROM photos WHERE sha256 = ?", (digest,)
+        ).fetchone()
+        if row is None:
+            raise sqlite3.IntegrityError("Fotografii se nepodařilo uložit.")
+        return str(row["id"])
+
+    @staticmethod
+    def _validate_image_data(image_data: bytes) -> None:
+        from PIL import Image, UnidentifiedImageError
+
+        try:
+            with Image.open(BytesIO(image_data)) as image:
+                image.verify()
+        except (OSError, UnidentifiedImageError, ValueError) as error:
+            raise ValueError("Obrazová data fotografie jsou poškozená nebo neplatná.") from error
+
+    def list_photos(self) -> list[dict[str, Any]]:
+        rows = self.connection.execute(
+            """
+            SELECT id, filename, mime_type, title, year, description
+            FROM photos ORDER BY title COLLATE NOCASE, filename COLLATE NOCASE, id
+            """
+        ).fetchall()
+        photos: list[dict[str, Any]] = []
+        for row in rows:
+            people = self.connection.execute(
+                """
+                SELECT pp.person_id AS personId, pp.x1, pp.y1, pp.x2, pp.y2,
+                       p.given_name, p.current_surname
+                FROM photo_people pp JOIN persons p ON p.id = pp.person_id
+                WHERE pp.photo_id = ?
+                ORDER BY p.current_surname COLLATE NOCASE, p.given_name COLLATE NOCASE
+                """,
+                (row["id"],),
+            ).fetchall()
+            photo = {
+                "id": row["id"],
+                "filename": row["filename"],
+                "mimeType": row["mime_type"],
+                "title": row["title"],
+                "year": row["year"],
+                "description": row["description"],
+                "people": [
+                    {
+                        "personId": person["personId"],
+                        "personName": " ".join(
+                            value
+                            for value in (person["given_name"], person["current_surname"])
+                            if value
+                        )
+                        or "Nová osoba",
+                        "x1": person["x1"],
+                        "y1": person["y1"],
+                        "x2": person["x2"],
+                        "y2": person["y2"],
+                    }
+                    for person in people
+                ],
+            }
+            photos.append(photo)
+        return photos
+
+    def list_person_photos(self, person_id: str) -> list[dict[str, Any]]:
+        rows = self.connection.execute(
+            """
+            SELECT ph.id, ph.filename, ph.mime_type,
+                   ph.title, ph.year, ph.description,
+                   pp.x1, pp.y1, pp.x2, pp.y2
+            FROM photos ph
+            JOIN photo_people pp ON pp.photo_id = ph.id
+            WHERE pp.person_id = ?
+            ORDER BY ph.title COLLATE NOCASE, ph.filename COLLATE NOCASE, ph.id
+            """,
+            (person_id,),
+        ).fetchall()
+        return [
+            {
+                "id": row["id"],
+                "filename": row["filename"],
+                "mimeType": row["mime_type"],
+                "title": row["title"],
+                "year": row["year"],
+                "description": row["description"],
+                "x1": row["x1"],
+                "y1": row["y1"],
+                "x2": row["x2"],
+                "y2": row["y2"],
+            }
+            for row in rows
+        ]
+
+    def get_photo(self, photo_id: str) -> dict[str, Any] | None:
+        row = self.connection.execute(
+            """
+            SELECT id, filename, mime_type, image_data, title, year, description
+            FROM photos WHERE id = ?
+            """,
+            (photo_id,),
+        ).fetchone()
+        if row is None:
+            return None
+        photo = {
+            "id": row["id"],
+            "filename": row["filename"],
+            "mimeType": row["mime_type"],
+            "imageData": bytes(row["image_data"]),
+            "title": row["title"],
+            "year": row["year"],
+            "description": row["description"],
+        }
+        photo["people"] = [
+            {
+                "personId": item["person_id"],
+                "x1": item["x1"],
+                "y1": item["y1"],
+                "x2": item["x2"],
+                "y2": item["y2"],
+            }
+            for item in self.connection.execute(
+                "SELECT person_id, x1, y1, x2, y2 FROM photo_people WHERE photo_id = ?",
+                (photo_id,),
+            )
+        ]
+        return photo
+
+    def set_photo_person(
+        self,
+        photo_id: str,
+        person_id: str,
+        x1: float,
+        y1: float,
+        x2: float,
+        y2: float,
+    ) -> None:
+        try:
+            coordinates = tuple(float(value) for value in (x1, y1, x2, y2))
+        except (TypeError, ValueError) as error:
+            raise ValueError("Oblast osoby na fotografii nemá platné souřadnice.") from error
+        x1, y1, x2, y2 = coordinates
+        if (
+            not all(math.isfinite(value) for value in coordinates)
+            or not (0 <= x1 < x2 <= 1)
+            or not (0 <= y1 < y2 <= 1)
+        ):
+            raise ValueError("Oblast osoby musí být uvnitř fotografie a mít nenulovou velikost.")
+        with self.connection:
+            self.connection.execute(
+                """
+                INSERT INTO photo_people(photo_id, person_id, x1, y1, x2, y2)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(photo_id, person_id) DO UPDATE SET
+                    x1 = excluded.x1, y1 = excluded.y1,
+                    x2 = excluded.x2, y2 = excluded.y2
+                """,
+                (photo_id, person_id, x1, y1, x2, y2),
+            )
+
+    def remove_photo_person(self, photo_id: str, person_id: str) -> None:
+        with self.connection:
+            self.connection.execute(
+                "DELETE FROM photo_people WHERE photo_id = ? AND person_id = ?",
+                (photo_id, person_id),
+            )
+
+    def delete_photo(self, photo_id: str) -> None:
+        with self.connection:
+            self.connection.execute("DELETE FROM photos WHERE id = ?", (photo_id,))
 
     def count(self) -> int:
         return int(self.connection.execute("SELECT COUNT(*) FROM persons").fetchone()[0])
@@ -1446,9 +1778,46 @@ class GenealogyStore:
         with self.connection:
             self.connection.execute("DELETE FROM citations WHERE id = ?", (citation_id,))
 
-    def export_backup(self) -> dict[str, Any]:
+    def export_backup(self, include_photos: bool = True) -> dict[str, Any]:
         people = self.list_people()
-        photos = json.loads(self._get_metadata("photos") or "[]")
+        for person in people:
+            person["avatar"] = ""
+        photos: list[dict[str, Any]] = []
+        photo_people: list[dict[str, Any]] = []
+        if include_photos:
+            for photo in self.connection.execute(
+                """
+                SELECT id, filename, mime_type, image_data, title, year, description
+                FROM photos ORDER BY id
+                """
+            ):
+                photos.append(
+                    {
+                        "id": photo["id"],
+                        "filename": photo["filename"],
+                        "mimeType": photo["mime_type"],
+                        "title": photo["title"],
+                        "year": photo["year"],
+                        "description": photo["description"],
+                        "imageDataBase64": base64.b64encode(photo["image_data"]).decode("ascii"),
+                    }
+                )
+            photo_people = [
+                {
+                    "photoId": row["photo_id"],
+                    "personId": row["person_id"],
+                    "x1": row["x1"],
+                    "y1": row["y1"],
+                    "x2": row["x2"],
+                    "y2": row["y2"],
+                }
+                for row in self.connection.execute(
+                    """
+                    SELECT photo_id, person_id, x1, y1, x2, y2
+                    FROM photo_people ORDER BY photo_id, person_id
+                    """
+                )
+            ]
         return {
             "title": self.title,
             "rootId": self.root_id,
@@ -1467,6 +1836,7 @@ class GenealogyStore:
             "collapsedDescendantIds": [],
             "expandedSiblingForIds": [],
             "photos": photos,
+            "photoPeople": photo_people,
         }
 
     @staticmethod
@@ -1547,6 +1917,159 @@ class GenealogyStore:
             for child in family["children"]
         ]
 
+    @staticmethod
+    def _validate_backup_photos(
+        raw_photos: Any,
+        raw_photo_people: Any,
+        people: dict[str, dict[str, Any]],
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        if not isinstance(raw_photos, list) or not isinstance(raw_photo_people, list):
+            raise ValueError("Seznam fotografií v záloze nemá platný formát.")
+
+        photos: list[dict[str, Any]] = []
+        photo_id_map: dict[str, str] = {}
+        photo_ids: set[str] = set()
+        digest_to_id: dict[str, str] = {}
+        for raw in raw_photos:
+            if not isinstance(raw, dict):
+                raise ValueError("Záloha obsahuje neplatný záznam fotografie.")
+            source_id = str(raw.get("id") or "")
+            if not source_id:
+                raise ValueError("Fotografie v záloze nemá identifikátor.")
+            if source_id in photo_id_map:
+                raise ValueError("Záloha obsahuje duplicitní identifikátor fotografie.")
+            if raw.get("dataUrl"):
+                mime_type, image_data = GenealogyStore._decode_image_data_url(
+                    str(raw["dataUrl"])
+                )
+            else:
+                mime_type = str(raw.get("mimeType") or "").lower()
+                encoded = raw.get("imageDataBase64")
+                if not isinstance(encoded, str):
+                    raise ValueError("Fotografie v záloze neobsahuje obrazová data.")
+                try:
+                    image_data = base64.b64decode(encoded, validate=True)
+                except ValueError as error:
+                    raise ValueError("Fotografie v záloze obsahuje neplatná obrazová data.") from error
+                if not mime_type.startswith("image/") or not image_data:
+                    raise ValueError("Fotografie v záloze nemá platný obrazový formát.")
+            GenealogyStore._validate_image_data(image_data)
+            digest = hashlib.sha256(image_data).hexdigest()
+            photo_id = digest_to_id.get(digest)
+            if photo_id is None:
+                photo_id = source_id
+                if photo_id in photo_ids:
+                    raise ValueError("Záloha obsahuje duplicitní identifikátor fotografie.")
+                photo_ids.add(photo_id)
+                digest_to_id[digest] = photo_id
+                photos.append(
+                    {
+                        "id": photo_id,
+                        "filename": str(raw.get("filename") or raw.get("title") or "fotografie"),
+                        "mimeType": mime_type,
+                        "imageData": image_data,
+                        "sha256": digest,
+                        "title": str(raw.get("title") or ""),
+                        "year": str(raw.get("year") or ""),
+                        "description": str(raw.get("description") or ""),
+                    }
+                )
+            photo_id_map[source_id] = photo_id
+
+        links: list[dict[str, Any]] = []
+        link_keys: set[tuple[str, str]] = set()
+
+        def append_link(
+            photo_id: str,
+            person_id: str,
+            x1: Any,
+            y1: Any,
+            x2: Any,
+            y2: Any,
+        ) -> None:
+            try:
+                coords = tuple(float(value) for value in (x1, y1, x2, y2))
+            except (TypeError, ValueError) as error:
+                raise ValueError("Označení osoby na fotografii má neplatné souřadnice.") from error
+            x1_value, y1_value, x2_value, y2_value = coords
+            if (
+                photo_id not in photo_ids
+                or person_id not in people
+                or not all(math.isfinite(value) for value in coords)
+                or not (0 <= x1_value < x2_value <= 1)
+                or not (0 <= y1_value < y2_value <= 1)
+            ):
+                raise ValueError("Označení osoby na fotografii odkazuje na neplatná data.")
+            key = (photo_id, person_id)
+            if key in link_keys:
+                return
+            link_keys.add(key)
+            links.append(
+                {
+                    "photoId": photo_id,
+                    "personId": person_id,
+                    "x1": x1_value,
+                    "y1": y1_value,
+                    "x2": x2_value,
+                    "y2": y2_value,
+                }
+            )
+
+        for raw_photo in raw_photos:
+            if not isinstance(raw_photo, dict):
+                continue
+            photo_id = photo_id_map[str(raw_photo.get("id") or "")]
+            tags = raw_photo.get("tags", [])
+            if tags is None:
+                tags = []
+            if not isinstance(tags, list):
+                raise ValueError("Označení osob v záloze nemá platný formát.")
+            for tag in tags:
+                if not isinstance(tag, dict):
+                    raise ValueError("Záloha obsahuje neplatné označení osoby na fotografii.")
+                try:
+                    x = float(tag.get("x", 50))
+                    y = float(tag.get("y", 50))
+                except (TypeError, ValueError) as error:
+                    raise ValueError(
+                        "Označení osoby na fotografii má neplatnou polohu."
+                    ) from error
+                if x > 1 or y > 1:
+                    x, y = x / 100, y / 100
+                if (
+                    not math.isfinite(x)
+                    or not math.isfinite(y)
+                    or not (0 <= x <= 1)
+                    or not (0 <= y <= 1)
+                ):
+                    raise ValueError("Označení osoby na fotografii má neplatnou polohu.")
+                half_width, half_height = 0.03, 0.04
+                x1 = max(0.0, min(1.0 - 2 * half_width, x - half_width))
+                y1 = max(0.0, min(1.0 - 2 * half_height, y - half_height))
+                append_link(
+                    photo_id,
+                    str(tag.get("personId") or ""),
+                    x1,
+                    y1,
+                    x1 + 2 * half_width,
+                    y1 + 2 * half_height,
+                )
+
+        for raw in raw_photo_people:
+            if not isinstance(raw, dict):
+                raise ValueError("Záloha obsahuje neplatnou vazbu osoby na fotografii.")
+            source_photo_id = str(raw.get("photoId") or "")
+            photo_id = photo_id_map.get(source_photo_id)
+            append_link(
+                photo_id or "",
+                str(raw.get("personId") or ""),
+                raw.get("x1"),
+                raw.get("y1"),
+                raw.get("x2"),
+                raw.get("y2"),
+            )
+        return photos, links
+
     def import_backup(self, data: Any) -> None:
         if not isinstance(data, dict) or not isinstance(data.get("people"), dict):
             raise ValueError("Soubor neobsahuje platný seznam osob.")
@@ -1579,9 +2102,38 @@ class GenealogyStore:
             if any(sibling_id not in incoming for sibling_id in person["siblingIds"]):
                 raise ValueError("Záloha odkazuje na neexistujícího sourozence.")
 
-        photos = data.get("photos", [])
-        if not isinstance(photos, list):
+        raw_photos = data.get("photos", [])
+        raw_photo_people = data.get("photoPeople", [])
+        if not isinstance(raw_photos, list) or not isinstance(raw_photo_people, list):
             raise ValueError("Archiv fotografií v záloze nemá platný formát.")
+        raw_photos = list(raw_photos)
+        raw_photo_people = list(raw_photo_people)
+        for person_id, person in incoming.items():
+            avatar = person.get("avatar") or ""
+            if isinstance(avatar, str) and avatar.startswith("data:image/"):
+                avatar_id = str(uuid.uuid4())
+                raw_photos.append(
+                    {
+                        "id": avatar_id,
+                        "filename": f"{person_id}-fotografie",
+                        "title": "Fotografie osoby",
+                        "dataUrl": avatar,
+                    }
+                )
+                raw_photo_people.append(
+                    {
+                        "photoId": avatar_id,
+                        "personId": person_id,
+                        "x1": 0,
+                        "y1": 0,
+                        "x2": 1,
+                        "y2": 1,
+                    }
+                )
+            person["avatar"] = ""
+        photos, photo_people = self._validate_backup_photos(
+            raw_photos, raw_photo_people, incoming
+        )
 
         normalized_families = data.get("families")
         normalized_children = data.get("familyChildren")
@@ -1619,8 +2171,42 @@ class GenealogyStore:
             self.connection.execute("DELETE FROM sources")
             self.connection.execute("DELETE FROM places")
             self.connection.execute("DELETE FROM persons")
+            self.connection.execute("DELETE FROM photos")
             for person_id, person in incoming.items():
                 self._insert_person(person_id, person)
+            for photo in photos:
+                self.connection.execute(
+                    """
+                    INSERT INTO photos (
+                        id, filename, mime_type, sha256, image_data, title, year, description
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        photo["id"],
+                        photo["filename"],
+                        photo["mimeType"],
+                        photo["sha256"],
+                        sqlite3.Binary(photo["imageData"]),
+                        photo["title"],
+                        photo["year"],
+                        photo["description"],
+                    ),
+                )
+            for photo_person in photo_people:
+                self.connection.execute(
+                    """
+                    INSERT INTO photo_people(photo_id, person_id, x1, y1, x2, y2)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        photo_person["photoId"],
+                        photo_person["personId"],
+                        photo_person["x1"],
+                        photo_person["y1"],
+                        photo_person["x2"],
+                        photo_person["y2"],
+                    ),
+                )
             for family in families:
                 self._create_family_row(
                     family["partner1Id"],
@@ -1690,8 +2276,9 @@ class GenealogyStore:
             )
             self.connection.execute(
                 "UPDATE metadata SET value = ? WHERE key = 'photos'",
-                (json.dumps(photos, ensure_ascii=False),),
+                ("[]",),
             )
+            self._set_metadata("photos_normalized", "1")
 
     @staticmethod
     def _validate_normalized_relationships(

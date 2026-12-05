@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 import json
+from io import BytesIO
+from math import ceil
 from pathlib import Path
+import re
 import sqlite3
 import sys
 import tkinter as tk
@@ -18,11 +22,17 @@ from genealogy import (
     format_life_date,
     resolve_graph_genders,
 )
+from graph_routing import graph_routing_dimensions, route_family_connectors
 from pdf_export import export_graph_pdf
 
 
-APP_TITLE = "Rodokmen"
+APP_TITLE = "Rodokmen+"
 NO_PERSON = "— neuvedeno —"
+
+
+def _resource_path(relative_path: str) -> Path:
+    bundle_root = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
+    return bundle_root / relative_path
 
 
 def _database_path() -> Path:
@@ -34,15 +44,218 @@ def _database_path() -> Path:
 DATABASE_PATH = _database_path()
 
 
+def _person_matches_search(
+    person: dict[str, Any], query: str, display_name: str
+) -> bool:
+    searchable = " ".join(
+        [display_name]
+        + [
+            str(person.get(field) or "")
+            for field in ("firstName", "lastName", "maidenName", "birth")
+        ]
+    ).casefold()
+    return query.casefold() in searchable
+
+
+def _theme_color(component: str, setting: str, dark: bool) -> str:
+    color = ctk.ThemeManager.theme[component][setting]
+    return color[1 if dark else 0] if isinstance(color, (list, tuple)) else color
+
+
+class PersonPicker(ctk.CTkFrame):
+    def __init__(
+        self,
+        parent: tk.Misc,
+        app: "GenealogyApp",
+        people: list[dict[str, Any]],
+        *,
+        selected_id: str | None = None,
+        allow_empty: bool = True,
+        title: str = "Vybrat osobu",
+    ):
+        super().__init__(parent, fg_color="transparent")
+        self.app = app
+        self.people = people
+        self.selected_id = selected_id
+        self.allow_empty = allow_empty
+        self.title = title
+        self.grid_columnconfigure(0, weight=1)
+        self.button = ctk.CTkButton(
+            self,
+            text=self._button_text(),
+            anchor="w",
+            command=self._open_popup,
+        )
+        self.button.grid(row=0, column=0, sticky="ew")
+
+    @staticmethod
+    def _birth_year(value: Any) -> str:
+        match = re.search(r"(?<!\d)\d{3,4}(?!\d)", str(value or ""))
+        return match.group(0) if match else ""
+
+    def _person_caption(self, person: dict[str, Any]) -> str:
+        name = self.app._display_name(person)
+        year = self._birth_year(person.get("birth"))
+        return f"{name} — {year or 'rok narození neuveden'}"
+
+    def _button_text(self) -> str:
+        person = next(
+            (item for item in self.people if item["id"] == self.selected_id), None
+        )
+        if person is not None:
+            return self._person_caption(person)
+        return NO_PERSON if self.allow_empty else "Vybrat osobu…"
+
+    def get(self) -> str:
+        person = next(
+            (item for item in self.people if item["id"] == self.selected_id), None
+        )
+        return (
+            f'{person["id"]} | {self.app._display_name(person)}'
+            if person is not None
+            else NO_PERSON
+        )
+
+    def set(self, choice: str | None) -> None:
+        if not choice or choice == NO_PERSON:
+            self.selected_id = None
+        else:
+            person_id = choice.split(" | ", 1)[0]
+            self.selected_id = next(
+                (person["id"] for person in self.people if person["id"] == person_id),
+                None,
+            )
+        self.button.configure(text=self._button_text())
+
+    def set_people(self, people: list[dict[str, Any]]) -> None:
+        self.people = people
+        if self.selected_id not in {person["id"] for person in people}:
+            self.selected_id = None
+        self.button.configure(text=self._button_text())
+
+    def _open_popup(self) -> None:
+        owner = self.winfo_toplevel()
+        popup = ctk.CTkToplevel(owner)
+        popup.title(self.title)
+        popup.geometry("520x540")
+        popup.minsize(400, 360)
+        popup.transient(owner)
+        popup.grab_set()
+        popup.grid_columnconfigure(0, weight=1)
+        popup.grid_rowconfigure(1, weight=1)
+
+        search_value = ctk.StringVar()
+        search = ctk.CTkEntry(
+            popup,
+            placeholder_text="Hledat podle jména nebo roku narození…",
+            textvariable=search_value,
+        )
+        search.grid(row=0, column=0, padx=16, pady=(16, 8), sticky="ew")
+
+        list_panel = ctk.CTkFrame(popup, fg_color="transparent")
+        list_panel.grid(row=1, column=0, padx=16, pady=4, sticky="nsew")
+        list_panel.grid_columnconfigure(0, weight=1)
+        list_panel.grid_rowconfigure(0, weight=1)
+        dark = ctk.get_appearance_mode() == "Dark"
+        people_list = tk.Listbox(
+            list_panel,
+            activestyle="none",
+            borderwidth=0,
+            highlightthickness=0,
+            background="#24272b" if dark else "#ffffff",
+            foreground="#f2f2f2" if dark else "#20252a",
+            selectbackground="#435e76" if dark else "#c9d8e5",
+            selectforeground="#ffffff",
+        )
+        people_list.grid(row=0, column=0, sticky="nsew")
+        scrollbar = ctk.CTkScrollbar(
+            list_panel, orientation="vertical", command=people_list.yview
+        )
+        scrollbar.grid(row=0, column=1, sticky="ns")
+        people_list.configure(yscrollcommand=scrollbar.set)
+
+        filtered_people: list[dict[str, Any] | None] = []
+        actions = ctk.CTkFrame(popup, fg_color="transparent")
+        actions.grid(row=2, column=0, padx=16, pady=(8, 16), sticky="e")
+        choose_button = ctk.CTkButton(actions, text="Vybrat", state="disabled")
+        choose_button.grid(row=0, column=0, padx=(0, 8))
+        cancel_button = ctk.CTkButton(
+            actions,
+            text="Zrušit",
+            fg_color="transparent",
+            border_width=1,
+            text_color=("gray10", "gray90"),
+            command=popup.destroy,
+        )
+        cancel_button.grid(row=0, column=1)
+
+        def refresh_results(_event: tk.Event | None = None) -> None:
+            query = search.get().strip().casefold()
+            filtered_people.clear()
+            people_list.delete(0, tk.END)
+            if self.allow_empty and (not query or query in NO_PERSON.casefold()):
+                filtered_people.append(None)
+                people_list.insert(tk.END, NO_PERSON)
+            for person in self.people:
+                if query and not _person_matches_search(
+                    person, query, self.app._display_name(person)
+                ):
+                    continue
+                filtered_people.append(person)
+                people_list.insert(tk.END, self._person_caption(person))
+            if not filtered_people:
+                people_list.insert(tk.END, "Nic nenalezeno")
+                choose_button.configure(state="disabled")
+                return
+            selected_index = next(
+                (
+                    index
+                    for index, person in enumerate(filtered_people)
+                    if person is not None and person["id"] == self.selected_id
+                ),
+                0,
+            )
+            people_list.selection_set(selected_index)
+            people_list.activate(selected_index)
+            choose_button.configure(state="normal")
+
+        def choose_selected(_event: tk.Event | None = None) -> None:
+            selection = people_list.curselection()
+            if not selection or selection[0] >= len(filtered_people):
+                return
+            person = filtered_people[selection[0]]
+            if person is None and not self.allow_empty:
+                return
+            self.selected_id = person["id"] if person else None
+            self.button.configure(text=self._button_text())
+            popup.destroy()
+
+        search_value.trace_add("write", lambda *_args: refresh_results())
+        people_list.bind(
+            "<<ListboxSelect>>", lambda _event: choose_button.configure(state="normal")
+        )
+        people_list.bind("<Double-Button-1>", choose_selected)
+        popup.bind("<Return>", choose_selected)
+        popup.bind("<Escape>", lambda _event: popup.destroy())
+        choose_button.configure(command=choose_selected)
+        refresh_results()
+        search.focus_set()
+
+
 class GenealogyApp(ctk.CTk):
     def __init__(self) -> None:
         super().__init__()
-        ctk.set_appearance_mode("System")
-        ctk.set_default_color_theme("blue")
         self.store = GenealogyStore(DATABASE_PATH)
+        ctk.set_appearance_mode(self.store.appearance_mode)
+        ctk.set_default_color_theme("blue")
+        self.settings_window: ctk.CTkToplevel | None = None
+        self.photo_manager_window: ctk.CTkToplevel | None = None
+        self.person_photo_picker_window: ctk.CTkToplevel | None = None
+        self.person_photos_container: ctk.CTkScrollableFrame | None = None
+        self.person_photo_images: list[ctk.CTkImage] = []
         self.selected_id: str | None = None
         self.person_fields: dict[str, ctk.CTkEntry] = {}
-        self.parent_menus: dict[str, ctk.CTkOptionMenu] = {}
+        self.parent_menus: dict[str, PersonPicker] = {}
         self.visible_person_ids: list[str] = []
         self.parent_choice_values = [NO_PERSON]
         self.gender_menu: ctk.CTkOptionMenu | None = None
@@ -51,7 +264,6 @@ class GenealogyApp(ctk.CTk):
         self.root_button: ctk.CTkButton | None = None
         self.siblings_label: ctk.CTkLabel | None = None
         self.family_summary_label: ctk.CTkLabel | None = None
-        self.embedded_avatar: str | None = None
         self.search_filter_job: str | None = None
         self.hover_person_id: str | None = None
         self.hover_job: str | None = None
@@ -64,8 +276,14 @@ class GenealogyApp(ctk.CTk):
         self.graph_dragged = False
 
         self.title(f"{APP_TITLE} — {self.store.title}")
+        from PIL import Image, ImageTk
+
+        with Image.open(_resource_path("assets/rodokmen_plus.png")) as icon_source:
+            icon = icon_source.resize((64, 64), Image.Resampling.LANCZOS)
+            self._app_icon = ImageTk.PhotoImage(icon)
+        self.iconphoto(True, self._app_icon)
         self.geometry("1400x850")
-        self.minsize(1000, 650)
+        self.minsize(1200, 650)
         self.protocol("WM_DELETE_WINDOW", self._close)
         self._build_layout()
         self._refresh_people()
@@ -88,25 +306,26 @@ class GenealogyApp(ctk.CTk):
         ctk.CTkButton(header, text="Uložit název", width=110, command=self._save_title).grid(
             row=0, column=1, padx=6, pady=14
         )
-        ctk.CTkButton(header, text="Import JSON", width=105, command=self._import_json).grid(
-            row=0, column=2, padx=6, pady=14
-        )
-        ctk.CTkButton(header, text="Export JSON", width=105, command=self._export_json).grid(
-            row=0, column=3, padx=(6, 18), pady=14
+        ctk.CTkButton(header, text="Nastavení", width=110, command=self._open_settings).grid(
+            row=0, column=2, padx=(6, 18), pady=14
         )
 
         workspace = ctk.CTkFrame(self, fg_color="transparent")
         workspace.grid(row=1, column=0, padx=14, pady=(0, 14), sticky="nsew")
-        workspace.grid_columnconfigure(0, weight=7, minsize=550)
-        workspace.grid_columnconfigure(1, weight=4, minsize=340)
+        workspace.grid_columnconfigure(0, weight=2, minsize=220)
+        workspace.grid_columnconfigure(1, weight=7, minsize=500)
+        workspace.grid_columnconfigure(2, weight=4, minsize=400)
         workspace.grid_rowconfigure(0, weight=1)
 
-        graph_panel = ctk.CTkFrame(workspace, fg_color="transparent")
-        graph_panel.grid(row=0, column=0, padx=(0, 8), sticky="nsew")
         people_panel = ctk.CTkFrame(workspace, fg_color="transparent")
-        people_panel.grid(row=0, column=1, padx=(8, 0), sticky="nsew")
-        self._build_graph_tab(graph_panel)
+        people_panel.grid(row=0, column=0, padx=(0, 8), sticky="nsew")
+        graph_panel = ctk.CTkFrame(workspace, fg_color="transparent")
+        graph_panel.grid(row=0, column=1, padx=8, sticky="nsew")
+        detail_panel = ctk.CTkFrame(workspace, fg_color="transparent")
+        detail_panel.grid(row=0, column=2, padx=(8, 0), sticky="nsew")
         self._build_people_tab(people_panel)
+        self._build_graph_tab(graph_panel)
+        self._build_detail_panel(detail_panel)
 
     def _build_graph_tab(self, tab: ctk.CTkFrame) -> None:
         tab.grid_columnconfigure(0, weight=1)
@@ -215,51 +434,108 @@ class GenealogyApp(ctk.CTk):
 
     def _build_people_tab(self, tab: ctk.CTkFrame) -> None:
         tab.grid_columnconfigure(0, weight=1)
-        tab.grid_rowconfigure(1, weight=1)
-        sidebar = ctk.CTkFrame(tab)
-        sidebar.grid(row=0, column=0, pady=(8, 8), sticky="ew")
+        tab.grid_rowconfigure(0, weight=1)
+        sidebar = ctk.CTkFrame(tab, fg_color="transparent")
+        sidebar.grid(row=0, column=0, sticky="nsew")
         sidebar.grid_columnconfigure(0, weight=1)
+        sidebar.grid_rowconfigure(2, weight=1)
         ctk.CTkLabel(
             sidebar, text="Osoby v rodokmenu", font=ctk.CTkFont(size=17, weight="bold")
-        ).grid(row=0, column=0, padx=14, pady=(14, 8), sticky="w")
+        ).grid(row=0, column=0, padx=8, pady=(8, 8), sticky="w")
         self.search_entry = ctk.CTkEntry(
-            sidebar, placeholder_text="Hledat jméno, místo, povolání…"
+            sidebar, placeholder_text="Hledat osobu…"
         )
-        self.search_entry.grid(row=1, column=0, padx=12, pady=(0, 8), sticky="ew")
+        self.search_entry.grid(row=1, column=0, padx=8, pady=(0, 8), sticky="ew")
         self.search_entry.bind("<KeyRelease>", self._schedule_people_refresh)
-        list_container = ctk.CTkFrame(sidebar, fg_color="transparent")
-        list_container.grid(row=2, column=0, columnspan=2, padx=8, pady=4, sticky="ew")
+        list_container = ctk.CTkFrame(sidebar, corner_radius=8)
+        list_container.grid(row=2, column=0, columnspan=2, padx=8, pady=4, sticky="nsew")
         list_container.grid_columnconfigure(0, weight=1)
+        list_container.grid_rowconfigure(0, weight=1)
         dark = ctk.get_appearance_mode() == "Dark"
         self.people_list = tk.Listbox(
             list_container,
-            height=4,
+            height=12,
             activestyle="none",
             borderwidth=0,
             highlightthickness=0,
             selectmode="browse",
-            background="#24272b" if dark else "#ffffff",
-            foreground="#f2f2f2" if dark else "#20252a",
-            selectbackground="#435e76" if dark else "#c9d8e5",
-            selectforeground="#ffffff" if dark else "#17212b",
+            relief="flat",
+            background=_theme_color("CTkFrame", "fg_color", dark),
+            foreground=_theme_color("CTkLabel", "text_color", dark),
+            selectbackground=_theme_color("CTkButton", "fg_color", dark),
+            selectforeground=_theme_color("CTkButton", "text_color", dark),
             font=("TkDefaultFont", 11),
         )
-        self.people_list.grid(row=0, column=0, sticky="ew")
+        self.people_list.grid(row=0, column=0, padx=(8, 0), pady=8, sticky="nsew")
         list_scrollbar = ctk.CTkScrollbar(
             list_container, command=self.people_list.yview
         )
-        list_scrollbar.grid(row=0, column=1, sticky="ns")
+        list_scrollbar.grid(row=0, column=1, padx=(2, 6), pady=8, sticky="ns")
         self.people_list.configure(yscrollcommand=list_scrollbar.set)
         self.people_list.bind("<<ListboxSelect>>", self._on_people_list_select)
         self.count_label = ctk.CTkLabel(sidebar, text="0 osob", text_color="gray")
-        self.count_label.grid(row=3, column=0, padx=12, pady=(4, 10), sticky="w")
+        self.count_label.grid(row=3, column=0, padx=8, pady=(4, 8), sticky="w")
         ctk.CTkButton(
             sidebar, text="+ Přidat osobu", command=self._add_person
-        ).grid(row=3, column=1, padx=12, pady=(4, 10), sticky="e")
+        ).grid(row=4, column=0, columnspan=2, padx=8, pady=(0, 8), sticky="ew")
 
+    def _apply_people_list_theme(self) -> None:
+        dark = ctk.get_appearance_mode() == "Dark"
+        self.people_list.configure(
+            background=_theme_color("CTkFrame", "fg_color", dark),
+            foreground=_theme_color("CTkLabel", "text_color", dark),
+            selectbackground=_theme_color("CTkButton", "fg_color", dark),
+            selectforeground=_theme_color("CTkButton", "text_color", dark),
+        )
+
+    def _build_detail_panel(self, tab: ctk.CTkFrame) -> None:
+        tab.grid_columnconfigure(0, weight=1)
+        tab.grid_rowconfigure(0, weight=1)
         self.detail_frame = ctk.CTkScrollableFrame(tab, label_text="Detail osoby")
-        self.detail_frame.grid(row=1, column=0, sticky="nsew")
+        self.detail_frame.grid(row=0, column=0, sticky="nsew")
         self.detail_frame.grid_columnconfigure(0, weight=1)
+        wheel_events = (
+            ("<Button-4>", "<Button-5>")
+            if sys.platform.startswith("linux")
+            else ("<MouseWheel>",)
+        )
+        for sequence in wheel_events:
+            self.bind_all(sequence, self._detail_scroll_wheel, add="+")
+
+    @staticmethod
+    def _is_widget_within(widget: tk.Misc, parent: tk.Misc | None) -> bool:
+        while widget is not None:
+            if widget is parent:
+                return True
+            widget = widget.master
+        return False
+
+    def _detail_scroll_wheel(self, event: tk.Event) -> str | None:
+        photos = self.person_photos_container
+        notes = getattr(self, "notes_field", None)
+        over_photos = self._is_widget_within(event.widget, photos)
+        over_notes = self._is_widget_within(event.widget, notes)
+        if not (over_photos or over_notes) or self.detail_frame._shift_pressed:
+            return None
+
+        if sys.platform.startswith("linux"):
+            units = -1 if event.num == 4 else 1
+        elif sys.platform == "darwin":
+            units = -int(event.delta)
+        else:
+            units = -int(event.delta / 6)
+        if units == 0:
+            return None
+
+        if over_notes and notes is not None:
+            first, last = notes._textbox.yview()
+            if (units < 0 and first > 0) or (units > 0 and last < 1):
+                return None
+
+        canvas = self.detail_frame._parent_canvas
+        if canvas.yview() != (0.0, 1.0):
+            canvas.yview_scroll(units, "units")
+        return "break"
 
     def _draw_graph(self, preserve_view: bool = False) -> None:
         if not hasattr(self, "graph_canvas") or not self.graph_canvas.winfo_exists():
@@ -268,14 +544,14 @@ class GenealogyApp(ctk.CTk):
         canvas = self.graph_canvas
         old_x = canvas.xview()[0] if preserve_view else 1.0
         old_y = canvas.yview()[0] if preserve_view else 0.0
-        canvas.delete("all")
         people = self.store.list_people()
         families = self.store.list_families()
         layout = build_graph_layout(people, self.store.root_id, families)
         gender_by_id = resolve_graph_genders(people, families)
-        self.graph_gender_by_id = gender_by_id
-        self.graph_positions.clear()
         if not people:
+            canvas.delete("all")
+            self.graph_gender_by_id = gender_by_id
+            self.graph_positions.clear()
             canvas.create_text(
                 40,
                 40,
@@ -295,22 +571,23 @@ class GenealogyApp(ctk.CTk):
         max_generation = max(generations)
         generation_span = max_generation - min_generation
         scale = self.graph_scale
+        base_column_step, base_card_height, base_row_step = graph_routing_dimensions(
+            layout, families
+        )
         margin = 48 * scale
         card_width = 218 * scale
-        card_height = 98 * scale
-        column_step = 282 * scale
-        row_step = 122 * scale
-        link_gap = 7 * scale
+        card_height = base_card_height * scale
+        column_step = base_column_step * scale
+        row_step = base_row_step * scale
         max_rows = max(len(ids) for ids in generations.values())
         width = margin * 2 + generation_span * column_step + card_width
         height = margin * 2 + max_rows * row_step
-        self.graph_base_size = (
-            96 + generation_span * 282 + 218,
-            96 + max_rows * 122,
+        graph_base_size = (
+            96 + generation_span * base_column_step + 218,
+            96 + max_rows * base_row_step,
         )
 
         dark = ctk.get_appearance_mode() == "Dark"
-        canvas.configure(background="#1c1e22" if dark else "#f5f3ed")
         text_color = "#f4f1e8" if dark else "#2b3035"
         muted_color = "#b9c1c9" if dark else "#68717a"
         neutral_card_color = "#292d32" if dark else "#fffefa"
@@ -327,11 +604,33 @@ class GenealogyApp(ctk.CTk):
             "hancl": "#7774ad",
         }
         people_by_id = {person["id"]: person for person in people}
+        positions: dict[str, tuple[float, float]] = {}
         for person_id, (generation, row) in layout.items():
             x = margin + (max_generation - generation) * column_step + card_width / 2
             y = margin + row * row_step + card_height / 2
-            self.graph_positions[person_id] = (x, y)
+            positions[person_id] = (x, y)
 
+        try:
+            routes = route_family_connectors(
+                layout,
+                families,
+                positions,
+                card_width=card_width,
+                card_height=card_height,
+                column_step=column_step,
+                grid_step=8 * scale,
+                clearance=10 * scale,
+            )
+        except RuntimeError as error:
+            messagebox.showerror("Nelze překreslit graf", str(error), parent=self)
+            return
+
+        canvas.delete("all")
+        canvas.configure(background="#1c1e22" if dark else "#f5f3ed")
+        self.graph_base_size = graph_base_size
+        self.graph_gender_by_id = gender_by_id
+        self.graph_positions.clear()
+        self.graph_positions.update(positions)
         union_labels = {
             "marriage": "SŇ",
             "partnership": "PAR",
@@ -339,141 +638,93 @@ class GenealogyApp(ctk.CTk):
             "biological": "BIO",
             "unknown": "?",
         }
-        for family in families:
-            partner_ids = [
-                partner_id
-                for partner_id in (family["partner1Id"], family["partner2Id"])
-                if partner_id in self.graph_positions
-            ]
-            child_ids = [
-                child["childId"]
-                for child in family["children"]
-                if child["childId"] in self.graph_positions
-            ]
-            if not child_ids and len(partner_ids) < 2:
-                continue
-
-            tags = ("family-link", f'family:{family["id"]}')
-            union_type = family["unionType"]
+        for route in routes:
+            tags = ("family-link", f"family:{route.family_id}")
+            union_type = route.union_type
             dash = {
                 "partnership": (max(1, round(6 * scale)), max(1, round(3 * scale))),
                 "unmarried": (max(1, round(3 * scale)), max(1, round(3 * scale))),
-                "biological": (max(1, round(scale)), max(1, round(3 * scale))),
                 "unknown": (max(1, round(2 * scale)), max(1, round(3 * scale))),
             }.get(union_type)
             union_color = "#56616a" if not dark else "#b9c1c9"
-
-            if len(partner_ids) == 2:
-                first_x, first_y = self.graph_positions[partner_ids[0]]
-                second_x, second_y = self.graph_positions[partner_ids[1]]
-                join_x = max(first_x, second_x) + card_width / 2 + 14 * scale
-                top_y, bottom_y = sorted((first_y, second_y))
-                for partner_x, partner_y in (
-                    (first_x, first_y),
-                    (second_x, second_y),
-                ):
-                    canvas.create_line(
-                        partner_x + card_width / 2 + link_gap,
-                        partner_y,
-                        join_x,
-                        partner_y,
-                        fill=union_color,
-                        width=max(1, round(1.4 * scale)),
-                        tags=tags,
-                    )
-                line_options: dict[str, Any] = {
-                    "fill": union_color,
-                    "width": max(1, round(1.8 * scale)),
+            for spoke in route.spokes:
+                coordinates = tuple(
+                    coordinate for point in spoke.points for coordinate in point
+                )
+                options: dict[str, Any] = {
+                    "fill": union_color if spoke.role == "partner" else line_color,
+                    "width": max(1, round(1.5 * scale)),
                     "tags": tags,
                 }
-                if dash:
-                    line_options["dash"] = dash
-                canvas.create_line(join_x, top_y, join_x, bottom_y, **line_options)
-                if union_type == "marriage":
-                    canvas.create_line(
-                        join_x + 3 * scale,
-                        top_y,
-                        join_x + 3 * scale,
-                        bottom_y,
-                        fill=union_color,
-                        width=max(1, round(1.2 * scale)),
-                        tags=tags,
-                    )
-                center_y = (first_y + second_y) / 2
-                canvas.create_text(
-                    join_x + 3 * scale,
-                    center_y - 12 * scale,
-                    anchor="sw",
-                    text=union_labels.get(union_type, "Neurčeno"),
-                    fill=muted_color,
-                    font=("TkDefaultFont", max(7, int(9 * scale))),
-                    tags=tags,
-                )
-                branch_x = join_x + 34 * scale
-                canvas.create_line(
-                    join_x,
-                    center_y,
-                    branch_x,
-                    center_y,
-                    fill=union_color,
-                    width=max(1, round(1.4 * scale)),
-                    tags=tags,
-                )
-                baseline_y = center_y
-            elif partner_ids:
-                parent_x, center_y = self.graph_positions[partner_ids[0]]
-                branch_x = parent_x + card_width / 2 + 24 * scale
-                baseline_y = center_y
-                canvas.create_line(
-                    parent_x + card_width / 2 + link_gap,
-                    center_y,
-                    branch_x,
-                    center_y,
-                    fill=line_color,
-                    width=max(1, round(1.5 * scale)),
-                    tags=tags,
-                )
-            else:
-                child_centers = [self.graph_positions[child_id] for child_id in child_ids]
-                branch_x = (
-                    min(x for x, _y in child_centers)
-                    - card_width / 2
-                    - link_gap
-                    - 12 * scale
-                )
-                top_y = min(y for _x, y in child_centers)
-                bottom_y = max(y for _x, y in child_centers)
-                baseline_y = None
-                canvas.create_line(
-                    branch_x,
-                    top_y,
-                    branch_x,
-                    bottom_y,
-                    fill=line_color,
-                    width=max(1, round(1.2 * scale)),
-                    dash=(max(1, round(2 * scale)), max(1, round(3 * scale))),
-                    tags=tags,
-                )
+                if spoke.role == "partner" and dash:
+                    options["dash"] = dash
+                canvas.create_line(*coordinates, **options)
 
-            for child_id in child_ids:
-                child_x, child_y = self.graph_positions[child_id]
-                child_edge = child_x - card_width / 2 - link_gap
-                elbow_x = (branch_x + child_edge) / 2
-                start_y = baseline_y if baseline_y is not None else child_y
-                canvas.create_line(
-                    branch_x,
-                    start_y,
-                    elbow_x,
-                    start_y,
-                    elbow_x,
-                    child_y,
-                    child_edge,
-                    child_y,
-                    fill=line_color,
-                    width=max(1, round(1.5 * scale)),
-                    joinstyle="round",
-                    tags=tags,
-                )
+            hub_x, hub_y = route.hub
+            hub_radius = route.hub_radius
+            canvas.create_rectangle(
+                hub_x - hub_radius,
+                hub_y - hub_radius,
+                hub_x + hub_radius,
+                hub_y + hub_radius,
+                fill=canvas.cget("background"),
+                outline=union_color,
+                width=max(1, round(1.5 * scale)),
+                tags=tags,
+            )
+            canvas.create_text(
+                hub_x,
+                hub_y,
+                text=union_labels.get(union_type, "?"),
+                fill=muted_color,
+                font=("TkDefaultFont", max(6, int(8 * scale))),
+                tags=tags,
+            )
+
+        for route in routes:
+            for spoke in route.spokes:
+                color = union_color if spoke.role == "partner" else line_color
+                for bridge in spoke.bridges:
+                    bridge_x, bridge_y = bridge.point
+                    radius = max(1.5, 2.4 * scale)
+                    canvas.create_oval(
+                        bridge_x - radius,
+                        bridge_y - radius,
+                        bridge_x + radius,
+                        bridge_y + radius,
+                        fill=canvas.cget("background"),
+                        outline=canvas.cget("background"),
+                        tags=("family-link", "bridge"),
+                    )
+                    if bridge.orientation == "horizontal":
+                        points = (
+                            bridge_x - radius,
+                            bridge_y,
+                            bridge_x - radius / 2,
+                            bridge_y - 2 * radius,
+                            bridge_x + radius / 2,
+                            bridge_y - 2 * radius,
+                            bridge_x + radius,
+                            bridge_y,
+                        )
+                    else:
+                        points = (
+                            bridge_x,
+                            bridge_y - radius,
+                            bridge_x + 2 * radius,
+                            bridge_y - radius / 2,
+                            bridge_x + 2 * radius,
+                            bridge_y + radius / 2,
+                            bridge_x,
+                            bridge_y + radius,
+                        )
+                    canvas.create_line(
+                        *points,
+                        fill=color,
+                        width=max(1, round(1.5 * scale)),
+                        smooth=True,
+                        tags=("family-link", "bridge"),
+                    )
 
         generation_names = {
             0: "Gen 0 · Kořen / další větve",
@@ -872,8 +1123,9 @@ class GenealogyApp(ctk.CTk):
         if not labels:
             empty_text = "Nic tu není." if not query else "Nic nenalezeno."
             self.people_list.insert(tk.END, empty_text)
+            dark = ctk.get_appearance_mode() == "Dark"
             self.people_list.itemconfigure(
-                0, foreground="#a0a0a0" if ctk.get_appearance_mode() == "Dark" else "#707070"
+                0, foreground=_theme_color("CTkEntry", "placeholder_text_color", dark)
             )
         self._update_people_selection()
         self.count_label.configure(text=f"{self.store.count()} osob")
@@ -923,7 +1175,8 @@ class GenealogyApp(ctk.CTk):
         self.root_button = None
         self.siblings_label = None
         self.family_summary_label = None
-        self.embedded_avatar = None
+        self.person_photos_container = None
+        self.person_photo_images.clear()
 
     def _show_empty_details(self) -> None:
         self._clear_detail()
@@ -947,10 +1200,6 @@ class GenealogyApp(ctk.CTk):
             self._populate_person_editor(person)
             return
         self._clear_detail()
-        avatar = person.get("avatar")
-        self.embedded_avatar = (
-            avatar if isinstance(avatar, str) and avatar.startswith("data:image/") else None
-        )
         self.detail_frame.grid_columnconfigure(0, weight=1)
 
         heading = ctk.CTkFrame(self.detail_frame, fg_color="transparent")
@@ -960,8 +1209,12 @@ class GenealogyApp(ctk.CTk):
             heading,
             text=self._display_name(person),
             font=ctk.CTkFont(size=22, weight="bold"),
+            anchor="w",
+            justify="left",
+            wraplength=420,
         )
-        self.person_heading.grid(row=0, column=0, sticky="w")
+        self.person_heading.grid(row=0, column=0, sticky="ew")
+        heading.bind("<Configure>", self._resize_person_heading)
         root_text = "Kořenová osoba" if person["id"] == self.store.root_id else "Nastavit jako kořen"
         self.root_button = ctk.CTkButton(
             heading,
@@ -970,7 +1223,7 @@ class GenealogyApp(ctk.CTk):
             command=self._set_selected_root,
             state="disabled" if person["id"] == self.store.root_id else "normal",
         )
-        self.root_button.grid(row=0, column=1, padx=5)
+        self.root_button.grid(row=1, column=0, padx=0, pady=(6, 0), sticky="w")
 
         fields = (
             ("firstName", "Křestní jméno"),
@@ -981,7 +1234,6 @@ class GenealogyApp(ctk.CTk):
             ("place", "Místo / obec / farnost"),
             ("occupation", "Povolání / stav"),
             ("lineage", "Rodová linie"),
-            ("avatar", "Fotografie (cesta k souboru)"),
         )
         fields_frame = ctk.CTkFrame(self.detail_frame, fg_color="transparent")
         fields_frame.grid(row=1, column=0, padx=8, pady=4, sticky="ew")
@@ -997,23 +1249,10 @@ class GenealogyApp(ctk.CTk):
             ctk.CTkLabel(field_frame, text=label).grid(
                 row=0, column=0, columnspan=2, padx=4, pady=(2, 3), sticky="w"
             )
-            entry = ctk.CTkEntry(
-                field_frame,
-                placeholder_text="Fotografie je vložena v záloze"
-                if field == "avatar" and self.embedded_avatar
-                else "",
-            )
-            if field != "avatar" or not self.embedded_avatar:
-                entry.insert(0, person.get(field) or "")
+            entry = ctk.CTkEntry(field_frame)
+            entry.insert(0, person.get(field) or "")
             entry.grid(row=1, column=0, padx=4, pady=(0, 4), sticky="ew")
             self.person_fields[field] = entry
-            if field == "avatar":
-                ctk.CTkButton(
-                    field_frame,
-                    text="Vybrat fotografii…",
-                    width=130,
-                    command=self._choose_avatar,
-                ).grid(row=1, column=1, padx=(4, 0), pady=(0, 4))
 
         gender_frame = ctk.CTkFrame(self.detail_frame, fg_color="transparent")
         gender_frame.grid(row=2, column=0, padx=12, pady=(6, 2), sticky="ew")
@@ -1056,7 +1295,10 @@ class GenealogyApp(ctk.CTk):
         parents_frame.grid(row=4, column=0, padx=8, pady=4, sticky="ew")
         parents_frame.grid_columnconfigure(0, weight=1, uniform="parents")
         parents_frame.grid_columnconfigure(1, weight=1, uniform="parents")
-        parent_choices = self._parent_choices()
+        people = self.store.list_people()
+        self.parent_choice_values = [NO_PERSON] + [
+            f'{item["id"]} | {self._display_name(item)}' for item in people
+        ]
         for column, (field, label) in enumerate(
             (("fatherId", "Otec"), ("motherId", "Matka"))
         ):
@@ -1066,10 +1308,15 @@ class GenealogyApp(ctk.CTk):
             ctk.CTkLabel(parent_frame, text=label).grid(
                 row=0, column=0, padx=4, pady=(2, 3), sticky="w"
             )
-            menu = ctk.CTkOptionMenu(parent_frame, values=parent_choices)
-            menu.set(self._person_choice(person.get(field), parent_choices))
-            menu.grid(row=1, column=0, padx=4, pady=(0, 4), sticky="ew")
-            self.parent_menus[field] = menu
+            picker = PersonPicker(
+                parent_frame,
+                self,
+                people,
+                selected_id=person.get(field),
+                title=f"Vybrat osobu — {label.lower()}",
+            )
+            picker.grid(row=1, column=0, padx=4, pady=(0, 4), sticky="ew")
+            self.parent_menus[field] = picker
 
         notes_frame = ctk.CTkFrame(self.detail_frame, fg_color="transparent")
         notes_frame.grid(row=5, column=0, padx=12, pady=(6, 2), sticky="ew")
@@ -1081,8 +1328,33 @@ class GenealogyApp(ctk.CTk):
         self.notes_field.insert("1.0", person["notes"] or "")
         self.notes_field.grid(row=1, column=0, pady=(0, 4), sticky="ew")
 
+        photos_section = ctk.CTkFrame(self.detail_frame, fg_color="transparent")
+        photos_section.grid(row=6, column=0, padx=8, pady=(8, 2), sticky="ew")
+        photos_section.grid_columnconfigure(0, weight=1)
+        photos_header = ctk.CTkFrame(photos_section, fg_color="transparent")
+        photos_header.grid(row=0, column=0, sticky="ew")
+        photos_header.grid_columnconfigure(0, weight=1)
+        ctk.CTkLabel(
+            photos_header,
+            text="Fotografie osoby",
+            font=ctk.CTkFont(weight="bold"),
+        ).grid(row=0, column=0, padx=4, pady=(0, 4), sticky="w")
+        ctk.CTkButton(
+            photos_header,
+            text="Přiřadit fotografii…",
+            width=150,
+            command=self._open_selected_person_photo_picker,
+        ).grid(row=0, column=1, padx=4, pady=(0, 4), sticky="e")
+        self.person_photos_container = ctk.CTkScrollableFrame(
+            photos_section,
+            orientation="horizontal",
+            height=182,
+        )
+        self.person_photos_container.grid(row=1, column=0, sticky="ew")
+        self._refresh_person_photos(person["id"])
+
         actions = ctk.CTkFrame(self.detail_frame, fg_color="transparent")
-        actions.grid(row=6, column=0, padx=8, pady=8, sticky="ew")
+        actions.grid(row=7, column=0, padx=8, pady=8, sticky="ew")
         for column in range(3):
             actions.grid_columnconfigure(column, weight=1)
         ctk.CTkButton(actions, text="Uložit změny", command=self._save_person).grid(
@@ -1117,16 +1389,197 @@ class GenealogyApp(ctk.CTk):
             text_color="gray",
             anchor="w",
         )
-        self.siblings_label.grid(row=7, column=0, padx=12, pady=(0, 12), sticky="w")
+        self.siblings_label.grid(row=8, column=0, padx=12, pady=(0, 12), sticky="w")
         if not relatives_text:
             self.siblings_label.grid_remove()
         self._update_graph_selection()
 
-    def _populate_person_editor(self, person: dict[str, Any]) -> None:
-        avatar = person.get("avatar")
-        self.embedded_avatar = (
-            avatar if isinstance(avatar, str) and avatar.startswith("data:image/") else None
+    def _refresh_person_photos(self, person_id: str) -> None:
+        container = self.person_photos_container
+        if container is None or not container.winfo_exists():
+            return
+        for widget in container.winfo_children():
+            widget.destroy()
+        self.person_photo_images.clear()
+        photos = self.store.list_person_photos(person_id)
+        if not photos:
+            ctk.CTkLabel(
+                container, text="K této osobě zatím nejsou přiřazeny fotografie."
+            ).grid(row=0, column=0, padx=8, pady=12)
+            return
+
+        from PIL import Image, UnidentifiedImageError
+
+        for index, photo_info in enumerate(photos):
+            card = ctk.CTkFrame(container, width=154)
+            card.grid(row=0, column=index, padx=4, pady=4, sticky="ns")
+            card.grid_columnconfigure(0, weight=1)
+            title = photo_info["title"] or photo_info["filename"]
+            if photo_info["year"]:
+                title = f"{title}\n{photo_info['year']}"
+            photo = self.store.get_photo(photo_info["id"])
+            preview: ctk.CTkImage | None = None
+            if photo is not None:
+                try:
+                    with Image.open(BytesIO(photo["imageData"])) as source:
+                        original = source.convert("RGB")
+                    width, height = original.size
+                    left = int(photo_info["x1"] * width)
+                    top = int(photo_info["y1"] * height)
+                    crop = original.crop(
+                        (
+                            left,
+                            top,
+                            min(width, max(left + 1, ceil(photo_info["x2"] * width))),
+                            min(height, max(top + 1, ceil(photo_info["y2"] * height))),
+                        )
+                    )
+                    crop.thumbnail((136, 94), Image.Resampling.LANCZOS)
+                    preview = ctk.CTkImage(
+                        light_image=crop,
+                        dark_image=crop,
+                        size=crop.size,
+                    )
+                    self.person_photo_images.append(preview)
+                except (OSError, UnidentifiedImageError, ValueError):
+                    preview = None
+            if preview is None:
+                preview_button = ctk.CTkButton(
+                    card,
+                    text="Náhled nelze načíst",
+                    width=136,
+                    height=94,
+                    command=lambda photo_id=photo_info["id"], pid=person_id: self._show_person_photo(
+                        photo_id, pid
+                    ),
+                )
+            else:
+                preview_button = ctk.CTkButton(
+                    card,
+                    text="",
+                    image=preview,
+                    width=136,
+                    height=94,
+                    command=lambda photo_id=photo_info["id"], pid=person_id: self._show_person_photo(
+                        photo_id, pid
+                    ),
+                )
+            preview_button.grid(row=0, column=0, padx=5, pady=(5, 2))
+            ctk.CTkLabel(
+                card,
+                text=title,
+                wraplength=136,
+                justify="center",
+                height=34,
+            ).grid(row=1, column=0, padx=4, pady=(0, 5), sticky="ew")
+            ctk.CTkButton(
+                card,
+                text="Upravit výřez",
+                height=25,
+                command=lambda photo_id=photo_info["id"], pid=person_id: self._edit_person_photo(
+                    photo_id, pid
+                ),
+            ).grid(row=2, column=0, padx=5, pady=(0, 5), sticky="ew")
+
+    def _edit_person_photo(self, photo_id: str, person_id: str) -> None:
+        self._open_photo_editor(
+            photo_id,
+            on_change=lambda: self._refresh_person_photos_if_selected(person_id),
+            person_id=person_id,
         )
+
+    def _open_selected_person_photo_picker(self) -> None:
+        if self.selected_id:
+            self._open_person_photo_picker(self.selected_id)
+
+    def _refresh_person_photos_if_selected(self, person_id: str) -> None:
+        if self.selected_id == person_id:
+            self._refresh_person_photos(person_id)
+
+    def _show_person_photo(self, photo_id: str, person_id: str) -> None:
+        from PIL import Image, ImageTk, UnidentifiedImageError
+
+        photo = self.store.get_photo(photo_id)
+        person = self.store.get_person(person_id)
+        if photo is None or person is None:
+            messagebox.showerror(
+                "Fotografii nelze zobrazit",
+                "Fotografie nebo osoba již v databázi není.",
+                parent=self,
+            )
+            return
+        annotation = next(
+            (item for item in photo["people"] if item["personId"] == person_id), None
+        )
+        if annotation is None:
+            messagebox.showerror(
+                "Fotografii nelze zobrazit",
+                "Pro tuto osobu není na fotografii uložený výřez.",
+                parent=self,
+            )
+            return
+        try:
+            with Image.open(BytesIO(photo["imageData"])) as source:
+                original = source.convert("RGB")
+        except (OSError, UnidentifiedImageError) as error:
+            messagebox.showerror("Fotografii nelze zobrazit", str(error), parent=self)
+            return
+
+        screen_width = max(500, self.winfo_screenwidth() - 100)
+        screen_height = max(400, self.winfo_screenheight() - 180)
+        scale = min(1.0, 1100 / original.width, 760 / original.height)
+        scale = min(scale, screen_width / original.width, screen_height / original.height)
+        image_width = max(1, int(original.width * scale))
+        image_height = max(1, int(original.height * scale))
+        rendered = original.resize(
+            (image_width, image_height), Image.Resampling.LANCZOS
+        )
+        window = ctk.CTkToplevel(self)
+        window.title(photo["title"] or photo["filename"])
+        window.transient(self)
+        window.geometry(f"{image_width + 32}x{image_height + 100}")
+        window.minsize(420, 300)
+        window.grid_columnconfigure(0, weight=1)
+        ctk.CTkLabel(
+            window,
+            text=f"{self._display_name(person)} — {photo['title'] or photo['filename']}",
+            font=ctk.CTkFont(size=16, weight="bold"),
+            wraplength=image_width,
+        ).grid(row=0, column=0, padx=14, pady=(12, 6), sticky="ew")
+        canvas = tk.Canvas(
+            window,
+            width=image_width,
+            height=image_height,
+            highlightthickness=0,
+            background="#1c1e22" if ctk.get_appearance_mode() == "Dark" else "#e8e8e8",
+        )
+        canvas.grid(row=1, column=0, padx=12, pady=4)
+        image_reference = ImageTk.PhotoImage(rendered)
+        canvas.create_image(0, 0, anchor="nw", image=image_reference)
+        canvas.image = image_reference
+        x1 = annotation["x1"] * image_width
+        y1 = annotation["y1"] * image_height
+        x2 = annotation["x2"] * image_width
+        y2 = annotation["y2"] * image_height
+        canvas.create_rectangle(x1, y1, x2, y2, outline="#ffb74d", width=3)
+        canvas.create_text(
+            x1 + 5,
+            y1 + 5,
+            text=self._display_name(person),
+            anchor="nw",
+            fill="#ffb74d",
+            font=("TkDefaultFont", 11, "bold"),
+        )
+        ctk.CTkButton(window, text="Zavřít", command=window.destroy).grid(
+            row=2, column=0, padx=14, pady=(4, 12), sticky="e"
+        )
+        window.bind("<Escape>", lambda _event: window.destroy())
+
+    def _resize_person_heading(self, event: tk.Event) -> None:
+        if self.person_heading is not None:
+            self.person_heading.configure(wraplength=max(180, event.width - 16))
+
+    def _populate_person_editor(self, person: dict[str, Any]) -> None:
         if self.person_heading is not None:
             self.person_heading.configure(text=self._display_name(person))
         if self.family_summary_label is not None:
@@ -1141,16 +1594,12 @@ class GenealogyApp(ctk.CTk):
             )
         for field, entry in self.person_fields.items():
             entry.delete(0, "end")
-            if field == "avatar" and self.embedded_avatar:
-                entry.configure(placeholder_text="Fotografie je vložena v záloze")
-            else:
-                entry.configure(placeholder_text="")
-                entry.insert(0, person.get(field) or "")
+            entry.insert(0, person.get(field) or "")
         gender_labels = {"": "Neurčeno", "male": "Muž", "female": "Žena"}
         if self.gender_menu is not None:
             self.gender_menu.set(gender_labels.get(person.get("gender"), "Neurčeno"))
-        for field, menu in self.parent_menus.items():
-            menu.set(self._person_choice(person.get(field), self.parent_choice_values))
+        for field, picker in self.parent_menus.items():
+            picker.set(person.get(field))
         if self.notes_field is not None:
             self.notes_field.delete("1.0", "end")
             self.notes_field.insert("1.0", person.get("notes") or "")
@@ -1166,6 +1615,7 @@ class GenealogyApp(ctk.CTk):
                 self.siblings_label.grid()
             else:
                 self.siblings_label.grid_remove()
+        self._refresh_person_photos(person["id"])
 
     def _family_summary(self, person_id: str) -> str:
         type_labels = {
@@ -1281,11 +1731,33 @@ class GenealogyApp(ctk.CTk):
             menu.grid(row=row + 1, column=column, padx=10, pady=(0, 5), sticky="ew")
             return menu
 
-        partner1_menu = add_menu(
-            "Partner 1", 1, 0, person_choices, parent_frame=partners_panel
+        def add_person_picker(
+            label: str,
+            row: int,
+            column: int,
+            selected_id: str | None = None,
+            parent_frame: ctk.CTkFrame = form,
+        ) -> PersonPicker:
+            ctk.CTkLabel(parent_frame, text=label).grid(
+                row=row, column=column, padx=10, pady=(5, 2), sticky="w"
+            )
+            picker = PersonPicker(
+                parent_frame,
+                self,
+                list(people_by_id.values()),
+                selected_id=selected_id,
+                title=f"Vybrat osobu — {label.lower()}",
+            )
+            picker.grid(
+                row=row + 1, column=column, padx=10, pady=(0, 5), sticky="ew"
+            )
+            return picker
+
+        partner1_menu = add_person_picker(
+            "Partner 1", 1, 0, person_id, parent_frame=partners_panel
         )
-        partner2_menu = add_menu(
-            "Partner 2", 1, 1, person_choices, parent_frame=partners_panel
+        partner2_menu = add_person_picker(
+            "Partner 2", 1, 1, parent_frame=partners_panel
         )
         union_type_menu = add_menu(
             "Typ svazku", 3, 0, list(type_labels), parent_frame=partners_panel
@@ -1321,8 +1793,8 @@ class GenealogyApp(ctk.CTk):
         )
         child_list.grid(row=1, column=0, pady=(0, 6), sticky="ew")
         child_ids: list[str] = []
-        child_menu = add_menu(
-            "Přidat dítě", 3, 0, person_choices, parent_frame=children_panel
+        child_menu = add_person_picker(
+            "Přidat dítě", 3, 0, parent_frame=children_panel
         )
         relation_menu = add_menu(
             "Vztah k dítěti", 5, 0, list(child_labels), parent_frame=children_panel
@@ -1525,9 +1997,12 @@ class GenealogyApp(ctk.CTk):
         return choices
 
     def _sync_parent_choices(self) -> None:
-        self.parent_choice_values = self._parent_choices()
-        for menu in self.parent_menus.values():
-            menu.configure(values=self.parent_choice_values)
+        people = self.store.list_people()
+        self.parent_choice_values = [NO_PERSON] + [
+            f'{person["id"]} | {self._display_name(person)}' for person in people
+        ]
+        for picker in self.parent_menus.values():
+            picker.set_people(people)
 
     def _person_choice(self, person_id: str | None, choices: list[str]) -> str:
         if not person_id:
@@ -1542,8 +2017,6 @@ class GenealogyApp(ctk.CTk):
         if not self.selected_id:
             return
         values = {field: entry.get().strip() for field, entry in self.person_fields.items()}
-        if not values["avatar"] and self.embedded_avatar:
-            values["avatar"] = self.embedded_avatar
         values["notes"] = self.notes_field.get("1.0", "end-1c") if self.notes_field else ""
         gender_labels = {"Neurčeno": "", "Muž": "male", "Žena": "female"}
         values["gender"] = gender_labels.get(self.gender_menu.get(), "") if self.gender_menu else ""
@@ -1558,19 +2031,6 @@ class GenealogyApp(ctk.CTk):
         self._refresh_people()
         self._render_person()
         self._draw_graph(preserve_view=True)
-
-    def _choose_avatar(self) -> None:
-        path = filedialog.askopenfilename(
-            title="Vyberte fotografii",
-            filetypes=[
-                ("Obrázky", "*.png *.jpg *.jpeg *.gif *.webp *.bmp"),
-                ("Všechny soubory", "*.*"),
-            ],
-        )
-        if path and "avatar" in self.person_fields:
-            entry = self.person_fields["avatar"]
-            entry.delete(0, "end")
-            entry.insert(0, path)
 
     def _add_person(self) -> None:
         person_id = self.store.add_person()
@@ -1659,7 +2119,560 @@ class GenealogyApp(ctk.CTk):
         self._select_initial_person()
         self._draw_graph(preserve_view=True)
 
-    def _export_json(self) -> None:
+    def _open_settings(self) -> None:
+        if self.settings_window and self.settings_window.winfo_exists():
+            self.settings_window.focus()
+            return
+
+        window = ctk.CTkToplevel(self)
+        self.settings_window = window
+        window.title("Nastavení")
+        window.geometry("560x510")
+        window.transient(self)
+        window.grid_columnconfigure(0, weight=1)
+        window.grid_rowconfigure(1, weight=1)
+        window.protocol("WM_DELETE_WINDOW", window.destroy)
+
+        ctk.CTkLabel(
+            window, text="Nastavení aplikace", font=ctk.CTkFont(size=23, weight="bold")
+        ).grid(row=0, column=0, padx=24, pady=(20, 10), sticky="w")
+        content = ctk.CTkScrollableFrame(window)
+        content.grid(row=1, column=0, padx=18, pady=(0, 18), sticky="nsew")
+        content.grid_columnconfigure(0, weight=1)
+
+        appearance = ctk.CTkFrame(content)
+        appearance.grid(row=0, column=0, padx=6, pady=6, sticky="ew")
+        appearance.grid_columnconfigure(0, weight=1)
+        ctk.CTkLabel(
+            appearance, text="Vzhled", font=ctk.CTkFont(size=17, weight="bold")
+        ).grid(row=0, column=0, padx=14, pady=(12, 4), sticky="w")
+        ctk.CTkLabel(
+            appearance, text="Změna se projeví ihned a uloží se do databáze."
+        ).grid(row=1, column=0, padx=14, pady=(0, 12), sticky="w")
+        mode_selector = ctk.CTkSegmentedButton(
+            appearance,
+            values=["Světlý", "Tmavý"],
+            command=self._on_appearance_mode_selected,
+        )
+        mode_selector.set("Tmavý" if self.store.appearance_mode == "Dark" else "Světlý")
+        mode_selector.grid(row=0, column=1, rowspan=2, padx=14, pady=12)
+
+        backup = ctk.CTkFrame(content)
+        backup.grid(row=1, column=0, padx=6, pady=6, sticky="ew")
+        backup.grid_columnconfigure(0, weight=1)
+        backup.grid_columnconfigure(1, weight=1)
+        ctk.CTkLabel(
+            backup, text="JSON záloha", font=ctk.CTkFont(size=17, weight="bold")
+        ).grid(row=0, column=0, columnspan=2, padx=14, pady=(12, 4), sticky="w")
+        include_photos = ctk.BooleanVar(value=True)
+        ctk.CTkCheckBox(
+            backup, text="Zahrnout fotografie (soubor bude větší)", variable=include_photos
+        ).grid(row=1, column=0, columnspan=2, padx=14, pady=(4, 10), sticky="w")
+        ctk.CTkButton(
+            backup,
+            text="Exportovat JSON",
+            command=lambda: self._export_json(include_photos.get()),
+        ).grid(row=2, column=0, padx=14, pady=(0, 12), sticky="ew")
+        ctk.CTkButton(
+            backup, text="Importovat JSON", command=self._import_json
+        ).grid(row=2, column=1, padx=14, pady=(0, 12), sticky="ew")
+
+        photo_section = ctk.CTkFrame(content)
+        photo_section.grid(row=2, column=0, padx=6, pady=6, sticky="ew")
+        photo_section.grid_columnconfigure(0, weight=1)
+        ctk.CTkLabel(
+            photo_section, text="Fotografie", font=ctk.CTkFont(size=17, weight="bold")
+        ).grid(row=0, column=0, padx=14, pady=(12, 4), sticky="w")
+        ctk.CTkLabel(
+            photo_section,
+            text="Fotografie se ukládají do databáze aplikace. Osoby označíte rámečkem kolem obličeje.",
+            wraplength=430,
+            justify="left",
+        ).grid(row=1, column=0, padx=14, pady=(0, 10), sticky="w")
+        ctk.CTkButton(
+            photo_section, text="Spravovat fotografie…", command=self._open_photo_manager
+        ).grid(row=2, column=0, padx=14, pady=(0, 12), sticky="ew")
+
+    def _on_appearance_mode_selected(self, label: str) -> None:
+        mode = "Dark" if label == "Tmavý" else "Light"
+        self.store.appearance_mode = mode
+        ctk.set_appearance_mode(mode)
+        self._apply_people_list_theme()
+        self._draw_graph(preserve_view=True)
+
+    def _open_photo_manager(self) -> None:
+        if self.photo_manager_window and self.photo_manager_window.winfo_exists():
+            self.photo_manager_window.focus()
+            return
+        window = ctk.CTkToplevel(self)
+        self.photo_manager_window = window
+        window.title("Fotografie")
+        window.geometry("760x620")
+        window.transient(self)
+        window.grid_columnconfigure(0, weight=1)
+        window.grid_rowconfigure(1, weight=1)
+        window.protocol("WM_DELETE_WINDOW", window.destroy)
+        ctk.CTkLabel(
+            window, text="Fotografie v rodokmenu", font=ctk.CTkFont(size=22, weight="bold")
+        ).grid(row=0, column=0, padx=20, pady=(18, 8), sticky="w")
+        photo_list = ctk.CTkScrollableFrame(window)
+        photo_list.grid(row=1, column=0, padx=16, pady=8, sticky="nsew")
+        photo_list.grid_columnconfigure(0, weight=1)
+        ctk.CTkButton(
+            window, text="Přidat fotografii…", command=lambda: self._upload_photo(photo_list)
+        ).grid(row=2, column=0, padx=18, pady=(8, 18), sticky="ew")
+        self._refresh_photo_manager(photo_list)
+
+    def _refresh_photo_manager(self, photo_list: ctk.CTkScrollableFrame) -> None:
+        for child in photo_list.winfo_children():
+            child.destroy()
+        photos = self.store.list_photos()
+        if not photos:
+            ctk.CTkLabel(photo_list, text="Zatím zde nejsou žádné fotografie.").grid(
+                row=0, column=0, padx=12, pady=20, sticky="w"
+            )
+            return
+        for index, photo in enumerate(photos):
+            card = ctk.CTkFrame(photo_list)
+            card.grid(row=index, column=0, padx=5, pady=5, sticky="ew")
+            card.grid_columnconfigure(0, weight=1)
+            title = photo["title"] or photo["filename"]
+            detail = f"{photo['filename']} · označeno osob: {len(photo['people'])}"
+            if photo["year"]:
+                detail = f"{photo['year']} · {detail}"
+            ctk.CTkLabel(
+                card, text=title, font=ctk.CTkFont(size=15, weight="bold"), anchor="w"
+            ).grid(row=0, column=0, padx=12, pady=(8, 0), sticky="ew")
+            ctk.CTkLabel(card, text=detail, text_color="gray", anchor="w").grid(
+                row=1, column=0, padx=12, pady=(0, 8), sticky="ew"
+            )
+            ctk.CTkButton(
+                card,
+                text="Označit osoby",
+                width=120,
+                command=lambda photo_id=photo["id"]: self._open_photo_editor(
+                    photo_id, lambda: self._refresh_photo_manager_if_open(photo_list)
+                ),
+            ).grid(row=0, column=1, rowspan=2, padx=6, pady=8)
+            ctk.CTkButton(
+                card,
+                text="Smazat",
+                width=76,
+                fg_color="#a64242",
+                hover_color="#873737",
+                command=lambda photo_id=photo["id"]: self._delete_photo(
+                    photo_id, photo_list
+                ),
+            ).grid(row=0, column=2, rowspan=2, padx=(0, 8), pady=8)
+
+    def _open_person_photo_picker(self, person_id: str) -> None:
+        if (
+            self.person_photo_picker_window
+            and self.person_photo_picker_window.winfo_exists()
+        ):
+            self.person_photo_picker_window.focus()
+            return
+        from PIL import Image, UnidentifiedImageError
+
+        person = self.store.get_person(person_id)
+        if person is None:
+            return
+        photos = self.store.list_photos()
+        window = ctk.CTkToplevel(self)
+        self.person_photo_picker_window = window
+        window.title(f"Přiřadit fotografii — {self._display_name(person)}")
+        window.geometry("760x580")
+        window.minsize(580, 420)
+        window.transient(self)
+        window.grab_set()
+        window.grid_columnconfigure(0, weight=1)
+        window.grid_rowconfigure(1, weight=1)
+        ctk.CTkLabel(
+            window,
+            text="Vyberte fotografii. V editoru pak označíte osobu rámečkem.",
+            anchor="w",
+            justify="left",
+        ).grid(row=0, column=0, padx=18, pady=(16, 8), sticky="ew")
+        photo_grid = ctk.CTkScrollableFrame(window)
+        photo_grid.grid(row=1, column=0, padx=14, pady=6, sticky="nsew")
+        for column in range(3):
+            photo_grid.grid_columnconfigure(column, weight=1)
+        image_references: list[ctk.CTkImage] = []
+        window._photo_image_references = image_references
+
+        def finish_with_photo(photo_id: str) -> None:
+            window.destroy()
+            self._edit_person_photo(photo_id, person_id)
+
+        def choose_photo(photo_info: dict[str, Any]) -> None:
+            already_marked = any(
+                item["personId"] == person_id for item in photo_info["people"]
+            )
+            if already_marked:
+                window.destroy()
+                self._show_person_photo(photo_info["id"], person_id)
+            else:
+                finish_with_photo(photo_info["id"])
+
+        if not photos:
+            ctk.CTkLabel(
+                photo_grid, text="Zatím nejsou importovány žádné fotografie."
+            ).grid(row=0, column=0, padx=12, pady=18, sticky="w")
+        for index, photo_info in enumerate(photos):
+            row, column = divmod(index, 3)
+            card = ctk.CTkFrame(photo_grid)
+            card.grid(row=row, column=column, padx=5, pady=5, sticky="nsew")
+            card.grid_columnconfigure(0, weight=1)
+            photo = self.store.get_photo(photo_info["id"])
+            preview: ctk.CTkImage | None = None
+            if photo is not None:
+                try:
+                    with Image.open(BytesIO(photo["imageData"])) as source:
+                        thumbnail = source.convert("RGB")
+                    thumbnail.thumbnail((150, 100), Image.Resampling.LANCZOS)
+                    preview = ctk.CTkImage(
+                        light_image=thumbnail,
+                        dark_image=thumbnail,
+                        size=thumbnail.size,
+                    )
+                    image_references.append(preview)
+                except (OSError, UnidentifiedImageError, ValueError):
+                    preview = None
+            title = photo_info["title"] or photo_info["filename"]
+            if photo_info["year"]:
+                title = f"{title}\n{photo_info['year']}"
+            already_marked = any(
+                item["personId"] == person_id for item in photo_info["people"]
+            )
+            ctk.CTkButton(
+                card,
+                text="" if preview is not None else "Náhled nelze načíst",
+                image=preview,
+                compound="top",
+                width=174,
+                height=110,
+                command=lambda item=photo_info: choose_photo(item),
+            ).grid(row=0, column=0, padx=8, pady=(8, 2), sticky="ew")
+            ctk.CTkLabel(
+                card, text=title, wraplength=160, justify="center", height=38
+            ).grid(row=1, column=0, padx=6, pady=2, sticky="ew")
+            ctk.CTkLabel(
+                card,
+                text="Již přiřazeno — klikněte pro zvětšení"
+                if already_marked
+                else "Klikněte na náhled pro přiřazení",
+                text_color="gray",
+                wraplength=160,
+                justify="center",
+            ).grid(row=2, column=0, padx=6, pady=(0, 7), sticky="ew")
+
+        actions = ctk.CTkFrame(window, fg_color="transparent")
+        actions.grid(row=2, column=0, padx=16, pady=(6, 14), sticky="ew")
+        actions.grid_columnconfigure(0, weight=1)
+        ctk.CTkButton(
+            actions,
+            text="Nahrát novou fotografii…",
+            command=lambda: upload_for_person(),
+        ).grid(row=0, column=0, padx=(0, 8), sticky="ew")
+        ctk.CTkButton(
+            actions,
+            text="Zavřít",
+            fg_color="transparent",
+            border_width=1,
+            text_color=("gray10", "gray90"),
+            command=window.destroy,
+        ).grid(row=0, column=1)
+
+        def upload_for_person() -> None:
+            photo_id = self._import_photo(window)
+            if photo_id:
+                finish_with_photo(photo_id)
+
+    def _import_photo(self, parent: tk.Misc) -> str | None:
+        path = filedialog.askopenfilename(
+            title="Vyberte fotografii",
+            parent=parent,
+            filetypes=[
+                ("Fotografie", "*.png *.jpg *.jpeg *.bmp *.gif *.webp *.tif *.tiff"),
+                ("Všechny soubory", "*.*"),
+            ],
+        )
+        if not path:
+            return None
+        try:
+            from PIL import Image, UnidentifiedImageError
+
+            image_data = Path(path).read_bytes()
+            with Image.open(BytesIO(image_data)) as image:
+                image_format = image.format
+                image.verify()
+            mime_type = Image.MIME.get(image_format or "")
+            if not mime_type:
+                raise ValueError("Tento formát fotografie není podporován.")
+            return self.store.add_photo(
+                Path(path).name, image_data, mime_type, title=Path(path).stem
+            )
+        except (OSError, UnidentifiedImageError, ValueError, sqlite3.Error) as error:
+            messagebox.showerror(
+                "Fotografii se nepodařilo přidat", str(error), parent=parent
+            )
+            return None
+
+    def _upload_photo(self, photo_list: ctk.CTkScrollableFrame) -> None:
+        parent = self.photo_manager_window or self
+        photo_id = self._import_photo(parent)
+        if not photo_id:
+            return
+        self._refresh_photo_manager(photo_list)
+        self._open_photo_editor(
+            photo_id, lambda: self._refresh_photo_manager_if_open(photo_list)
+        )
+
+    def _refresh_photo_manager_if_open(
+        self, photo_list: ctk.CTkScrollableFrame
+    ) -> None:
+        if (
+            self.photo_manager_window
+            and self.photo_manager_window.winfo_exists()
+            and photo_list.winfo_exists()
+        ):
+            self._refresh_photo_manager(photo_list)
+
+    def _delete_photo(self, photo_id: str, photo_list: ctk.CTkScrollableFrame) -> None:
+        if not messagebox.askyesno(
+            "Smazat fotografii",
+            "Fotografie a její označení osob budou odstraněny.",
+            parent=self.photo_manager_window,
+        ):
+            return
+        self.store.delete_photo(photo_id)
+        self._refresh_photo_manager(photo_list)
+
+    def _open_photo_editor(
+        self,
+        photo_id: str,
+        on_change: Callable[[], None] | None = None,
+        person_id: str | None = None,
+    ) -> None:
+        from PIL import Image, ImageTk, UnidentifiedImageError
+
+        photo = self.store.get_photo(photo_id)
+        if photo is None:
+            return
+        try:
+            with Image.open(BytesIO(photo["imageData"])) as source:
+                original = source.convert("RGB")
+        except (OSError, UnidentifiedImageError) as error:
+            messagebox.showerror("Fotografii nelze otevřít", str(error), parent=self)
+            return
+
+        window = ctk.CTkToplevel(self)
+        window.title(f"Označit osoby — {photo['title'] or photo['filename']}")
+        window.geometry("1120x760")
+        window.minsize(850, 560)
+        window.transient(self)
+        window.grid_columnconfigure(0, weight=1)
+        window.grid_rowconfigure(0, weight=1)
+        canvas = tk.Canvas(
+            window,
+            background="#1c1e22" if ctk.get_appearance_mode() == "Dark" else "#e8e8e8",
+            highlightthickness=0,
+        )
+        canvas.grid(row=0, column=0, padx=(12, 6), pady=12, sticky="nsew")
+        controls = ctk.CTkFrame(window, width=300)
+        controls.grid(row=0, column=1, padx=(6, 12), pady=12, sticky="nsew")
+        controls.grid_columnconfigure(0, weight=1)
+        ctk.CTkLabel(
+            controls, text="Označení osob", font=ctk.CTkFont(size=18, weight="bold")
+        ).grid(row=0, column=0, padx=14, pady=(14, 4), sticky="w")
+        ctk.CTkLabel(
+            controls,
+            text="Vyberte osobu a tažením myši obtáhněte její obličej. Rámeček se uloží automaticky.",
+            wraplength=260,
+            justify="left",
+        ).grid(row=1, column=0, padx=14, pady=(0, 12), sticky="w")
+
+        people = self.store.list_people()
+        person_picker = PersonPicker(
+            controls,
+            self,
+            people,
+            selected_id=(
+                person_id
+                if person_id in {person["id"] for person in people}
+                else (people[0]["id"] if people else None)
+            ),
+            allow_empty=False,
+            title="Vybrat osobu na fotografii",
+        )
+        person_picker.grid(row=2, column=0, padx=14, pady=(0, 12), sticky="ew")
+        ctk.CTkLabel(
+            controls, text="Označené osoby", font=ctk.CTkFont(size=15, weight="bold")
+        ).grid(row=3, column=0, padx=14, pady=(8, 4), sticky="w")
+        tags_frame = ctk.CTkScrollableFrame(controls, height=300)
+        tags_frame.grid(row=4, column=0, padx=8, pady=(0, 12), sticky="nsew")
+        controls.grid_rowconfigure(4, weight=1)
+
+        image_bounds: list[tuple[float, float, float, float] | None] = [None]
+        image_ref: list[Any] = [None]
+        drag_start: list[tuple[float, float] | None] = [None]
+        draft_rect: list[int | None] = [None]
+        annotations: list[dict[str, Any]] = list(photo["people"])
+        people_by_id = {person["id"]: self._display_name(person) for person in people}
+
+        def redraw_tags() -> None:
+            for item in tags_frame.winfo_children():
+                item.destroy()
+            if not annotations:
+                ctk.CTkLabel(tags_frame, text="Zatím nikdo není označen.").grid(
+                    row=0, column=0, padx=8, pady=8, sticky="w"
+                )
+                return
+            for index, item in enumerate(annotations):
+                color = (
+                    "#ff5252",
+                    "#42a5f5",
+                    "#66bb6a",
+                    "#ffca28",
+                    "#ab47bc",
+                    "#26c6da",
+                )[index % 6]
+                tag_row = ctk.CTkFrame(tags_frame)
+                tag_row.grid(row=index, column=0, padx=4, pady=3, sticky="ew")
+                tag_row.grid_columnconfigure(0, weight=1)
+                name = people_by_id.get(item["personId"], "Neznámá osoba")
+                ctk.CTkLabel(tag_row, text=f"■  {name}", text_color=color, anchor="w").grid(
+                    row=0, column=0, padx=8, pady=6, sticky="ew"
+                )
+                ctk.CTkButton(
+                    tag_row,
+                    text="×",
+                    width=30,
+                    command=lambda person_id=item["personId"]: remove_annotation(person_id),
+                ).grid(row=0, column=1, padx=4, pady=4)
+
+        def redraw_image() -> None:
+            canvas.delete("all")
+            canvas_width, canvas_height = max(canvas.winfo_width(), 2), max(canvas.winfo_height(), 2)
+            scale = min(
+                (canvas_width - 24) / original.width,
+                (canvas_height - 24) / original.height,
+                1.0,
+            )
+            scale = max(scale, 0.01)
+            display_width = max(1, int(original.width * scale))
+            display_height = max(1, int(original.height * scale))
+            left = (canvas_width - display_width) / 2
+            top = (canvas_height - display_height) / 2
+            rendered = original.resize(
+                (display_width, display_height), Image.Resampling.LANCZOS
+            )
+            image_ref[0] = ImageTk.PhotoImage(rendered)
+            canvas.create_image(left, top, anchor="nw", image=image_ref[0])
+            image_bounds[0] = (left, top, display_width, display_height)
+            for index, item in enumerate(annotations):
+                color = (
+                    "#ff5252",
+                    "#42a5f5",
+                    "#66bb6a",
+                    "#ffca28",
+                    "#ab47bc",
+                    "#26c6da",
+                )[index % 6]
+                x1 = left + item["x1"] * display_width
+                y1 = top + item["y1"] * display_height
+                x2 = left + item["x2"] * display_width
+                y2 = top + item["y2"] * display_height
+                canvas.create_rectangle(x1, y1, x2, y2, outline=color, width=3)
+                name = people_by_id.get(item["personId"], "Neznámá osoba")
+                canvas.create_text(
+                    x1 + 4, y1 + 4, text=name, anchor="nw", fill=color,
+                    font=("TkDefaultFont", 10, "bold"),
+                )
+
+        def point_in_photo(event: tk.Event) -> tuple[float, float] | None:
+            bounds = image_bounds[0]
+            if bounds is None:
+                return None
+            left, top, width, height = bounds
+            if not (left <= event.x <= left + width and top <= event.y <= top + height):
+                return None
+            return (event.x - left) / width, (event.y - top) / height
+
+        def start_rectangle(event: tk.Event) -> None:
+            point = point_in_photo(event)
+            if point is None or not people:
+                return
+            drag_start[0] = point
+            bounds = image_bounds[0]
+            assert bounds is not None
+            left, top, width, height = bounds
+            x, y = left + point[0] * width, top + point[1] * height
+            draft_rect[0] = canvas.create_rectangle(
+                x, y, x, y, outline="#67b7ff", width=2, dash=(5, 3)
+            )
+
+        def drag_rectangle(event: tk.Event) -> None:
+            if drag_start[0] is None or draft_rect[0] is None or image_bounds[0] is None:
+                return
+            left, top, width, height = image_bounds[0]
+            x = max(left, min(left + width, event.x))
+            y = max(top, min(top + height, event.y))
+            start_x = left + drag_start[0][0] * width
+            start_y = top + drag_start[0][1] * height
+            canvas.coords(draft_rect[0], start_x, start_y, x, y)
+
+        def finish_rectangle(event: tk.Event) -> None:
+            if drag_start[0] is None or image_bounds[0] is None:
+                return
+            bounds = image_bounds[0]
+            left, top, width, height = bounds
+            end = point_in_photo(event)
+            if end is None:
+                end = (
+                    max(0, min(1, (event.x - left) / width)),
+                    max(0, min(1, (event.y - top) / height)),
+                )
+            x1, x2 = sorted((drag_start[0][0], end[0]))
+            y1, y2 = sorted((drag_start[0][1], end[1]))
+            person_id = self._choice_id(person_picker.get())
+            draft = draft_rect[0]
+            if draft is not None:
+                canvas.delete(draft)
+            drag_start[0] = None
+            draft_rect[0] = None
+            if person_id is None or (x2 - x1) * width < 8 or (y2 - y1) * height < 8:
+                return
+            try:
+                self.store.set_photo_person(photo_id, person_id, x1, y1, x2, y2)
+                updated = self.store.get_photo(photo_id)
+                annotations[:] = updated["people"] if updated else []
+            except (ValueError, sqlite3.Error) as error:
+                messagebox.showerror("Označení se nepodařilo uložit", str(error), parent=window)
+                return
+            redraw_tags()
+            redraw_image()
+            if on_change:
+                on_change()
+
+        def remove_annotation(person_id: str) -> None:
+            self.store.remove_photo_person(photo_id, person_id)
+            annotations[:] = [
+                item for item in annotations if item["personId"] != person_id
+            ]
+            redraw_tags()
+            redraw_image()
+            if on_change:
+                on_change()
+
+        canvas.bind("<Configure>", lambda _event: redraw_image())
+        canvas.bind("<ButtonPress-1>", start_rectangle)
+        canvas.bind("<B1-Motion>", drag_rectangle)
+        canvas.bind("<ButtonRelease-1>", finish_rectangle)
+        redraw_tags()
+        window.after_idle(redraw_image)
+
+    def _export_json(self, include_photos: bool = True) -> None:
         path = filedialog.asksaveasfilename(
             title="Exportovat rodokmen",
             defaultextension=".json",
@@ -1670,11 +2683,21 @@ class GenealogyApp(ctk.CTk):
             return
         try:
             with open(path, "w", encoding="utf-8") as file:
-                json.dump(self.store.export_backup(), file, ensure_ascii=False, indent=2)
+                json.dump(
+                    self.store.export_backup(include_photos=include_photos),
+                    file,
+                    ensure_ascii=False,
+                    indent=2,
+                )
         except OSError as error:
             messagebox.showerror("Export se nezdařil", str(error), parent=self)
             return
-        messagebox.showinfo("Export dokončen", "Záloha rodokmenu byla uložena.", parent=self)
+        contents = "včetně fotografií" if include_photos else "bez fotografií"
+        messagebox.showinfo(
+            "Export dokončen",
+            f"Záloha rodokmenu byla uložena {contents}.",
+            parent=self,
+        )
 
     def _export_graph_pdf(self) -> None:
         filename = "".join(

@@ -41,26 +41,27 @@ jobs:
           --clean
           --onefile
           --windowed
-          --name Rodokmen
+          --name RodokmenPlus
+          --icon assets/rodokmen_plus.ico
           --collect-all customtkinter
-          --collect-all reportlab
+          --add-data "assets/rodokmen_plus.png;assets"
           main.py
 
       - name: Verify build output
         shell: pwsh
         run: |
           $files = @(Get-ChildItem dist -File)
-          if ($files.Count -ne 1 -or $files[0].Name -ne "Rodokmen.exe") {
-            throw "Build must produce only dist/Rodokmen.exe."
+          if ($files.Count -ne 1 -or $files[0].Name -ne "RodokmenPlus.exe") {
+            throw "Build must produce only dist/RodokmenPlus.exe."
           }
           if ($files[0].Length -lt 1MB) {
-            throw "Rodokmen.exe is unexpectedly small."
+            throw "RodokmenPlus.exe is unexpectedly small."
           }
 
       - name: Upload portable executable
         uses: actions/upload-artifact@v4
         with:
-          name: Rodokmen-Windows-x64
-          path: dist/Rodokmen.exe
+          name: RodokmenPlus-Windows-x64
+          path: dist/RodokmenPlus.exe
           if-no-files-found: error
           retention-days: 14

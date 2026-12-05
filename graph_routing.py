@@ -1,0 +1,612 @@
+"""Collision-avoiding orthogonal routes for family graph connectors."""
+
+from __future__ import annotations
+
+from collections import defaultdict
+from dataclasses import dataclass
+from heapq import heappop, heappush
+from math import ceil, floor
+from typing import Any
+
+
+Point = tuple[float, float]
+Cell = tuple[int, int]
+
+
+@dataclass(frozen=True)
+class BridgeCrossing:
+    point: Point
+    orientation: str
+
+
+@dataclass(frozen=True)
+class FamilySpoke:
+    person_id: str
+    role: str
+    points: tuple[Point, ...]
+    bridges: tuple[BridgeCrossing, ...] = ()
+
+
+@dataclass(frozen=True)
+class FamilyRoute:
+    family_id: str
+    union_type: str
+    family_kind: str
+    hub: Point
+    hub_radius: float
+    spokes: tuple[FamilySpoke, ...]
+
+
+def graph_routing_dimensions(
+    layout: dict[str, tuple[int, int]],
+    families: list[dict[str, Any]],
+) -> tuple[int, int, int]:
+    """Return column step, card height, and row step in unscaled graph units."""
+    by_generation: dict[int, list[dict[str, Any]]] = defaultdict(list)
+    left_ports: dict[str, int] = defaultdict(int)
+    right_ports: dict[str, int] = defaultdict(int)
+
+    for family in families:
+        partners, children = _family_members(family, layout)
+        if not children and len(partners) < 2:
+            continue
+        generation = _route_generation(partners, children, layout)
+        by_generation[generation].append(family)
+        for person_id in partners:
+            right_ports[person_id] += 1
+        for person_id in children:
+            left_ports[person_id] += 1
+
+    maximum_ports = max(
+        max(left_ports.values(), default=0),
+        max(right_ports.values(), default=0),
+    )
+    generation_gaps = []
+    for items in by_generation.values():
+        required_width = 40
+        for family in items:
+            partners, children = _family_members(family, layout)
+            radius_cells = _hub_radius_cells(len(set(partners + children)))
+            required_width += 16 * radius_cells + 12
+        generation_gaps.append(required_width)
+    gap_width = max([64, *generation_gaps])
+    column_step = 218 + gap_width
+    card_height = max(98, 28 + max(0, maximum_ports - 1) * 12)
+    row_gaps = []
+    for items in by_generation.values():
+        family_member_counts = []
+        for family in items:
+            partners, children = _family_members(family, layout)
+            family_member_counts.append(len(set(partners + children)))
+        max_family_members = max(family_member_counts, default=0)
+        row_gaps.append(
+            min(
+                64,
+                max(0, len(items) - 1) * 2
+                + max(0, max_family_members - 4) * 4,
+            )
+        )
+    row_step = card_height + 24 + max(row_gaps, default=0)
+    return column_step, card_height, row_step
+
+
+def route_family_connectors(
+    layout: dict[str, tuple[int, int]],
+    families: list[dict[str, Any]],
+    positions: dict[str, Point],
+    *,
+    card_width: float,
+    card_height: float,
+    column_step: float,
+    grid_step: float,
+    clearance: float,
+) -> list[FamilyRoute]:
+    """Route all family spokes, retrying with visible crossings if needed."""
+    try:
+        return _route_family_connectors(
+            layout,
+            families,
+            positions,
+            card_width=card_width,
+            card_height=card_height,
+            column_step=column_step,
+            grid_step=grid_step,
+            clearance=clearance,
+            allow_crossings=False,
+        )
+    except RuntimeError:
+        return _route_family_connectors(
+            layout,
+            families,
+            positions,
+            card_width=card_width,
+            card_height=card_height,
+            column_step=column_step,
+            grid_step=grid_step,
+            clearance=clearance,
+            allow_crossings=True,
+        )
+
+
+def _route_family_connectors(
+    layout: dict[str, tuple[int, int]],
+    families: list[dict[str, Any]],
+    positions: dict[str, Point],
+    *,
+    card_width: float,
+    card_height: float,
+    column_step: float,
+    grid_step: float,
+    clearance: float,
+    allow_crossings: bool,
+) -> list[FamilyRoute]:
+    """Route family spokes using strict or bridge-enabled path constraints."""
+    if not positions:
+        return []
+    if grid_step <= 0 or clearance < 0:
+        raise ValueError("Mřížka trasování musí mít kladný krok a nezápornou mezeru.")
+
+    grouped: dict[int, list[tuple[int, dict[str, Any], list[str], list[str]]]] = defaultdict(list)
+    for index, family in enumerate(families):
+        partners, children = _family_members(family, positions)
+        if not children and len(partners) < 2:
+            continue
+        generation = _route_generation(partners, children, layout)
+        grouped[generation].append((index, family, partners, children))
+
+    family_meta: list[dict[str, Any]] = []
+    for generation, items in grouped.items():
+        items.sort(
+            key=lambda item: (
+                _median(positions[person_id][1] for person_id in item[2] + item[3]),
+                str(item[1].get("id", item[0])),
+            )
+        )
+        gap_width = column_step - card_width
+        parent_x = next(
+            (
+                positions[person_id][0]
+                for _index, _family, partners, _children in items
+                for person_id in partners
+                if layout[person_id][0] == generation
+            ),
+            None,
+        )
+        if parent_x is None:
+            child_x = positions[items[0][3][0]][0]
+            parent_x = child_x - column_step
+        left_edge = parent_x + card_width / 2
+        total_hub_width = sum(
+            (2 * _hub_radius_cells(len(set(partners + children))) + 1.5)
+            * grid_step
+            for _index, _family, partners, children in items
+        )
+        cursor = left_edge + (gap_width - total_hub_width) / 2
+        for index, family, partners, children in items:
+            member_ids = list(dict.fromkeys(partners + children))
+            radius_cells = _hub_radius_cells(len(member_ids))
+            hub_x = cursor + radius_cells * grid_step + 0.75 * grid_step
+            hub_y = _median(positions[person_id][1] for person_id in member_ids)
+            hub = (_snap(hub_x, grid_step), _snap(hub_y, grid_step))
+            family_meta.append(
+                {
+                    "index": index,
+                    "family": family,
+                    "family_id": str(family.get("id", f"family-{index}")),
+                    "partners": partners,
+                    "children": children,
+                    "members": member_ids,
+                    "hub": hub,
+                    "radius_cells": radius_cells,
+                }
+            )
+            cursor += (2 * radius_cells + 1.5) * grid_step
+
+    side_ports: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
+    for meta in family_meta:
+        hub_x = meta["hub"][0]
+        for person_id in meta["members"]:
+            side = "right" if hub_x > positions[person_id][0] else "left"
+            side_ports[(person_id, side)].append(meta)
+    port_y: dict[tuple[str, str, str], float] = {}
+    for (person_id, side), metas in side_ports.items():
+        metas.sort(key=lambda meta: (meta["hub"][1], meta["hub"][0], meta["family_id"]))
+        spacing = min(grid_step * 2, max(grid_step, card_height / (len(metas) + 1)))
+        center_y = positions[person_id][1]
+        for index, meta in enumerate(metas):
+            port_y[(meta["family_id"], person_id, side)] = _snap(
+                center_y + (index - (len(metas) - 1) / 2) * spacing,
+                grid_step,
+            )
+
+    start_cells: dict[tuple[str, str], Cell] = {}
+    for meta in family_meta:
+        for person_id in meta["members"]:
+            center_x, _center_y = positions[person_id]
+            side = "right" if meta["hub"][0] > center_x else "left"
+            edge_x = center_x + (card_width / 2 if side == "right" else -card_width / 2)
+            start_x = _snap(
+                edge_x + (clearance + grid_step) * (1 if side == "right" else -1),
+                grid_step,
+            )
+            edge_y = port_y[(meta["family_id"], person_id, side)]
+            start_cells[(meta["family_id"], person_id)] = _cell(
+                (start_x, edge_y), grid_step
+            )
+    protected_start_cells = set(start_cells.values())
+
+    min_x = min(x - card_width / 2 for x, _y in positions.values())
+    max_x = max(x + card_width / 2 for x, _y in positions.values())
+    min_y = min(y - card_height / 2 for _x, y in positions.values())
+    max_y = max(y + card_height / 2 for _x, y in positions.values())
+    margin = (256 if allow_crossings else 64) * grid_step / 8
+    bounds = (
+        floor((min_x - margin) / grid_step),
+        floor((min_y - margin) / grid_step),
+        ceil((max_x + margin) / grid_step),
+        ceil((max_y + margin) / grid_step),
+    )
+
+    card_cells: set[Cell] = set()
+    for center_x, center_y in positions.values():
+        _block_rectangle(
+            card_cells,
+            center_x - card_width / 2 - clearance,
+            center_y - card_height / 2 - clearance,
+            center_x + card_width / 2 + clearance,
+            center_y + card_height / 2 + clearance,
+            grid_step,
+        )
+    all_hub_cells: set[Cell] = set()
+    for meta in family_meta:
+        hub_cell = _cell(meta["hub"], grid_step)
+        hub_radius = meta["radius_cells"]
+        cells = {
+            (hub_cell[0] + dx, hub_cell[1] + dy)
+            for dx in range(-hub_radius, hub_radius + 1)
+            for dy in range(-hub_radius, hub_radius + 1)
+        }
+        all_hub_cells.update(cells)
+
+    blocked_cells = card_cells | all_hub_cells | protected_start_cells
+    routes_by_id: dict[str, FamilyRoute] = {}
+    occupied_cells: set[Cell] = set()
+    occupied_edges: set[tuple[Cell, Cell]] = set()
+    crossing_axes: dict[Cell, int] = {}
+    crossed_cells: set[Cell] = set()
+    for meta in sorted(
+        family_meta,
+        key=lambda item: (item["hub"][1], item["family_id"]),
+    ):
+        family_id = meta["family_id"]
+        family = meta["family"]
+        hub = meta["hub"]
+        hub_cell = _cell(hub, grid_step)
+        candidate_ports = _hub_ports(hub_cell, meta["radius_cells"])
+        spokes: list[FamilySpoke] = []
+        # Route near members first to avoid long spokes sealing off close sibling ports.
+        members = sorted(
+            meta["members"],
+            key=lambda person_id: (
+                abs(positions[person_id][0] - hub[0])
+                + abs(positions[person_id][1] - hub[1]),
+                person_id,
+            ),
+        )
+        for person_id in members:
+            center_x, _center_y = positions[person_id]
+            side = "right" if hub[0] > center_x else "left"
+            edge_x = center_x + (card_width / 2 if side == "right" else -card_width / 2)
+            edge_y = port_y[(family_id, person_id, side)]
+            start_x = _snap(
+                edge_x + (clearance + grid_step) * (1 if side == "right" else -1),
+                grid_step,
+            )
+            start_cell = _cell((start_x, edge_y), grid_step)
+            chosen_path: list[Cell] | None = None
+            chosen_goal: Cell | None = None
+            if allow_crossings:
+                available_goals = set(candidate_ports) - occupied_cells
+                if available_goals:
+                    chosen_path = _a_star(
+                        start_cell,
+                        available_goals,
+                        blocked_cells,
+                        bounds,
+                        max_expansions=500_000,
+                        occupied_edges=occupied_edges,
+                        crossing_axes=crossing_axes,
+                        crossed_cells=crossed_cells,
+                    )
+                    if chosen_path:
+                        chosen_goal = chosen_path[-1]
+            else:
+                for goal in sorted(
+                    candidate_ports,
+                    key=lambda cell: (
+                        abs(cell[0] - start_cell[0]) + abs(cell[1] - start_cell[1]),
+                        cell[1],
+                        cell[0],
+                    ),
+                ):
+                    if goal in occupied_cells:
+                        continue
+                    search_margin = 64
+                    local_bounds = (
+                        max(bounds[0], min(start_cell[0], goal[0]) - search_margin),
+                        max(bounds[1], min(start_cell[1], goal[1]) - search_margin),
+                        min(bounds[2], max(start_cell[0], goal[0]) + search_margin),
+                        min(bounds[3], max(start_cell[1], goal[1]) + search_margin),
+                    )
+                    path = _a_star(
+                        start_cell,
+                        goal,
+                        blocked_cells,
+                        local_bounds,
+                        max_expansions=30_000,
+                    )
+                    if path is not None:
+                        chosen_path = path
+                        chosen_goal = goal
+                        break
+            if chosen_path is None or chosen_goal is None:
+                raise RuntimeError(
+                    f"Nepodařilo se bezpečně propojit osobu {person_id} "
+                    f"v rodinné vazbě {family_id}."
+                )
+
+            points: list[Point] = [
+                (edge_x, edge_y),
+                (start_x, edge_y),
+            ]
+            points.extend(
+                (cell[0] * grid_step, cell[1] * grid_step) for cell in chosen_path
+            )
+            compressed = tuple(_compress(points))
+            bridges: list[BridgeCrossing] = []
+            if allow_crossings:
+                for path_index in range(1, len(chosen_path) - 1):
+                    cell = chosen_path[path_index]
+                    existing_axis = crossing_axes.get(cell)
+                    new_axis = _cell_axis(chosen_path[path_index - 1], cell)
+                    if (
+                        existing_axis in (1, 2)
+                        and new_axis != existing_axis
+                        and new_axis == _cell_axis(cell, chosen_path[path_index + 1])
+                    ):
+                        bridges.append(
+                            BridgeCrossing(
+                                (cell[0] * grid_step, cell[1] * grid_step),
+                                "horizontal" if new_axis == 1 else "vertical",
+                            )
+                        )
+                        crossed_cells.add(cell)
+
+                for first, second in zip(chosen_path, chosen_path[1:]):
+                    occupied_edges.add(_edge(first, second))
+                crossing_axes.setdefault(chosen_path[0], 0)
+                crossing_axes.setdefault(chosen_path[-1], 0)
+                for path_index in range(1, len(chosen_path) - 1):
+                    cell = chosen_path[path_index]
+                    before_axis = _cell_axis(chosen_path[path_index - 1], cell)
+                    after_axis = _cell_axis(cell, chosen_path[path_index + 1])
+                    existing_axis = crossing_axes.get(cell)
+                    if existing_axis in (1, 2) and before_axis == after_axis:
+                        crossing_axes[cell] = existing_axis | before_axis
+                    elif existing_axis is None:
+                        crossing_axes[cell] = before_axis if before_axis == after_axis else 0
+            role = (
+                "partner"
+                if person_id in meta["partners"]
+                else "sibling"
+                if not meta["partners"]
+                else "child"
+            )
+            spokes.append(FamilySpoke(person_id, role, compressed, tuple(bridges)))
+            occupied_cells.update(chosen_path)
+            occupied_cells.add(chosen_goal)
+            blocked_cells.update(chosen_path)
+
+        routes_by_id[family_id] = FamilyRoute(
+            family_id=family_id,
+            union_type=str(family.get("unionType", "unknown")),
+            family_kind=str(family.get("kind", "union")),
+            hub=hub,
+            hub_radius=max(1.5, meta["radius_cells"]) * grid_step,
+            spokes=tuple(spokes),
+        )
+    return [routes_by_id[meta["family_id"]] for meta in family_meta]
+
+
+def _family_members(
+    family: dict[str, Any], known_people: dict[str, Any]
+) -> tuple[list[str], list[str]]:
+    partners = list(
+        dict.fromkeys(
+            person_id
+            for person_id in (family.get("partner1Id"), family.get("partner2Id"))
+            if person_id in known_people
+        )
+    )
+    children = list(
+        dict.fromkeys(
+            child["childId"]
+            for child in family.get("children", [])
+            if child.get("childId") in known_people
+        )
+    )
+    return partners, children
+
+
+def _route_generation(
+    partners: list[str],
+    children: list[str],
+    layout: dict[str, tuple[int, int]],
+) -> int:
+    if partners:
+        return min(layout[person_id][0] for person_id in partners)
+    return max(layout[person_id][0] for person_id in children) + 1
+
+
+def _hub_radius_cells(member_count: int) -> int:
+    return max(1, ceil(member_count / 8))
+
+
+def _median(values: Any) -> float:
+    ordered = sorted(values)
+    middle = len(ordered) // 2
+    if len(ordered) % 2:
+        return float(ordered[middle])
+    return (ordered[middle - 1] + ordered[middle]) / 2
+
+
+def _snap(value: float, grid_step: float) -> float:
+    return round(value / grid_step) * grid_step
+
+
+def _cell(point: Point, grid_step: float) -> Cell:
+    return round(point[0] / grid_step), round(point[1] / grid_step)
+
+
+def _block_rectangle(
+    blocked: set[Cell],
+    left: float,
+    top: float,
+    right: float,
+    bottom: float,
+    grid_step: float,
+) -> None:
+    for x in range(floor(left / grid_step), ceil(right / grid_step) + 1):
+        for y in range(floor(top / grid_step), ceil(bottom / grid_step) + 1):
+            blocked.add((x, y))
+
+
+def _hub_ports(center: Cell, radius: int) -> list[Cell]:
+    cx, cy = center
+    ports = {
+        (cx + dx, cy + dy)
+        for dx in range(-radius, radius + 1)
+        for dy in range(-radius, radius + 1)
+        if max(abs(dx), abs(dy)) == radius
+    }
+    return sorted(ports)
+
+
+def _a_star(
+    start: Cell,
+    goal: Cell | set[Cell],
+    blocked: set[Cell],
+    bounds: tuple[int, int, int, int],
+    *,
+    max_expansions: int,
+    occupied_edges: set[tuple[Cell, Cell]] | None = None,
+    crossing_axes: dict[Cell, int] | None = None,
+    crossed_cells: set[Cell] | None = None,
+) -> list[Cell] | None:
+    goals = goal if isinstance(goal, set) else {goal}
+    if start in goals:
+        return [start]
+
+    def heuristic(cell: Cell) -> int:
+        return min(_manhattan(cell, target) for target in goals)
+
+    min_x, min_y, max_x, max_y = bounds
+    directions = ((1, 0), (0, 1), (-1, 0), (0, -1))
+    start_state = (start[0], start[1], -1)
+    pending: list[tuple[float, float, tuple[int, int, int]]] = []
+    heappush(pending, (heuristic(start), 0.0, start_state))
+    previous: dict[tuple[int, int, int], tuple[int, int, int] | None] = {
+        start_state: None
+    }
+    best_cost = {start_state: 0.0}
+    final_state: tuple[int, int, int] | None = None
+    expansions = 0
+
+    while pending:
+        _priority, cost, state = heappop(pending)
+        x, y, last_direction = state
+        if (x, y) in goals:
+            final_state = state
+            break
+        if cost != best_cost.get(state):
+            continue
+        expansions += 1
+        if expansions > max_expansions:
+            break
+        for direction, (dx, dy) in enumerate(directions):
+            next_cell = (x + dx, y + dy)
+            if not (min_x <= next_cell[0] <= max_x and min_y <= next_cell[1] <= max_y):
+                continue
+            if occupied_edges is not None and _edge((x, y), next_cell) in occupied_edges:
+                continue
+            if next_cell in blocked and next_cell not in goals:
+                crossing_axis = crossing_axes.get(next_cell) if crossing_axes else None
+                if (
+                    crossing_axis not in (1, 2)
+                    or (crossed_cells is not None and next_cell in crossed_cells)
+                ):
+                    continue
+            if crossing_axes is not None and (x, y) in crossing_axes:
+                crossing_axis = crossing_axes[(x, y)]
+                crossing_direction = 3 - crossing_axis if crossing_axis in (1, 2) else 0
+                if (
+                    crossing_direction == 0
+                    or last_direction not in (0, 1, 2, 3)
+                    or _direction_axis(last_direction) != crossing_direction
+                    or _direction_axis(direction) != crossing_direction
+                    or (crossed_cells is not None and (x, y) in crossed_cells)
+                ):
+                    continue
+            next_cost = cost + 1 + (0.25 if last_direction not in (-1, direction) else 0)
+            next_state = (next_cell[0], next_cell[1], direction)
+            if next_cost >= best_cost.get(next_state, float("inf")):
+                continue
+            best_cost[next_state] = next_cost
+            previous[next_state] = state
+            heappush(
+                pending,
+                (next_cost + heuristic(next_cell), next_cost, next_state),
+            )
+
+    if final_state is None:
+        return None
+    path: list[Cell] = []
+    state: tuple[int, int, int] | None = final_state
+    while state is not None:
+        path.append((state[0], state[1]))
+        state = previous[state]
+    path.reverse()
+    return path
+
+
+def _manhattan(first: Cell, second: Cell) -> int:
+    return abs(first[0] - second[0]) + abs(first[1] - second[1])
+
+
+def _direction_axis(direction: int) -> int:
+    return 1 if direction in (0, 2) else 2
+
+
+def _cell_axis(first: Cell, second: Cell) -> int:
+    return 1 if first[1] == second[1] else 2
+
+
+def _edge(first: Cell, second: Cell) -> tuple[Cell, Cell]:
+    return (first, second) if first < second else (second, first)
+
+
+def _compress(points: list[Point]) -> list[Point]:
+    compact: list[Point] = []
+    for point in points:
+        if compact and point == compact[-1]:
+            continue
+        compact.append(point)
+        while len(compact) >= 3:
+            first, middle, last = compact[-3:]
+            if (first[0] == middle[0] == last[0]) or (
+                first[1] == middle[1] == last[1]
+            ):
+                compact.pop(-2)
+            else:
+                break
+    return compact
