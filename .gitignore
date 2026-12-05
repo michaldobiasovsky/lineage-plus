@@ -5,3 +5,4 @@ dist/
 *.spec
 *.pdf
 *.sqlite3
+*.sqlite3-*

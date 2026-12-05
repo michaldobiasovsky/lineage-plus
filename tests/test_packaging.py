@@ -16,7 +16,7 @@ class DatabasePathTests(unittest.TestCase):
             ):
                 self.assertEqual(
                     main._database_path(),
-                    executable.with_name("rodokmen.sqlite3"),
+                    executable.resolve().with_name("rodokmen.sqlite3"),
                 )
 
     def test_source_app_stores_database_next_to_source(self):
