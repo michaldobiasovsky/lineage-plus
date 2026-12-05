@@ -1,0 +1,1975 @@
+"""Normalized SQLite persistence and JSON backup support for family trees."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+import uuid
+from collections import defaultdict, deque
+from pathlib import Path
+from typing import Any
+
+
+PERSON_FIELDS = (
+    "firstName",
+    "lastName",
+    "maidenName",
+    "spouse",
+    "birth",
+    "death",
+    "place",
+    "occupation",
+    "lineage",
+    "notes",
+    "fatherId",
+    "motherId",
+    "isSiblingOf",
+    "avatar",
+    "gender",
+)
+
+TEXT_FIELDS = {
+    "firstName",
+    "lastName",
+    "maidenName",
+    "spouse",
+    "birth",
+    "death",
+    "place",
+    "occupation",
+    "lineage",
+    "notes",
+    "avatar",
+}
+
+UNION_TYPES = {"marriage", "partnership", "unmarried", "biological", "unknown"}
+CHILD_RELATIONSHIP_TYPES = {"biological", "adopted", "foster", "step", "unknown"}
+PARENT_ROLES = {"father", "mother", "parent"}
+EVENT_TYPES = {
+    "birth",
+    "baptism",
+    "marriage",
+    "divorce",
+    "death",
+    "burial",
+    "residence",
+    "occupation",
+    "relationship_note",
+    "other",
+}
+
+
+def format_life_date(value: Any, symbol: str) -> str:
+    """Normalize legacy leading date marks and prefix the requested symbol."""
+    text = str(value or "").strip()
+    while text.startswith(("*", "†", "✝", "+")):
+        text = text[1:].lstrip()
+    return f"{symbol} {text}" if text else ""
+
+
+def build_graph_layout(
+    people: list[dict[str, Any]],
+    root_id: str | None,
+    families: list[dict[str, Any]] | None = None,
+) -> dict[str, tuple[int, int]]:
+    """Return generation and row positions from family links for every person."""
+    by_id = {person["id"]: person for person in people}
+    if not by_id:
+        return {}
+    if families is None:
+        families = _legacy_families(people)
+
+    adjacency: dict[str, list[tuple[str, int]]] = defaultdict(list)
+    for family in families:
+        parents = [
+            partner_id
+            for partner_id in (family.get("partner1Id"), family.get("partner2Id"))
+            if partner_id in by_id
+        ]
+        children = [
+            child["childId"]
+            for child in family.get("children", [])
+            if child.get("childId") in by_id
+        ]
+        if len(parents) == 2:
+            adjacency[parents[0]].append((parents[1], 0))
+            adjacency[parents[1]].append((parents[0], 0))
+        for parent_id in parents:
+            for child_id in children:
+                adjacency[parent_id].append((child_id, -1))
+                adjacency[child_id].append((parent_id, 1))
+        for index, person_id in enumerate(children):
+            for sibling_id in children[index + 1 :]:
+                adjacency[person_id].append((sibling_id, 0))
+                adjacency[sibling_id].append((person_id, 0))
+
+    generations: dict[str, int] = {}
+    starts = [root_id] if root_id in by_id else []
+    starts.extend(person_id for person_id in by_id if person_id not in starts)
+    for start in starts:
+        if start is None or start in generations:
+            continue
+        generations[start] = 0
+        queue = deque([start])
+        while queue:
+            person_id = queue.popleft()
+            for neighbor_id, offset in adjacency.get(person_id, []):
+                if neighbor_id in generations:
+                    continue
+                generations[neighbor_id] = generations[person_id] + offset
+                queue.append(neighbor_id)
+
+    row_by_generation: dict[int, int] = defaultdict(int)
+    positions: dict[str, tuple[int, int]] = {}
+    for person_id, generation in generations.items():
+        positions[person_id] = (generation, row_by_generation[generation])
+        row_by_generation[generation] += 1
+    return positions
+
+
+def resolve_graph_genders(
+    people: list[dict[str, Any]],
+    families: list[dict[str, Any]],
+) -> dict[str, str]:
+    """Use explicit gender first, then unambiguous father/mother roles."""
+    genders = {
+        person["id"]: person.get("gender")
+        if person.get("gender") in ("male", "female")
+        else ""
+        for person in people
+    }
+    role_evidence: dict[str, set[str]] = defaultdict(set)
+    for family in families:
+        for person_id, role in (
+            (family.get("partner1Id"), family.get("partner1Role")),
+            (family.get("partner2Id"), family.get("partner2Role")),
+        ):
+            if person_id in genders and role in ("father", "mother"):
+                role_evidence[person_id].add("male" if role == "father" else "female")
+    for person_id, evidence in role_evidence.items():
+        if not genders[person_id] and len(evidence) == 1:
+            genders[person_id] = next(iter(evidence))
+    return genders
+
+
+def _legacy_families(people: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    by_parent_pair: dict[tuple[str | None, str | None], list[str]] = defaultdict(list)
+    by_id = {person["id"]: person for person in people}
+    for person in people:
+        father_id = person.get("fatherId")
+        mother_id = person.get("motherId")
+        if father_id or mother_id:
+            by_parent_pair[(father_id, mother_id)].append(person["id"])
+
+    families: list[dict[str, Any]] = []
+    for (father_id, mother_id), child_ids in by_parent_pair.items():
+        families.append(
+            {
+                "partner1Id": father_id or mother_id,
+                "partner2Id": mother_id if father_id else None,
+                "partner1Role": "father" if father_id else "mother",
+                "partner2Role": "mother",
+                "children": [{"childId": child_id} for child_id in child_ids],
+            }
+        )
+
+    sibling_groups: list[set[str]] = []
+    for person in people:
+        for sibling_id in person.get("siblingIds", []):
+            if sibling_id in by_id and sibling_id != person["id"]:
+                matching_groups = [
+                    group
+                    for group in sibling_groups
+                    if person["id"] in group or sibling_id in group
+                ]
+                if not matching_groups:
+                    sibling_groups.append({person["id"], sibling_id})
+                    continue
+                merged_group = {person["id"], sibling_id}
+                for group in matching_groups:
+                    merged_group.update(group)
+                    sibling_groups.remove(group)
+                sibling_groups.append(merged_group)
+    for group in sibling_groups:
+        if any(group.issubset(set(family["childId"] for family in item["children"])) for item in families):
+            continue
+        families.append(
+            {
+                "kind": "sibling_group",
+                "children": [{"childId": person_id} for person_id in group],
+            }
+        )
+    return families
+
+
+class GenealogyStore:
+    """Owns the normalized local genealogy database and validates relationships."""
+
+    def __init__(self, path: str | Path):
+        self.path = Path(path)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.connection = sqlite3.connect(self.path)
+        self.connection.row_factory = sqlite3.Row
+        self.connection.execute("PRAGMA foreign_keys = ON")
+        self._create_schema()
+
+    def _create_schema(self) -> None:
+        tables = {
+            row[0]
+            for row in self.connection.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table'"
+            )
+        }
+        has_legacy_people = "people" in tables and "persons" not in tables
+        with self.connection:
+            if has_legacy_people:
+                self.connection.execute("ALTER TABLE people RENAME TO legacy_people")
+            self._create_normalized_tables()
+            self._seed_metadata()
+            if has_legacy_people:
+                self._migrate_legacy_people()
+                self.connection.execute("DELETE FROM legacy_people")
+                self.connection.execute("DROP TABLE IF EXISTS sibling_links")
+                self.connection.execute("DROP TABLE legacy_people")
+            self.connection.execute(
+                "INSERT INTO metadata(key, value) VALUES ('schema_version', '1') "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value"
+            )
+
+    def _create_normalized_tables(self) -> None:
+        statements = (
+            """
+            CREATE TABLE IF NOT EXISTS metadata (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS persons (
+                id TEXT PRIMARY KEY,
+                given_name TEXT NOT NULL DEFAULT '',
+                birth_surname TEXT NOT NULL DEFAULT '',
+                current_surname TEXT NOT NULL DEFAULT '',
+                gender TEXT NOT NULL DEFAULT '',
+                notes TEXT NOT NULL DEFAULT '',
+                lineage TEXT NOT NULL DEFAULT 'other',
+                avatar TEXT
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS places (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                parent_place_id TEXT REFERENCES places(id) ON DELETE SET NULL,
+                latitude REAL,
+                longitude REAL
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS families (
+                id TEXT PRIMARY KEY,
+                partner1_id TEXT REFERENCES persons(id) ON DELETE SET NULL,
+                partner2_id TEXT REFERENCES persons(id) ON DELETE SET NULL,
+                union_type TEXT NOT NULL DEFAULT 'unknown',
+                partner1_role TEXT NOT NULL DEFAULT 'parent',
+                partner2_role TEXT NOT NULL DEFAULT 'parent',
+                kind TEXT NOT NULL DEFAULT 'union',
+                CHECK (partner1_id IS NULL OR partner2_id IS NULL OR partner1_id != partner2_id),
+                CHECK (partner1_role IN ('father', 'mother', 'parent')),
+                CHECK (partner2_role IN ('father', 'mother', 'parent')),
+                CHECK (kind IN ('union', 'sibling_group'))
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS family_children (
+                family_id TEXT NOT NULL REFERENCES families(id) ON DELETE CASCADE,
+                child_id TEXT NOT NULL REFERENCES persons(id) ON DELETE CASCADE,
+                relationship_type TEXT NOT NULL DEFAULT 'unknown',
+                is_primary INTEGER NOT NULL DEFAULT 0 CHECK (is_primary IN (0, 1)),
+                PRIMARY KEY (family_id, child_id)
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS events (
+                id TEXT PRIMARY KEY,
+                event_type TEXT NOT NULL,
+                person_id TEXT REFERENCES persons(id) ON DELETE CASCADE,
+                family_id TEXT REFERENCES families(id) ON DELETE CASCADE,
+                place_id TEXT REFERENCES places(id) ON DELETE SET NULL,
+                event_date TEXT,
+                date_text TEXT NOT NULL DEFAULT '',
+                description TEXT NOT NULL DEFAULT '',
+                CHECK ((person_id IS NOT NULL) != (family_id IS NOT NULL))
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS sources (
+                id TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                archive TEXT NOT NULL DEFAULT ''
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS citations (
+                id TEXT PRIMARY KEY,
+                source_id TEXT NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
+                event_id TEXT NOT NULL REFERENCES events(id) ON DELETE CASCADE,
+                page_folio TEXT NOT NULL DEFAULT '',
+                media_url TEXT NOT NULL DEFAULT ''
+            )
+            """,
+            "CREATE INDEX IF NOT EXISTS idx_family_children_child ON family_children(child_id)",
+            "CREATE INDEX IF NOT EXISTS idx_events_person ON events(person_id)",
+            "CREATE INDEX IF NOT EXISTS idx_events_family ON events(family_id)",
+        )
+        for statement in statements:
+            self.connection.execute(statement)
+
+    def _seed_metadata(self) -> None:
+        self.connection.execute(
+            "INSERT OR IGNORE INTO metadata(key, value) VALUES ('title', 'Můj rodokmen')"
+        )
+        self.connection.execute(
+            "INSERT OR IGNORE INTO metadata(key, value) VALUES ('root_id', '')"
+        )
+        self.connection.execute(
+            "INSERT OR IGNORE INTO metadata(key, value) VALUES ('photos', '[]')"
+        )
+
+    def _migrate_legacy_people(self) -> None:
+        legacy_people = [
+            dict(row)
+            for row in self.connection.execute("SELECT * FROM legacy_people")
+        ]
+        for old in legacy_people:
+            self._insert_person(
+                old["id"],
+                {
+                    "firstName": old["first_name"],
+                    "lastName": old["last_name"],
+                    "maidenName": old["maiden_name"],
+                    "gender": old["gender"],
+                    "notes": old["notes"],
+                    "lineage": old["lineage"],
+                    "avatar": old["avatar"],
+                },
+            )
+
+        for old in legacy_people:
+            person_id = old["id"]
+            if old["birth"]:
+                self._insert_event(
+                    "birth", person_id=person_id, date_text=old["birth"]
+                )
+            if old["death"]:
+                self._insert_event(
+                    "death", person_id=person_id, date_text=old["death"]
+                )
+            if old["place"]:
+                place_id = self._get_or_create_place_id(old["place"])
+                self._insert_event(
+                    "residence", person_id=person_id, place_id=place_id
+                )
+            if old["occupation"]:
+                self._insert_event(
+                    "occupation", person_id=person_id, description=old["occupation"]
+                )
+            if old["spouse"]:
+                self._insert_event(
+                    "relationship_note",
+                    person_id=person_id,
+                    description=old["spouse"],
+                )
+
+        for old in legacy_people:
+            if old["father_id"] or old["mother_id"]:
+                self._set_parent_links(
+                    old["id"], old["father_id"], old["mother_id"]
+                )
+
+        if self._table_exists("sibling_links"):
+            old_links = self.connection.execute(
+                "SELECT person_a, person_b FROM sibling_links"
+            ).fetchall()
+            for link in old_links:
+                first_id, second_id = link["person_a"], link["person_b"]
+                if self._share_family(first_id, second_id):
+                    continue
+                family_id = self._create_family_row(kind="sibling_group")
+                self._insert_family_child(family_id, first_id, "unknown", False)
+                self._insert_family_child(family_id, second_id, "unknown", False)
+
+    def _table_exists(self, name: str) -> bool:
+        return bool(
+            self.connection.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
+                (name,),
+            ).fetchone()
+        )
+
+    @property
+    def title(self) -> str:
+        return self._get_metadata("title") or "Můj rodokmen"
+
+    @title.setter
+    def title(self, value: str) -> None:
+        self._set_metadata("title", value.strip() or "Můj rodokmen")
+
+    @property
+    def root_id(self) -> str | None:
+        return self._get_metadata("root_id") or None
+
+    @root_id.setter
+    def root_id(self, value: str | None) -> None:
+        if value is not None and not self.connection.execute(
+            "SELECT 1 FROM persons WHERE id = ?", (value,)
+        ).fetchone():
+            raise ValueError("Kořenová osoba v rodokmenu neexistuje.")
+        self._set_metadata("root_id", value or "")
+
+    def _get_metadata(self, key: str) -> str:
+        row = self.connection.execute(
+            "SELECT value FROM metadata WHERE key = ?", (key,)
+        ).fetchone()
+        return str(row["value"]) if row else ""
+
+    def _set_metadata(self, key: str, value: str) -> None:
+        with self.connection:
+            self.connection.execute(
+                "INSERT INTO metadata(key, value) VALUES (?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (key, value),
+            )
+
+    def count(self) -> int:
+        return int(self.connection.execute("SELECT COUNT(*) FROM persons").fetchone()[0])
+
+    @staticmethod
+    def _clean_person(source: dict[str, Any]) -> dict[str, Any]:
+        result: dict[str, Any] = {}
+        for field in PERSON_FIELDS:
+            value = source.get(field)
+            if field in TEXT_FIELDS:
+                result[field] = "" if value is None else str(value)
+            elif field == "gender":
+                result[field] = value if value in ("male", "female") else ""
+            else:
+                result[field] = value or None
+        if not result["lineage"]:
+            result["lineage"] = "other"
+        return result
+
+    def _insert_person(self, person_id: str, values: dict[str, Any]) -> None:
+        cleaned = self._clean_person(values)
+        self.connection.execute(
+            """
+            INSERT INTO persons (
+                id, given_name, birth_surname, current_surname, gender, notes, lineage, avatar
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                person_id,
+                cleaned["firstName"],
+                cleaned["maidenName"],
+                cleaned["lastName"],
+                cleaned["gender"],
+                cleaned["notes"],
+                cleaned["lineage"],
+                cleaned["avatar"] or None,
+            ),
+        )
+
+    def _insert_event(
+        self,
+        event_type: str,
+        *,
+        person_id: str | None = None,
+        family_id: str | None = None,
+        place_id: str | None = None,
+        event_date: str | None = None,
+        date_text: str = "",
+        description: str = "",
+        event_id: str | None = None,
+    ) -> str:
+        new_id = event_id or str(uuid.uuid4())
+        self.connection.execute(
+            """
+            INSERT INTO events (
+                id, event_type, person_id, family_id, place_id,
+                event_date, date_text, description
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                new_id,
+                event_type,
+                person_id,
+                family_id,
+                place_id,
+                event_date,
+                date_text,
+                description,
+            ),
+        )
+        return new_id
+
+    def _get_or_create_place_id(self, name: str) -> str:
+        place_name = name.strip()
+        row = self.connection.execute(
+            "SELECT id FROM places WHERE name = ? ORDER BY rowid LIMIT 1",
+            (place_name,),
+        ).fetchone()
+        if row:
+            return str(row["id"])
+        place_id = str(uuid.uuid4())
+        self.connection.execute(
+            "INSERT INTO places(id, name) VALUES (?, ?)", (place_id, place_name)
+        )
+        return place_id
+
+    def _create_family_row(
+        self,
+        partner1_id: str | None = None,
+        partner2_id: str | None = None,
+        union_type: str = "unknown",
+        partner1_role: str = "parent",
+        partner2_role: str = "parent",
+        kind: str = "union",
+        family_id: str | None = None,
+    ) -> str:
+        family_id = family_id or str(uuid.uuid4())
+        self.connection.execute(
+            """
+            INSERT INTO families (
+                id, partner1_id, partner2_id, union_type,
+                partner1_role, partner2_role, kind
+            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                family_id,
+                partner1_id,
+                partner2_id,
+                union_type,
+                partner1_role,
+                partner2_role,
+                kind,
+            ),
+        )
+        return family_id
+
+    def _insert_family_child(
+        self,
+        family_id: str,
+        child_id: str,
+        relationship_type: str,
+        is_primary: bool,
+    ) -> None:
+        self.connection.execute(
+            """
+            INSERT INTO family_children (
+                family_id, child_id, relationship_type, is_primary
+            ) VALUES (?, ?, ?, ?)
+            ON CONFLICT(family_id, child_id) DO UPDATE SET
+                relationship_type = excluded.relationship_type,
+                is_primary = excluded.is_primary
+            """,
+            (family_id, child_id, relationship_type, int(is_primary)),
+        )
+
+    def _find_parent_family(
+        self, father_id: str | None, mother_id: str | None
+    ) -> str | None:
+        partner1_id = father_id or mother_id
+        partner2_id = mother_id if father_id else None
+        partner1_role = "father" if father_id else "mother"
+        row = self.connection.execute(
+            """
+            SELECT id FROM families
+            WHERE kind = 'union'
+              AND partner1_id IS ?
+              AND partner2_id IS ?
+              AND partner1_role = ?
+              AND partner2_role = 'mother'
+            ORDER BY rowid LIMIT 1
+            """,
+            (partner1_id, partner2_id, partner1_role),
+        ).fetchone()
+        return str(row["id"]) if row else None
+
+    def _set_parent_links(
+        self,
+        child_id: str,
+        father_id: str | None,
+        mother_id: str | None,
+    ) -> None:
+        if father_id == child_id or mother_id == child_id:
+            raise ValueError("Osoba nemůže být sama sobě rodičem.")
+        if father_id and mother_id and father_id == mother_id:
+            raise ValueError("Otec a matka nemohou být stejnou osobou.")
+        for parent_id in (father_id, mother_id):
+            if parent_id and not self.connection.execute(
+                "SELECT 1 FROM persons WHERE id = ?", (parent_id,)
+            ).fetchone():
+                raise ValueError("Vybraný rodič v rodokmenu neexistuje.")
+            if parent_id and self._is_ancestor(child_id, parent_id):
+                raise ValueError("Nelze vytvořit cyklus v rodokmenu.")
+
+        self.connection.execute(
+            "DELETE FROM family_children WHERE child_id = ? AND is_primary = 1",
+            (child_id,),
+        )
+        if not father_id and not mother_id:
+            return
+        family_id = self._find_parent_family(father_id, mother_id)
+        if family_id is None:
+            family_id = self._create_family_row(
+                partner1_id=father_id or mother_id,
+                partner2_id=mother_id if father_id else None,
+                union_type="unknown",
+                partner1_role="father" if father_id else "mother",
+                partner2_role="mother",
+            )
+        self._insert_family_child(family_id, child_id, "unknown", True)
+
+    def _is_ancestor(self, person_id: str, possible_ancestor_id: str) -> bool:
+        pending = [possible_ancestor_id]
+        visited: set[str] = set()
+        while pending:
+            current_id = pending.pop()
+            if current_id == person_id:
+                return True
+            if current_id in visited:
+                continue
+            visited.add(current_id)
+            pending.extend(
+                self._primary_parents(current_id)
+            )
+        return False
+
+    def _primary_parents(self, child_id: str) -> list[str]:
+        rows = self.connection.execute(
+            """
+            SELECT f.partner1_id, f.partner2_id, f.partner1_role, f.partner2_role
+            FROM family_children fc
+            JOIN families f ON f.id = fc.family_id
+            WHERE fc.child_id = ? AND fc.is_primary = 1
+            """,
+            (child_id,),
+        ).fetchall()
+        parents: list[str] = []
+        for row in rows:
+            for person_id, role in (
+                (row["partner1_id"], row["partner1_role"]),
+                (row["partner2_id"], row["partner2_role"]),
+            ):
+                if person_id and role in ("father", "mother"):
+                    parents.append(str(person_id))
+        return parents
+
+    def _share_family(self, first_id: str, second_id: str) -> bool:
+        return bool(
+            self.connection.execute(
+                """
+                SELECT 1 FROM family_children a
+                JOIN family_children b ON b.family_id = a.family_id
+                WHERE a.child_id = ? AND b.child_id = ? LIMIT 1
+                """,
+                (first_id, second_id),
+            ).fetchone()
+        )
+
+    def _sync_compat_event(
+        self, person_id: str, event_type: str, value: str, *, is_place: bool = False
+    ) -> None:
+        row = self.connection.execute(
+            "SELECT id, place_id FROM events WHERE person_id = ? AND event_type = ? "
+            "ORDER BY rowid LIMIT 1",
+            (person_id, event_type),
+        ).fetchone()
+        if is_place:
+            if value:
+                place_id = self._get_or_create_place_id(value)
+                if row:
+                    self.connection.execute(
+                        "UPDATE events SET place_id = ? WHERE id = ?",
+                        (place_id, row["id"]),
+                    )
+                else:
+                    self._insert_event(
+                        event_type, person_id=person_id, place_id=place_id
+                    )
+            elif row:
+                self.connection.execute("DELETE FROM events WHERE id = ?", (row["id"],))
+            return
+
+        if value:
+            if row:
+                column = "description" if event_type == "occupation" else "date_text"
+                self.connection.execute(
+                    f"UPDATE events SET {column} = ? WHERE id = ?",
+                    (value, row["id"]),
+                )
+            else:
+                self._insert_event(
+                    event_type,
+                    person_id=person_id,
+                    date_text=value if event_type != "occupation" else "",
+                    description=value if event_type == "occupation" else "",
+                )
+        elif row:
+            self.connection.execute("DELETE FROM events WHERE id = ?", (row["id"],))
+
+    def add_person(self, person: dict[str, Any] | None = None) -> str:
+        values = self._clean_person(person or {})
+        person_id = str(uuid.uuid4())
+        with self.connection:
+            self._insert_person(person_id, values)
+            if values["birth"] or values["death"] or values["place"] or values["occupation"]:
+                self._apply_legacy_events(person_id, values)
+            if values["fatherId"] or values["motherId"]:
+                self._set_parent_links(person_id, values["fatherId"], values["motherId"])
+            if self.root_id is None:
+                self.connection.execute(
+                    "UPDATE metadata SET value = ? WHERE key = 'root_id'", (person_id,)
+                )
+        return person_id
+
+    def add_relative(self, person_id: str, relation: str, parent_role: str = "") -> str:
+        anchor = self.get_person(person_id)
+        if anchor is None:
+            raise ValueError("Vybraná osoba už v rodokmenu není.")
+        values = self._clean_person({})
+        new_id = str(uuid.uuid4())
+        with self.connection:
+            if relation in ("father", "mother"):
+                field = "fatherId" if relation == "father" else "motherId"
+                if anchor[field]:
+                    raise ValueError("Tato osoba už má zadaného rodiče.")
+                values["firstName"] = "Nový otec" if relation == "father" else "Nová matka"
+                values["lineage"] = anchor["lineage"] or "other"
+                values["gender"] = "male" if relation == "father" else "female"
+            elif relation == "sibling":
+                values["fatherId"] = anchor["fatherId"]
+                values["motherId"] = anchor["motherId"]
+            elif relation == "child":
+                if parent_role not in ("father", "mother"):
+                    raise ValueError("U potomka je potřeba určit roli rodiče.")
+                values["fatherId" if parent_role == "father" else "motherId"] = person_id
+                values["lineage"] = anchor["lineage"] or "other"
+            else:
+                raise ValueError("Neznámý typ příbuzenského vztahu.")
+
+            self._insert_person(new_id, values)
+            if relation in ("father", "mother"):
+                self._set_parent_links(
+                    person_id,
+                    new_id if relation == "father" else anchor["fatherId"],
+                    new_id if relation == "mother" else anchor["motherId"],
+                )
+            elif relation in ("child", "sibling"):
+                self._set_parent_links(new_id, values["fatherId"], values["motherId"])
+                if relation == "sibling" and not (
+                    values["fatherId"] or values["motherId"]
+                ):
+                    family_id = self._create_family_row(kind="sibling_group")
+                    self._insert_family_child(family_id, person_id, "unknown", False)
+                    self._insert_family_child(family_id, new_id, "unknown", False)
+        return new_id
+
+    def _apply_legacy_events(self, person_id: str, values: dict[str, Any]) -> None:
+        for field, event_type in (("birth", "birth"), ("death", "death")):
+            if values[field]:
+                self._insert_event(event_type, person_id=person_id, date_text=values[field])
+        if values["place"]:
+            place_id = self._get_or_create_place_id(values["place"])
+            self._insert_event("residence", person_id=person_id, place_id=place_id)
+        if values["occupation"]:
+            self._insert_event(
+                "occupation", person_id=person_id, description=values["occupation"]
+            )
+        if values["spouse"]:
+            self._insert_event(
+                "relationship_note", person_id=person_id, description=values["spouse"]
+            )
+
+    def save_person(self, person_id: str, values: dict[str, Any]) -> None:
+        existing = self.get_person(person_id)
+        if existing is None:
+            raise ValueError("Vybraná osoba už v rodokmenu není.")
+        cleaned = self._clean_person({**existing, **values})
+        with self.connection:
+            self.connection.execute(
+                """
+                UPDATE persons
+                SET given_name = ?, birth_surname = ?, current_surname = ?,
+                    gender = ?, notes = ?, lineage = ?, avatar = ?
+                WHERE id = ?
+                """,
+                (
+                    cleaned["firstName"],
+                    cleaned["maidenName"],
+                    cleaned["lastName"],
+                    cleaned["gender"],
+                    cleaned["notes"],
+                    cleaned["lineage"],
+                    cleaned["avatar"] or None,
+                    person_id,
+                ),
+            )
+            if "fatherId" in values or "motherId" in values:
+                self._set_parent_links(
+                    person_id,
+                    cleaned["fatherId"],
+                    cleaned["motherId"],
+                )
+            for field, event_type in (("birth", "birth"), ("death", "death")):
+                if field in values:
+                    self._sync_compat_event(person_id, event_type, cleaned[field])
+            if "place" in values:
+                self._sync_compat_event(
+                    person_id, "residence", cleaned["place"], is_place=True
+                )
+            if "occupation" in values:
+                self._sync_compat_event(
+                    person_id, "occupation", cleaned["occupation"]
+                )
+
+    def _person_display_name(self, person_id: str | None) -> str:
+        if not person_id:
+            return ""
+        row = self.connection.execute(
+            "SELECT given_name, current_surname FROM persons WHERE id = ?",
+            (person_id,),
+        ).fetchone()
+        if row is None:
+            return ""
+        return " ".join(
+            part for part in (row["given_name"], row["current_surname"]) if part
+        ) or "Nová osoba"
+
+    def list_people(self) -> list[dict[str, Any]]:
+        rows = self.connection.execute(
+            "SELECT * FROM persons ORDER BY current_surname COLLATE NOCASE, "
+            "given_name COLLATE NOCASE, id"
+        ).fetchall()
+        people: dict[str, dict[str, Any]] = {}
+        for row in rows:
+            people[row["id"]] = {
+                "id": row["id"],
+                "firstName": row["given_name"],
+                "lastName": row["current_surname"],
+                "maidenName": row["birth_surname"],
+                "gender": row["gender"],
+                "notes": row["notes"],
+                "lineage": row["lineage"],
+                "avatar": row["avatar"] or "",
+                "spouse": "",
+                "birth": "",
+                "death": "",
+                "place": "",
+                "occupation": "",
+                "fatherId": None,
+                "motherId": None,
+                "isSiblingOf": None,
+                "siblingIds": [],
+            }
+
+        families = self.list_families()
+        spouse_ids: dict[str, list[str]] = defaultdict(list)
+        for family in families:
+            partner1 = family["partner1Id"]
+            partner2 = family["partner2Id"]
+            if partner1 in people and partner2 in people:
+                spouse_ids[partner1].append(partner2)
+                spouse_ids[partner2].append(partner1)
+            children = family["children"]
+            child_ids = [child["childId"] for child in children if child["childId"] in people]
+            parents = (
+                (partner1, family["partner1Role"]),
+                (partner2, family["partner2Role"]),
+            )
+            for child in children:
+                child_id = child["childId"]
+                if child_id not in people:
+                    continue
+                if child["isPrimary"]:
+                    for parent_id, role in parents:
+                        if role in ("father", "mother") and parent_id:
+                            people[child_id][f"{role}Id"] = parent_id
+                for sibling_id in child_ids:
+                    if sibling_id != child_id and sibling_id not in people[child_id]["siblingIds"]:
+                        people[child_id]["siblingIds"].append(sibling_id)
+
+        events = self.list_events()
+        spouse_notes: dict[str, list[str]] = defaultdict(list)
+        for event in events:
+            person_id = event["personId"]
+            if person_id not in people:
+                continue
+            if event["eventType"] == "birth" and not people[person_id]["birth"]:
+                people[person_id]["birth"] = event["dateText"] or event["eventDate"] or ""
+            elif event["eventType"] == "death" and not people[person_id]["death"]:
+                people[person_id]["death"] = event["dateText"] or event["eventDate"] or ""
+            elif event["eventType"] == "occupation" and not people[person_id]["occupation"]:
+                people[person_id]["occupation"] = event["description"]
+            elif event["eventType"] == "residence" and not people[person_id]["place"]:
+                people[person_id]["place"] = event["placeName"]
+            elif event["eventType"] == "relationship_note" and event["description"]:
+                spouse_notes[person_id].append(event["description"])
+
+        for person_id, person in people.items():
+            person["siblingIds"].sort(
+                key=lambda sibling_id: self._person_display_name(sibling_id).casefold()
+            )
+            person["isSiblingOf"] = (
+                person["siblingIds"][0] if person["siblingIds"] else None
+            )
+            partner_names = [
+                self._person_display_name(partner_id)
+                for partner_id in dict.fromkeys(spouse_ids.get(person_id, []))
+            ]
+            person["spouse"] = ", ".join(name for name in partner_names if name)
+            if not person["spouse"]:
+                person["spouse"] = "; ".join(spouse_notes.get(person_id, []))
+        return list(people.values())
+
+    def get_person(self, person_id: str) -> dict[str, Any] | None:
+        row = self.connection.execute(
+            "SELECT * FROM persons WHERE id = ?", (person_id,)
+        ).fetchone()
+        if row is None:
+            return None
+        person: dict[str, Any] = {
+            "id": row["id"],
+            "firstName": row["given_name"],
+            "lastName": row["current_surname"],
+            "maidenName": row["birth_surname"],
+            "gender": row["gender"],
+            "notes": row["notes"],
+            "lineage": row["lineage"],
+            "avatar": row["avatar"] or "",
+            "spouse": "",
+            "birth": "",
+            "death": "",
+            "place": "",
+            "occupation": "",
+            "fatherId": None,
+            "motherId": None,
+            "isSiblingOf": None,
+            "siblingIds": [],
+        }
+
+        parent_rows = self.connection.execute(
+            """
+            SELECT f.partner1_id, f.partner2_id, f.partner1_role, f.partner2_role
+            FROM family_children fc JOIN families f ON f.id = fc.family_id
+            WHERE fc.child_id = ? AND fc.is_primary = 1
+            """,
+            (person_id,),
+        ).fetchall()
+        for parent_row in parent_rows:
+            for parent_id, role in (
+                (parent_row["partner1_id"], parent_row["partner1_role"]),
+                (parent_row["partner2_id"], parent_row["partner2_role"]),
+            ):
+                if role in ("father", "mother") and parent_id:
+                    person[f"{role}Id"] = parent_id
+
+        person["siblingIds"] = [
+            item["child_id"]
+            for item in self.connection.execute(
+                """
+                SELECT DISTINCT sibling.child_id
+                FROM family_children own
+                JOIN family_children sibling ON sibling.family_id = own.family_id
+                WHERE own.child_id = ? AND sibling.child_id != ?
+                """,
+                (person_id, person_id),
+            )
+        ]
+        person["siblingIds"].sort(
+            key=lambda sibling_id: self._person_display_name(sibling_id).casefold()
+        )
+        person["isSiblingOf"] = (
+            person["siblingIds"][0] if person["siblingIds"] else None
+        )
+
+        partner_ids: list[str] = []
+        for family in self.connection.execute(
+            """
+            SELECT partner1_id, partner2_id FROM families
+            WHERE kind = 'union' AND (partner1_id = ? OR partner2_id = ?)
+            """,
+            (person_id, person_id),
+        ):
+            partner_id = (
+                family["partner2_id"]
+                if family["partner1_id"] == person_id
+                else family["partner1_id"]
+            )
+            if partner_id and partner_id not in partner_ids:
+                partner_ids.append(partner_id)
+        person["spouse"] = ", ".join(
+            name
+            for name in (
+                self._person_display_name(partner_id) for partner_id in partner_ids
+            )
+            if name
+        )
+
+        spouse_notes: list[str] = []
+        for event in self.list_events(person_id=person_id):
+            if event["eventType"] == "birth" and not person["birth"]:
+                person["birth"] = event["dateText"] or event["eventDate"] or ""
+            elif event["eventType"] == "death" and not person["death"]:
+                person["death"] = event["dateText"] or event["eventDate"] or ""
+            elif event["eventType"] == "occupation" and not person["occupation"]:
+                person["occupation"] = event["description"]
+            elif event["eventType"] == "residence" and not person["place"]:
+                person["place"] = event["placeName"]
+            elif event["eventType"] == "relationship_note" and event["description"]:
+                spouse_notes.append(event["description"])
+        if not person["spouse"]:
+            person["spouse"] = "; ".join(spouse_notes)
+        return person
+
+    def list_families(self, person_id: str | None = None) -> list[dict[str, Any]]:
+        families = [
+            {
+                "id": row["id"],
+                "partner1Id": row["partner1_id"],
+                "partner2Id": row["partner2_id"],
+                "unionType": row["union_type"],
+                "partner1Role": row["partner1_role"],
+                "partner2Role": row["partner2_role"],
+                "kind": row["kind"],
+                "children": [],
+            }
+            for row in self.connection.execute("SELECT * FROM families ORDER BY rowid")
+        ]
+        by_id = {family["id"]: family for family in families}
+        for row in self.connection.execute(
+            "SELECT * FROM family_children ORDER BY rowid"
+        ):
+            family = by_id.get(row["family_id"])
+            if family is not None:
+                family["children"].append(
+                    {
+                        "childId": row["child_id"],
+                        "relationshipType": row["relationship_type"],
+                        "isPrimary": bool(row["is_primary"]),
+                    }
+                )
+        if person_id is None:
+            return families
+        return [
+            family
+            for family in families
+            if person_id in (family["partner1Id"], family["partner2Id"])
+            or any(child["childId"] == person_id for child in family["children"])
+        ]
+
+    def create_family(
+        self,
+        partner1_id: str | None = None,
+        partner2_id: str | None = None,
+        union_type: str = "unknown",
+        partner1_role: str = "parent",
+        partner2_role: str = "parent",
+        kind: str = "union",
+    ) -> str:
+        if union_type not in UNION_TYPES:
+            raise ValueError("Neznámý typ svazku.")
+        if partner1_role not in PARENT_ROLES or partner2_role not in PARENT_ROLES:
+            raise ValueError("Neznámá rodičovská role.")
+        if kind not in ("union", "sibling_group"):
+            raise ValueError("Neznámý typ rodinné skupiny.")
+        for partner_id in (partner1_id, partner2_id):
+            if partner_id and not self.connection.execute(
+                "SELECT 1 FROM persons WHERE id = ?", (partner_id,)
+            ).fetchone():
+                raise ValueError("Vybraný partner v rodokmenu neexistuje.")
+        if partner1_id and partner1_id == partner2_id:
+            raise ValueError("Osoba nemůže být partnerem sama sobě.")
+        if partner1_role == partner2_role and partner1_role != "parent":
+            raise ValueError("Partneři nemohou mít stejnou rodičovskou roli.")
+        with self.connection:
+            return self._create_family_row(
+                partner1_id,
+                partner2_id,
+                union_type,
+                partner1_role,
+                partner2_role,
+                kind,
+            )
+
+    def save_family(self, family_id: str, values: dict[str, Any]) -> None:
+        current = next(
+            (family for family in self.list_families() if family["id"] == family_id),
+            None,
+        )
+        if current is None:
+            raise ValueError("Vybraný svazek už neexistuje.")
+        family = {**current, **values}
+        if family["unionType"] not in UNION_TYPES:
+            raise ValueError("Neznámý typ svazku.")
+        if family["partner1Role"] not in PARENT_ROLES or family["partner2Role"] not in PARENT_ROLES:
+            raise ValueError("Neznámá rodičovská role.")
+        if (
+            family["partner1Role"] == family["partner2Role"]
+            and family["partner1Role"] != "parent"
+        ):
+            raise ValueError("Partneři nemohou mít stejnou rodičovskou roli.")
+        if family["partner1Id"] and family["partner1Id"] == family["partner2Id"]:
+            raise ValueError("Osoba nemůže být partnerem sama sobě.")
+        for partner_id in (family["partner1Id"], family["partner2Id"]):
+            if partner_id and not self.connection.execute(
+                "SELECT 1 FROM persons WHERE id = ?", (partner_id,)
+            ).fetchone():
+                raise ValueError("Vybraný partner v rodokmenu neexistuje.")
+        with self.connection:
+            self.connection.execute(
+                """
+                UPDATE families SET partner1_id = ?, partner2_id = ?,
+                    union_type = ?, partner1_role = ?, partner2_role = ?
+                WHERE id = ?
+                """,
+                (
+                    family["partner1Id"],
+                    family["partner2Id"],
+                    family["unionType"],
+                    family["partner1Role"],
+                    family["partner2Role"],
+                    family_id,
+                ),
+            )
+            for child in family["children"]:
+                if child["isPrimary"]:
+                    # Preserve the explicit parent roles on primary child links.
+                    self._set_parent_links(
+                        child["childId"],
+                        family["partner1Id"]
+                        if family["partner1Role"] == "father"
+                        else family["partner2Id"]
+                        if family["partner2Role"] == "father"
+                        else None,
+                        family["partner1Id"]
+                        if family["partner1Role"] == "mother"
+                        else family["partner2Id"]
+                        if family["partner2Role"] == "mother"
+                        else None,
+                    )
+
+    def delete_family(self, family_id: str) -> None:
+        with self.connection:
+            self.connection.execute("DELETE FROM families WHERE id = ?", (family_id,))
+
+    def add_family_child(
+        self,
+        family_id: str,
+        child_id: str,
+        relationship_type: str = "unknown",
+        is_primary: bool = False,
+    ) -> None:
+        family = next(
+            (item for item in self.list_families() if item["id"] == family_id),
+            None,
+        )
+        if family is None:
+            raise ValueError("Vybraný svazek už neexistuje.")
+        if relationship_type not in CHILD_RELATIONSHIP_TYPES:
+            raise ValueError("Neznámý typ vztahu dítěte.")
+        if not self.connection.execute(
+            "SELECT 1 FROM persons WHERE id = ?", (child_id,)
+        ).fetchone():
+            raise ValueError("Vybrané dítě v rodokmenu neexistuje.")
+        with self.connection:
+            if is_primary:
+                father_id = (
+                    family["partner1Id"]
+                    if family["partner1Role"] == "father"
+                    else family["partner2Id"]
+                    if family["partner2Role"] == "father"
+                    else None
+                )
+                mother_id = (
+                    family["partner1Id"]
+                    if family["partner1Role"] == "mother"
+                    else family["partner2Id"]
+                    if family["partner2Role"] == "mother"
+                    else None
+                )
+                self._set_parent_links(child_id, father_id, mother_id)
+            self._insert_family_child(
+                family_id, child_id, relationship_type, is_primary
+            )
+
+    def remove_family_child(self, family_id: str, child_id: str) -> None:
+        with self.connection:
+            self.connection.execute(
+                "DELETE FROM family_children WHERE family_id = ? AND child_id = ?",
+                (family_id, child_id),
+            )
+
+    def _place_from_row(self, row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "id": row["id"],
+            "name": row["name"],
+            "parentPlaceId": row["parent_place_id"],
+            "latitude": row["latitude"],
+            "longitude": row["longitude"],
+        }
+
+    def list_places(self) -> list[dict[str, Any]]:
+        return [
+            self._place_from_row(row)
+            for row in self.connection.execute("SELECT * FROM places ORDER BY name")
+        ]
+
+    def create_place(
+        self,
+        name: str,
+        parent_place_id: str | None = None,
+        latitude: float | None = None,
+        longitude: float | None = None,
+    ) -> str:
+        place_name = name.strip()
+        if not place_name:
+            raise ValueError("Místo musí mít název.")
+        place_id = str(uuid.uuid4())
+        with self.connection:
+            self.connection.execute(
+                "INSERT INTO places(id, name, parent_place_id, latitude, longitude) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (place_id, place_name, parent_place_id, latitude, longitude),
+            )
+        return place_id
+
+    def save_place(self, place_id: str, values: dict[str, Any]) -> None:
+        name = str(values.get("name", "")).strip()
+        if not name:
+            raise ValueError("Místo musí mít název.")
+        with self.connection:
+            self.connection.execute(
+                """
+                UPDATE places SET name = ?, parent_place_id = ?, latitude = ?, longitude = ?
+                WHERE id = ?
+                """,
+                (
+                    name,
+                    values.get("parentPlaceId"),
+                    values.get("latitude"),
+                    values.get("longitude"),
+                    place_id,
+                ),
+            )
+
+    def delete_place(self, place_id: str) -> None:
+        with self.connection:
+            self.connection.execute("DELETE FROM places WHERE id = ?", (place_id,))
+
+    def list_events(
+        self, person_id: str | None = None, family_id: str | None = None
+    ) -> list[dict[str, Any]]:
+        query = """
+            SELECT e.*, p.name AS place_name FROM events e
+            LEFT JOIN places p ON p.id = e.place_id
+        """
+        clauses: list[str] = []
+        parameters: list[str] = []
+        if person_id is not None:
+            clauses.append("e.person_id = ?")
+            parameters.append(person_id)
+        if family_id is not None:
+            clauses.append("e.family_id = ?")
+            parameters.append(family_id)
+        if clauses:
+            query += " WHERE " + " AND ".join(clauses)
+        query += " ORDER BY e.rowid"
+        return [
+            {
+                "id": row["id"],
+                "eventType": row["event_type"],
+                "personId": row["person_id"],
+                "familyId": row["family_id"],
+                "placeId": row["place_id"],
+                "placeName": row["place_name"] or "",
+                "eventDate": row["event_date"],
+                "dateText": row["date_text"],
+                "description": row["description"],
+            }
+            for row in self.connection.execute(query, parameters)
+        ]
+
+    def create_event(
+        self,
+        event_type: str,
+        *,
+        person_id: str | None = None,
+        family_id: str | None = None,
+        place_id: str | None = None,
+        event_date: str | None = None,
+        date_text: str = "",
+        description: str = "",
+    ) -> str:
+        if event_type not in EVENT_TYPES:
+            raise ValueError("Neznámý typ události.")
+        if bool(person_id) == bool(family_id):
+            raise ValueError("Událost musí patřit právě jedné osobě nebo svazku.")
+        event_id = str(uuid.uuid4())
+        with self.connection:
+            self._insert_event(
+                event_type,
+                person_id=person_id,
+                family_id=family_id,
+                place_id=place_id,
+                event_date=event_date,
+                date_text=date_text,
+                description=description,
+                event_id=event_id,
+            )
+        return event_id
+
+    def save_event(self, event_id: str, values: dict[str, Any]) -> None:
+        event_type = values.get("eventType")
+        if event_type not in EVENT_TYPES:
+            raise ValueError("Neznámý typ události.")
+        person_id = values.get("personId")
+        family_id = values.get("familyId")
+        if bool(person_id) == bool(family_id):
+            raise ValueError("Událost musí patřit právě jedné osobě nebo svazku.")
+        with self.connection:
+            self.connection.execute(
+                """
+                UPDATE events SET event_type = ?, person_id = ?, family_id = ?,
+                    place_id = ?, event_date = ?, date_text = ?, description = ?
+                WHERE id = ?
+                """,
+                (
+                    event_type,
+                    person_id,
+                    family_id,
+                    values.get("placeId"),
+                    values.get("eventDate"),
+                    values.get("dateText") or "",
+                    values.get("description") or "",
+                    event_id,
+                ),
+            )
+
+    def delete_event(self, event_id: str) -> None:
+        with self.connection:
+            self.connection.execute("DELETE FROM events WHERE id = ?", (event_id,))
+
+    def list_sources(self) -> list[dict[str, Any]]:
+        return [
+            {"id": row["id"], "title": row["title"], "archive": row["archive"]}
+            for row in self.connection.execute("SELECT * FROM sources ORDER BY title")
+        ]
+
+    def create_source(self, title: str, archive: str = "") -> str:
+        if not title.strip():
+            raise ValueError("Zdroj musí mít název.")
+        source_id = str(uuid.uuid4())
+        with self.connection:
+            self.connection.execute(
+                "INSERT INTO sources(id, title, archive) VALUES (?, ?, ?)",
+                (source_id, title.strip(), archive.strip()),
+            )
+        return source_id
+
+    def save_source(self, source_id: str, title: str, archive: str = "") -> None:
+        if not title.strip():
+            raise ValueError("Zdroj musí mít název.")
+        with self.connection:
+            self.connection.execute(
+                "UPDATE sources SET title = ?, archive = ? WHERE id = ?",
+                (title.strip(), archive.strip(), source_id),
+            )
+
+    def delete_source(self, source_id: str) -> None:
+        with self.connection:
+            self.connection.execute("DELETE FROM sources WHERE id = ?", (source_id,))
+
+    def list_citations(self, event_id: str | None = None) -> list[dict[str, Any]]:
+        query = "SELECT * FROM citations"
+        parameters: tuple[str, ...] = ()
+        if event_id is not None:
+            query += " WHERE event_id = ?"
+            parameters = (event_id,)
+        query += " ORDER BY rowid"
+        return [
+            {
+                "id": row["id"],
+                "sourceId": row["source_id"],
+                "eventId": row["event_id"],
+                "pageFolio": row["page_folio"],
+                "mediaUrl": row["media_url"],
+            }
+            for row in self.connection.execute(query, parameters)
+        ]
+
+    def create_citation(
+        self,
+        source_id: str,
+        event_id: str,
+        page_folio: str = "",
+        media_url: str = "",
+    ) -> str:
+        citation_id = str(uuid.uuid4())
+        with self.connection:
+            self.connection.execute(
+                """
+                INSERT INTO citations(id, source_id, event_id, page_folio, media_url)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (citation_id, source_id, event_id, page_folio, media_url),
+            )
+        return citation_id
+
+    def save_citation(self, citation_id: str, values: dict[str, Any]) -> None:
+        with self.connection:
+            self.connection.execute(
+                """
+                UPDATE citations SET source_id = ?, event_id = ?, page_folio = ?, media_url = ?
+                WHERE id = ?
+                """,
+                (
+                    values["sourceId"],
+                    values["eventId"],
+                    values.get("pageFolio") or "",
+                    values.get("mediaUrl") or "",
+                    citation_id,
+                ),
+            )
+
+    def delete_citation(self, citation_id: str) -> None:
+        with self.connection:
+            self.connection.execute("DELETE FROM citations WHERE id = ?", (citation_id,))
+
+    def export_backup(self) -> dict[str, Any]:
+        people = self.list_people()
+        photos = json.loads(self._get_metadata("photos") or "[]")
+        return {
+            "title": self.title,
+            "rootId": self.root_id,
+            "people": {person["id"]: person for person in people},
+            "families": self.list_families(),
+            "familyChildren": [
+                {**child, "familyId": family["id"]}
+                for family in self.list_families()
+                for child in family["children"]
+            ],
+            "places": self.list_places(),
+            "events": self.list_events(),
+            "sources": self.list_sources(),
+            "citations": self.list_citations(),
+            "collapsedIds": [],
+            "collapsedDescendantIds": [],
+            "expandedSiblingForIds": [],
+            "photos": photos,
+        }
+
+    @staticmethod
+    def _legacy_relationships(
+        people: dict[str, dict[str, Any]],
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        family_specs: dict[tuple[str | None, str | None], dict[str, Any]] = {}
+        for person_id, person in people.items():
+            father_id, mother_id = person["fatherId"], person["motherId"]
+            if not father_id and not mother_id:
+                continue
+            key = (father_id, mother_id)
+            family = family_specs.setdefault(
+                key,
+                {
+                    "id": str(uuid.uuid4()),
+                    "partner1Id": father_id or mother_id,
+                    "partner2Id": mother_id if father_id else None,
+                    "unionType": "unknown",
+                    "partner1Role": "father" if father_id else "mother",
+                    "partner2Role": "mother",
+                    "kind": "union",
+                    "children": [],
+                },
+            )
+            family["children"].append(
+                {
+                    "childId": person_id,
+                    "relationshipType": "unknown",
+                    "isPrimary": True,
+                }
+            )
+
+        families = list(family_specs.values())
+        linked_siblings: set[tuple[str, str]] = set()
+        for person_id, person in people.items():
+            for sibling_id in person["siblingIds"]:
+                if sibling_id in people and sibling_id != person_id:
+                    linked_siblings.add(tuple(sorted((person_id, sibling_id))))
+        for first_id, second_id in linked_siblings:
+            existing = next(
+                (
+                    family
+                    for family in families
+                    if {child["childId"] for child in family["children"]}
+                    >= {first_id, second_id}
+                ),
+                None,
+            )
+            if existing:
+                continue
+            families.append(
+                {
+                    "id": str(uuid.uuid4()),
+                    "partner1Id": None,
+                    "partner2Id": None,
+                    "unionType": "unknown",
+                    "partner1Role": "parent",
+                    "partner2Role": "parent",
+                    "kind": "sibling_group",
+                    "children": [
+                        {
+                            "childId": first_id,
+                            "relationshipType": "unknown",
+                            "isPrimary": False,
+                        },
+                        {
+                            "childId": second_id,
+                            "relationshipType": "unknown",
+                            "isPrimary": False,
+                        },
+                    ],
+                }
+            )
+        return families, [
+            child | {"familyId": family["id"]}
+            for family in families
+            for child in family["children"]
+        ]
+
+    def import_backup(self, data: Any) -> None:
+        if not isinstance(data, dict) or not isinstance(data.get("people"), dict):
+            raise ValueError("Soubor neobsahuje platný seznam osob.")
+        incoming: dict[str, dict[str, Any]] = {}
+        for key, raw_person in data["people"].items():
+            if not isinstance(raw_person, dict):
+                raise ValueError("Záloha obsahuje neplatný záznam osoby.")
+            person_id = str(raw_person.get("id") or key)
+            if not person_id or person_id in incoming:
+                raise ValueError("Záloha obsahuje duplicitní nebo prázdný identifikátor osoby.")
+            incoming[person_id] = self._clean_person(raw_person)
+            sibling_ids = raw_person.get("siblingIds", [])
+            if sibling_ids is None:
+                sibling_ids = []
+            if not isinstance(sibling_ids, list):
+                raise ValueError("Seznam sourozenců v záloze nemá platný formát.")
+            if raw_person.get("isSiblingOf"):
+                sibling_ids = [*sibling_ids, raw_person["isSiblingOf"]]
+            incoming[person_id]["siblingIds"] = list(
+                dict.fromkeys(str(item) for item in sibling_ids)
+            )
+
+        root_id = str(data["rootId"]) if data.get("rootId") else None
+        if root_id is not None and root_id not in incoming:
+            raise ValueError("Kořenová osoba v záloze neexistuje.")
+        for person in incoming.values():
+            for field in ("fatherId", "motherId", "isSiblingOf"):
+                if person[field] and person[field] not in incoming:
+                    raise ValueError("Záloha odkazuje na neexistující osobu.")
+            if any(sibling_id not in incoming for sibling_id in person["siblingIds"]):
+                raise ValueError("Záloha odkazuje na neexistujícího sourozence.")
+
+        photos = data.get("photos", [])
+        if not isinstance(photos, list):
+            raise ValueError("Archiv fotografií v záloze nemá platný formát.")
+
+        normalized_families = data.get("families")
+        normalized_children = data.get("familyChildren")
+        if normalized_families is None or normalized_children is None:
+            families, family_children = self._legacy_relationships(incoming)
+        else:
+            families, family_children = self._validate_normalized_relationships(
+                normalized_families, normalized_children, incoming
+            )
+
+        normalized_places = data.get("places")
+        normalized_events = data.get("events")
+        normalized_sources = data.get("sources", [])
+        normalized_citations = data.get("citations", [])
+        if not isinstance(normalized_sources, list) or not isinstance(normalized_citations, list):
+            raise ValueError("Seznam zdrojů nebo citací nemá platný formát.")
+        if normalized_places is None or normalized_events is None:
+            places, events = self._legacy_events(incoming)
+        else:
+            places, events = self._validate_normalized_events(
+                normalized_places, normalized_events, incoming, families
+            )
+        sources = self._validate_sources(normalized_sources)
+        citations = self._validate_citations(
+            normalized_citations,
+            {event["id"] for event in events},
+            {source["id"] for source in sources},
+        )
+
+        with self.connection:
+            self.connection.execute("DELETE FROM citations")
+            self.connection.execute("DELETE FROM events")
+            self.connection.execute("DELETE FROM family_children")
+            self.connection.execute("DELETE FROM families")
+            self.connection.execute("DELETE FROM sources")
+            self.connection.execute("DELETE FROM places")
+            self.connection.execute("DELETE FROM persons")
+            for person_id, person in incoming.items():
+                self._insert_person(person_id, person)
+            for family in families:
+                self._create_family_row(
+                    family["partner1Id"],
+                    family["partner2Id"],
+                    family["unionType"],
+                    family["partner1Role"],
+                    family["partner2Role"],
+                    family["kind"],
+                    family["id"],
+                )
+            for child in family_children:
+                self._insert_family_child(
+                    child["familyId"],
+                    child["childId"],
+                    child["relationshipType"],
+                    child["isPrimary"],
+                )
+            for place in places:
+                self.connection.execute(
+                    "INSERT INTO places(id, name, parent_place_id, latitude, longitude) "
+                    "VALUES (?, ?, ?, ?, ?)",
+                    (
+                        place["id"],
+                        place["name"],
+                        place["parentPlaceId"],
+                        place["latitude"],
+                        place["longitude"],
+                    ),
+                )
+            for event in events:
+                self._insert_event(
+                    event["eventType"],
+                    person_id=event["personId"],
+                    family_id=event["familyId"],
+                    place_id=event["placeId"],
+                    event_date=event["eventDate"],
+                    date_text=event["dateText"],
+                    description=event["description"],
+                    event_id=event["id"],
+                )
+            for source in sources:
+                self.connection.execute(
+                    "INSERT INTO sources(id, title, archive) VALUES (?, ?, ?)",
+                    (source["id"], source["title"], source["archive"]),
+                )
+            for citation in citations:
+                self.connection.execute(
+                    """
+                    INSERT INTO citations(id, source_id, event_id, page_folio, media_url)
+                    VALUES (?, ?, ?, ?, ?)
+                    """,
+                    (
+                        citation["id"],
+                        citation["sourceId"],
+                        citation["eventId"],
+                        citation["pageFolio"],
+                        citation["mediaUrl"],
+                    ),
+                )
+            self.connection.execute(
+                "UPDATE metadata SET value = ? WHERE key = 'title'",
+                (str(data.get("title") or "Můj rodokmen"),),
+            )
+            self.connection.execute(
+                "UPDATE metadata SET value = ? WHERE key = 'root_id'",
+                (root_id or "",),
+            )
+            self.connection.execute(
+                "UPDATE metadata SET value = ? WHERE key = 'photos'",
+                (json.dumps(photos, ensure_ascii=False),),
+            )
+
+    @staticmethod
+    def _validate_normalized_relationships(
+        raw_families: Any,
+        raw_children: Any,
+        people: dict[str, dict[str, Any]],
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        if not isinstance(raw_families, list) or not isinstance(raw_children, list):
+            raise ValueError("Seznam svazků nebo dětí nemá platný formát.")
+        families: list[dict[str, Any]] = []
+        family_ids: set[str] = set()
+        for raw in raw_families:
+            if not isinstance(raw, dict):
+                raise ValueError("Záloha obsahuje neplatný svazek.")
+            family_id = str(raw.get("id") or "")
+            partner1 = raw.get("partner1Id") or None
+            partner2 = raw.get("partner2Id") or None
+            union_type = str(raw.get("unionType") or "unknown")
+            role1 = str(raw.get("partner1Role") or "parent")
+            role2 = str(raw.get("partner2Role") or "parent")
+            kind = str(raw.get("kind") or "union")
+            if not family_id or family_id in family_ids:
+                raise ValueError("Záloha obsahuje duplicitní nebo prázdný svazek.")
+            if union_type not in UNION_TYPES or role1 not in PARENT_ROLES or role2 not in PARENT_ROLES:
+                raise ValueError("Svazek obsahuje neplatný typ nebo rodičovskou roli.")
+            if role1 == role2 and role1 != "parent":
+                raise ValueError("Partneři nemohou mít stejnou rodičovskou roli.")
+            if kind not in ("union", "sibling_group"):
+                raise ValueError("Svazek obsahuje neplatný typ rodiny.")
+            if partner1 and partner1 not in people or partner2 and partner2 not in people:
+                raise ValueError("Svazek odkazuje na neexistující osobu.")
+            if partner1 and partner1 == partner2:
+                raise ValueError("Osoba nemůže být partnerem sama sobě.")
+            family_ids.add(family_id)
+            families.append(
+                {
+                    "id": family_id,
+                    "partner1Id": partner1,
+                    "partner2Id": partner2,
+                    "unionType": union_type,
+                    "partner1Role": role1,
+                    "partner2Role": role2,
+                    "kind": kind,
+                }
+            )
+        children: list[dict[str, Any]] = []
+        child_keys: set[tuple[str, str]] = set()
+        for raw in raw_children:
+            if not isinstance(raw, dict):
+                raise ValueError("Záloha obsahuje neplatné propojení dítěte.")
+            family_id = str(raw.get("familyId") or "")
+            child_id = str(raw.get("childId") or "")
+            relation_type = str(raw.get("relationshipType") or "unknown")
+            if family_id not in family_ids or child_id not in people:
+                raise ValueError("Propojení dítěte odkazuje na neexistující záznam.")
+            if relation_type not in CHILD_RELATIONSHIP_TYPES:
+                raise ValueError("Propojení dítěte obsahuje neplatný typ vztahu.")
+            key = (family_id, child_id)
+            if key in child_keys:
+                raise ValueError("Záloha obsahuje duplicitní propojení dítěte.")
+            child_keys.add(key)
+            children.append(
+                {
+                    "familyId": family_id,
+                    "childId": child_id,
+                    "relationshipType": relation_type,
+                    "isPrimary": bool(raw.get("isPrimary", False)),
+                }
+            )
+        return families, children
+
+    def _legacy_events(
+        self, people: dict[str, dict[str, Any]]
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        places_by_name: dict[str, str] = {}
+        places: list[dict[str, Any]] = []
+        events: list[dict[str, Any]] = []
+        for person_id, person in people.items():
+            for event_type, field in (("birth", "birth"), ("death", "death")):
+                if person[field]:
+                    events.append(
+                        self._backup_event(
+                            event_type, person_id=person_id, date_text=person[field]
+                        )
+                    )
+            if person["place"]:
+                name = person["place"].strip()
+                place_id = places_by_name.get(name)
+                if place_id is None:
+                    place_id = str(uuid.uuid4())
+                    places_by_name[name] = place_id
+                    places.append(
+                        {
+                            "id": place_id,
+                            "name": name,
+                            "parentPlaceId": None,
+                            "latitude": None,
+                            "longitude": None,
+                        }
+                    )
+                events.append(
+                    self._backup_event(
+                        "residence", person_id=person_id, place_id=place_id
+                    )
+                )
+            if person["occupation"]:
+                events.append(
+                    self._backup_event(
+                        "occupation",
+                        person_id=person_id,
+                        description=person["occupation"],
+                    )
+                )
+            if person["spouse"]:
+                events.append(
+                    self._backup_event(
+                        "relationship_note",
+                        person_id=person_id,
+                        description=person["spouse"],
+                    )
+                )
+        return places, events
+
+    @staticmethod
+    def _backup_event(
+        event_type: str,
+        *,
+        person_id: str | None = None,
+        family_id: str | None = None,
+        place_id: str | None = None,
+        event_date: str | None = None,
+        date_text: str = "",
+        description: str = "",
+    ) -> dict[str, Any]:
+        return {
+            "id": str(uuid.uuid4()),
+            "eventType": event_type,
+            "personId": person_id,
+            "familyId": family_id,
+            "placeId": place_id,
+            "eventDate": event_date,
+            "dateText": date_text,
+            "description": description,
+        }
+
+    @staticmethod
+    def _validate_normalized_events(
+        raw_places: Any,
+        raw_events: Any,
+        people: dict[str, dict[str, Any]],
+        families: list[dict[str, Any]],
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        if not isinstance(raw_places, list) or not isinstance(raw_events, list):
+            raise ValueError("Seznam míst nebo událostí nemá platný formát.")
+        places: list[dict[str, Any]] = []
+        place_ids: set[str] = set()
+        for raw in raw_places:
+            if not isinstance(raw, dict):
+                raise ValueError("Záloha obsahuje neplatné místo.")
+            place_id = str(raw.get("id") or "")
+            name = str(raw.get("name") or "").strip()
+            parent_id = raw.get("parentPlaceId") or None
+            if not place_id or place_id in place_ids or not name:
+                raise ValueError("Záloha obsahuje duplicitní nebo neúplné místo.")
+            place_ids.add(place_id)
+            places.append(
+                {
+                    "id": place_id,
+                    "name": name,
+                    "parentPlaceId": parent_id,
+                    "latitude": raw.get("latitude"),
+                    "longitude": raw.get("longitude"),
+                }
+            )
+        if any(place["parentPlaceId"] and place["parentPlaceId"] not in place_ids for place in places):
+            raise ValueError("Místo odkazuje na neexistující nadřazené místo.")
+
+        family_ids = {family["id"] for family in families}
+        events: list[dict[str, Any]] = []
+        event_ids: set[str] = set()
+        for raw in raw_events:
+            if not isinstance(raw, dict):
+                raise ValueError("Záloha obsahuje neplatnou událost.")
+            event_id = str(raw.get("id") or "")
+            event_type = str(raw.get("eventType") or "")
+            person_id = raw.get("personId") or None
+            family_id = raw.get("familyId") or None
+            place_id = raw.get("placeId") or None
+            if not event_id or event_id in event_ids or event_type not in EVENT_TYPES:
+                raise ValueError("Záloha obsahuje duplicitní nebo neplatnou událost.")
+            if bool(person_id) == bool(family_id):
+                raise ValueError("Událost musí patřit právě jedné osobě nebo svazku.")
+            if person_id and person_id not in people or family_id and family_id not in family_ids:
+                raise ValueError("Událost odkazuje na neexistující osobu nebo svazek.")
+            if place_id and place_id not in place_ids:
+                raise ValueError("Událost odkazuje na neexistující místo.")
+            event_ids.add(event_id)
+            events.append(
+                {
+                    "id": event_id,
+                    "eventType": event_type,
+                    "personId": person_id,
+                    "familyId": family_id,
+                    "placeId": place_id,
+                    "eventDate": raw.get("eventDate"),
+                    "dateText": str(raw.get("dateText") or ""),
+                    "description": str(raw.get("description") or ""),
+                }
+            )
+        return places, events
+
+    @staticmethod
+    def _validate_sources(raw_sources: Any) -> list[dict[str, Any]]:
+        if not isinstance(raw_sources, list):
+            raise ValueError("Seznam zdrojů nemá platný formát.")
+        sources: list[dict[str, Any]] = []
+        ids: set[str] = set()
+        for raw in raw_sources:
+            if not isinstance(raw, dict):
+                raise ValueError("Záloha obsahuje neplatný zdroj.")
+            source_id = str(raw.get("id") or "")
+            title = str(raw.get("title") or "").strip()
+            if not source_id or source_id in ids or not title:
+                raise ValueError("Záloha obsahuje duplicitní nebo neúplný zdroj.")
+            ids.add(source_id)
+            sources.append(
+                {
+                    "id": source_id,
+                    "title": title,
+                    "archive": str(raw.get("archive") or ""),
+                }
+            )
+        return sources
+
+    @staticmethod
+    def _validate_citations(
+        raw_citations: Any,
+        event_ids: set[str],
+        source_ids: set[str],
+    ) -> list[dict[str, Any]]:
+        if not isinstance(raw_citations, list):
+            raise ValueError("Seznam citací nemá platný formát.")
+        citations: list[dict[str, Any]] = []
+        ids: set[str] = set()
+        for raw in raw_citations:
+            if not isinstance(raw, dict):
+                raise ValueError("Záloha obsahuje neplatnou citaci.")
+            citation_id = str(raw.get("id") or "")
+            source_id = str(raw.get("sourceId") or "")
+            event_id = str(raw.get("eventId") or "")
+            if not citation_id or citation_id in ids or source_id not in source_ids or event_id not in event_ids:
+                raise ValueError("Citace odkazuje na neexistující nebo duplicitní záznam.")
+            ids.add(citation_id)
+            citations.append(
+                {
+                    "id": citation_id,
+                    "sourceId": source_id,
+                    "eventId": event_id,
+                    "pageFolio": str(raw.get("pageFolio") or ""),
+                    "mediaUrl": str(raw.get("mediaUrl") or ""),
+                }
+            )
+        return citations
+
+    def set_root(self, person_id: str) -> None:
+        self.root_id = person_id
+
+    def delete_person(self, person_id: str) -> None:
+        if not self.connection.execute(
+            "SELECT 1 FROM persons WHERE id = ?", (person_id,)
+        ).fetchone():
+            return
+        with self.connection:
+            self.connection.execute("DELETE FROM persons WHERE id = ?", (person_id,))
+            if self.root_id == person_id:
+                self.connection.execute(
+                    "UPDATE metadata SET value = '' WHERE key = 'root_id'"
+                )
+
+    def close(self) -> None:
+        self.connection.close()
