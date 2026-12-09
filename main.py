@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 import json
 from io import BytesIO
 from math import ceil
@@ -67,6 +67,28 @@ def _safe_filename(value: str, fallback: str = "rodokmen") -> str:
         "_" if character in '<>:"/\\|?*' else character for character in value
     ).strip(" .")
     return cleaned or fallback
+
+
+def _wrap_toolbar_rows(
+    widths: Sequence[int], available_width: int, gap: int = 6
+) -> list[list[int]]:
+    """Group toolbar item indices into rows that fit inside ``available_width``."""
+    rows: list[list[int]] = []
+    current_row: list[int] = []
+    current_width = 0
+    limit = max(1, available_width)
+    for index, width in enumerate(widths):
+        needed = width if not current_row else current_width + gap + width
+        if current_row and needed > limit:
+            rows.append(current_row)
+            current_row = [index]
+            current_width = width
+        else:
+            current_row.append(index)
+            current_width = needed
+    if current_row:
+        rows.append(current_row)
+    return rows
 
 
 def _person_matches_search(
@@ -312,6 +334,10 @@ class GenealogyApp(ctk.CTk):
         self.avatar_cache: AvatarCache | None = None
         self.graph_show_siblings = False
         self.graph_show_side_branches = False
+        self.graph_toolbar: ctk.CTkFrame | None = None
+        self.graph_toolbar_flow: ctk.CTkFrame | None = None
+        self.graph_toolbar_items: list[tuple[ctk.CTkBaseClass, int]] = []
+        self._graph_toolbar_layout: tuple[list[list[int]], int, tuple[int, ...]] | None = None
         self.lineage_menu: ctk.CTkOptionMenu | None = None
 
         self.title(APP_TITLE)
@@ -706,60 +732,73 @@ class GenealogyApp(ctk.CTk):
         toolbar = ctk.CTkFrame(tab)
         toolbar.grid(row=0, column=0, padx=8, pady=(8, 6), sticky="ew")
         toolbar.grid_columnconfigure(0, weight=1)
-        top_row = ctk.CTkFrame(toolbar, fg_color="transparent")
-        top_row.grid(row=0, column=0, padx=6, pady=(6, 3), sticky="ew")
-        ctk.CTkButton(top_row, text="−", width=38, command=lambda: self._zoom_graph(0.82)).pack(
-            side="left", padx=(2, 3)
+        self.graph_toolbar = toolbar
+        flow = ctk.CTkFrame(toolbar, fg_color="transparent", height=28)
+        flow.grid(row=0, column=0, padx=8, pady=(7, 4), sticky="ew")
+        flow.grid_propagate(False)
+        self.graph_toolbar_flow = flow
+        self._graph_toolbar_layout = None
+
+        zoom_out = ctk.CTkButton(
+            flow, text="−", width=38, command=lambda: self._zoom_graph(0.82)
         )
-        ctk.CTkButton(top_row, text="+", width=38, command=lambda: self._zoom_graph(1.22)).pack(
-            side="left", padx=3
+        zoom_in = ctk.CTkButton(
+            flow, text="+", width=38, command=lambda: self._zoom_graph(1.22)
         )
-        ctk.CTkButton(
-            top_row, text="Přizpůsobit", width=102, command=self._fit_graph
-        ).pack(side="left", padx=3)
-        ctk.CTkButton(
-            top_row, text="Kořen", width=72, command=self._center_graph_root
-        ).pack(side="left", padx=3)
-        ctk.CTkButton(
-            top_row,
+        fit_btn = ctk.CTkButton(
+            flow, text="Přizpůsobit", width=102, command=self._fit_graph
+        )
+        root_btn = ctk.CTkButton(
+            flow, text="Kořen", width=72, command=self._center_graph_root
+        )
+        edit_btn = ctk.CTkButton(
+            flow,
             text="Upravit vybranou osobu",
             width=162,
             command=self._focus_person_editor,
-        ).pack(side="left", padx=3)
-        ctk.CTkButton(
-            top_row,
+        )
+        pdf_btn = ctk.CTkButton(
+            flow,
             text="Export PDF",
             width=96,
             command=self._export_graph_pdf,
-        ).pack(side="left", padx=3)
-
-        filter_row = ctk.CTkFrame(toolbar, fg_color="transparent")
-        filter_row.grid(row=1, column=0, padx=6, pady=(3, 4), sticky="ew")
+        )
         self.depth_menu = ctk.CTkOptionMenu(
-            filter_row,
+            flow,
             values=["Úroveň: Vše"],
             width=142,
             command=self._set_graph_depth,
         )
-        self.depth_menu.pack(side="left", padx=(2, 3))
         self.siblings_button = ctk.CTkButton(
-            filter_row,
+            flow,
             text="Zobrazit sourozence",
             width=150,
             command=self._toggle_graph_siblings,
         )
-        self.siblings_button.pack(side="left", padx=3)
         self.side_branches_button = ctk.CTkButton(
-            filter_row,
+            flow,
             text="Zobrazit boční větve",
             width=156,
             command=self._toggle_graph_side_branches,
         )
-        self.side_branches_button.pack(side="left", padx=3)
+        self.graph_toolbar_items = [
+            (zoom_out, 38),
+            (zoom_in, 38),
+            (fit_btn, 102),
+            (root_btn, 72),
+            (edit_btn, 162),
+            (pdf_btn, 96),
+            (self.depth_menu, 142),
+            (self.siblings_button, 150),
+            (self.side_branches_button, 156),
+        ]
+        toolbar.bind("<Configure>", self._reflow_graph_toolbar)
+        self.after_idle(self._reflow_graph_toolbar)
+
         self.graph_hint = ctk.CTkLabel(
             toolbar, text="", text_color="gray", justify="left"
         )
-        self.graph_hint.grid(row=2, column=0, padx=10, pady=(0, 6), sticky="w")
+        self.graph_hint.grid(row=1, column=0, padx=10, pady=(0, 6), sticky="w")
 
         ctk.CTkLabel(
             tab,
@@ -980,6 +1019,52 @@ class GenealogyApp(ctk.CTk):
             text="Skrýt sourozence" if self.graph_show_siblings else "Zobrazit sourozence"
         )
         self._draw_graph()
+
+    def _reflow_graph_toolbar(self, event: tk.Event | None = None) -> None:
+        toolbar = self.graph_toolbar
+        flow = self.graph_toolbar_flow
+        if (
+            toolbar is None
+            or flow is None
+            or not toolbar.winfo_exists()
+            or not flow.winfo_exists()
+            or not self.graph_toolbar_items
+        ):
+            return
+        physical_width = event.width if event is not None else toolbar.winfo_width()
+        if physical_width <= 1:
+            return
+        gap_x = 6
+        gap_y = 6
+        available_width = int(flow._reverse_widget_scaling(physical_width)) - 16
+        widths = [
+            max(
+                configured_width,
+                ceil(flow._reverse_widget_scaling(widget.winfo_reqwidth())),
+            )
+            for widget, configured_width in self.graph_toolbar_items
+        ]
+        row_height = max(
+            28,
+            *(
+                ceil(flow._reverse_widget_scaling(widget.winfo_reqheight()))
+                for widget, _width in self.graph_toolbar_items
+            ),
+        )
+        rows = _wrap_toolbar_rows(widths, available_width, gap=gap_x)
+        layout_key = (rows, row_height, tuple(widths))
+        if layout_key == self._graph_toolbar_layout:
+            return
+        self._graph_toolbar_layout = layout_key
+        for row_index, indices in enumerate(rows):
+            x = 0
+            y = row_index * (row_height + gap_y)
+            for item_index in indices:
+                widget, _configured_width = self.graph_toolbar_items[item_index]
+                widget.place(x=x, y=y)
+                x += widths[item_index] + gap_x
+        total_height = len(rows) * row_height + max(0, len(rows) - 1) * gap_y
+        flow.configure(height=total_height)
 
     def _toggle_graph_side_branches(self) -> None:
         self.graph_show_side_branches = not self.graph_show_side_branches
