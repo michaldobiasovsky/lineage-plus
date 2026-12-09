@@ -16,14 +16,14 @@ class DatabasePathTests(unittest.TestCase):
             ):
                 self.assertEqual(
                     main._database_path(),
-                    executable.resolve().with_name("rodokmen.sqlite3"),
+                    executable.resolve().with_name("rodokmen.rodokmen"),
                 )
 
     def test_source_app_stores_database_next_to_source(self):
         with patch.object(main.sys, "frozen", False, create=True):
             self.assertEqual(
                 main._database_path(),
-                Path(main.__file__).resolve().with_name("rodokmen.sqlite3"),
+                Path(main.__file__).resolve().with_name("rodokmen.rodokmen"),
             )
 
 

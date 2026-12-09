@@ -17,7 +17,24 @@ from typing import Any
 
 import customtkinter as ctk
 
+from file_support import (
+    RODOKMEN_OPEN_FILETYPES,
+    RODOKMEN_SAVE_FILETYPES,
+    app_base_dir,
+    default_database_path,
+    discover_startup_files,
+    ensure_rodokmen_extension,
+    is_windows_file_association_registered,
+    load_appearance_mode,
+    record_recent_file,
+    register_windows_file_association,
+    resolve_startup_file,
+    save_appearance_mode,
+    supports_windows_file_association,
+    unregister_windows_file_association,
+)
 from genealogy import (
+    RODOKMEN_EXTENSION,
     GenealogyStore,
     build_graph_layout,
     select_visible_graph_people,
@@ -39,12 +56,17 @@ def _resource_path(relative_path: str) -> Path:
 
 
 def _database_path() -> Path:
-    if getattr(sys, "frozen", False):
-        return Path(sys.executable).resolve().with_name("rodokmen.sqlite3")
-    return Path(__file__).resolve().with_name("rodokmen.sqlite3")
+    return default_database_path()
 
 
 DATABASE_PATH = _database_path()
+
+
+def _safe_filename(value: str, fallback: str = "rodokmen") -> str:
+    cleaned = "".join(
+        "_" if character in '<>:"/\\|?*' else character for character in value
+    ).strip(" .")
+    return cleaned or fallback
 
 
 def _person_matches_search(
@@ -246,11 +268,14 @@ class PersonPicker(ctk.CTkFrame):
 
 
 class GenealogyApp(ctk.CTk):
-    def __init__(self) -> None:
-        super().__init__()
-        self.store = GenealogyStore(DATABASE_PATH)
-        ctk.set_appearance_mode(self.store.appearance_mode)
+    def __init__(self, initial_file: Path | None = None) -> None:
+        ctk.set_appearance_mode(load_appearance_mode())
         ctk.set_default_color_theme("blue")
+        super().__init__()
+        self.store: GenealogyStore | None = None
+        self.welcome_frame: ctk.CTkFrame | None = None
+        self.workspace_built = False
+        self.file_path_label: ctk.CTkLabel | None = None
         self.settings_window: ctk.CTkToplevel | None = None
         self.lineage_window: ctk.CTkToplevel | None = None
         self.photo_manager_window: ctk.CTkToplevel | None = None
@@ -284,24 +309,337 @@ class GenealogyApp(ctk.CTk):
         self._busy_show_job: str | None = None
         self.busy_overlay: ctk.CTkFrame | None = None
         self.graph_avatar_photos: list[Any] = []
-        self.avatar_cache = AvatarCache(self.store)
+        self.avatar_cache: AvatarCache | None = None
         self.graph_show_siblings = False
         self.lineage_menu: ctk.CTkOptionMenu | None = None
 
-        self.title(f"{APP_TITLE} — {self.store.title}")
+        self.title(APP_TITLE)
         from PIL import Image, ImageTk
 
         with Image.open(_resource_path("assets/rodokmen_plus.png")) as icon_source:
             icon = icon_source.resize((64, 64), Image.Resampling.LANCZOS)
+            welcome_icon = icon_source.resize((72, 72), Image.Resampling.LANCZOS)
             self._app_icon = ImageTk.PhotoImage(icon)
+            self._welcome_icon = ctk.CTkImage(
+                light_image=welcome_icon,
+                dark_image=welcome_icon,
+                size=(72, 72),
+            )
         self.iconphoto(True, self._app_icon)
         self.geometry("1400x850")
         self.minsize(1200, 650)
         self.protocol("WM_DELETE_WINDOW", self._close)
-        self._build_layout()
+        self.grid_columnconfigure(0, weight=1)
+        self.grid_rowconfigure(1, weight=1)
+        self.bind("<Control-n>", self._new_file)
+        self.bind("<Control-N>", self._new_file)
+        self.bind("<Control-o>", self._open_file_dialog)
+        self.bind("<Control-O>", self._open_file_dialog)
+        self.bind("<Control-Shift-S>", self._save_file_as)
+        self.bind("<Control-Shift-s>", self._save_file_as)
+
+        if initial_file is not None:
+            if not self._open_database(initial_file, show_errors=True):
+                self._show_welcome_screen()
+        else:
+            self._show_welcome_screen()
+
+    def _dialog_initial_dir(self) -> Path:
+        if self.store is not None:
+            return self.store.path.parent
+        discovered = discover_startup_files()
+        if discovered:
+            return discovered[0].parent
+        return app_base_dir()
+
+    def _update_window_title(self) -> None:
+        if self.store is None:
+            self.title(APP_TITLE)
+            return
+        self.title(f"{APP_TITLE} — {self.store.title} ({self.store.path.name})")
+        if self.file_path_label is not None and self.file_path_label.winfo_exists():
+            self.file_path_label.configure(text=f"Soubor: {self.store.path}")
+
+    def _show_welcome_screen(self) -> None:
+        if self.welcome_frame is not None and self.welcome_frame.winfo_exists():
+            self.welcome_frame.destroy()
+        container = ctk.CTkFrame(self, fg_color="transparent")
+        container.grid(row=0, column=0, rowspan=2, sticky="nsew")
+        container.grid_columnconfigure(0, weight=1)
+        container.grid_rowconfigure(0, weight=1)
+        self.welcome_frame = container
+
+        mode_selector = ctk.CTkSegmentedButton(
+            container,
+            values=["Světlý", "Tmavý"],
+            command=self._on_welcome_appearance_selected,
+        )
+        mode_selector.set(
+            "Tmavý" if ctk.get_appearance_mode() == "Dark" else "Světlý"
+        )
+        mode_selector.place(relx=1.0, rely=0.0, anchor="ne", x=-20, y=16)
+
+        card = ctk.CTkFrame(container, corner_radius=16, width=640)
+        card.place(relx=0.5, rely=0.5, anchor="center")
+        card.grid_columnconfigure(0, weight=1)
+        card.grid_columnconfigure(1, weight=1)
+
+        ctk.CTkLabel(card, text="", image=self._welcome_icon).grid(
+            row=0, column=0, columnspan=2, pady=(28, 8)
+        )
+        ctk.CTkLabel(
+            card, text=APP_TITLE, font=ctk.CTkFont(size=28, weight="bold")
+        ).grid(row=1, column=0, columnspan=2, padx=32, pady=(0, 6))
+        ctk.CTkLabel(
+            card,
+            text=(
+                f"Otevřete existující soubor rodokmenu ({RODOKMEN_EXTENSION}) "
+                "nebo založte nový."
+            ),
+            text_color="gray",
+            wraplength=540,
+            justify="center",
+        ).grid(row=2, column=0, columnspan=2, padx=32, pady=(0, 20))
+
+        ctk.CTkButton(
+            card,
+            text="Otevřít rodokmen…",
+            height=42,
+            font=ctk.CTkFont(size=15, weight="bold"),
+            command=self._open_file_dialog,
+        ).grid(row=3, column=0, padx=(32, 8), pady=(0, 18), sticky="ew")
+        ctk.CTkButton(
+            card,
+            text="Nový rodokmen…",
+            height=42,
+            font=ctk.CTkFont(size=15, weight="bold"),
+            fg_color="transparent",
+            border_width=2,
+            text_color=("gray10", "gray90"),
+            command=self._new_file,
+        ).grid(row=3, column=1, padx=(8, 32), pady=(0, 18), sticky="ew")
+
+        discovered = discover_startup_files()
+        ctk.CTkLabel(
+            card,
+            text="Naposledy otevřené a nalezené soubory",
+            font=ctk.CTkFont(size=14, weight="bold"),
+            anchor="w",
+        ).grid(row=4, column=0, columnspan=2, padx=32, pady=(4, 6), sticky="ew")
+
+        if discovered:
+            recent_list = ctk.CTkScrollableFrame(card, width=560, height=220)
+            recent_list.grid(
+                row=5, column=0, columnspan=2, padx=32, pady=(0, 16), sticky="ew"
+            )
+            recent_list.grid_columnconfigure(0, weight=1)
+            for index, file_path in enumerate(discovered):
+                suffix_note = (
+                    "  (starší databáze)"
+                    if file_path.suffix.lower() != RODOKMEN_EXTENSION
+                    else ""
+                )
+                row_frame = ctk.CTkFrame(recent_list)
+                row_frame.grid(row=index, column=0, padx=4, pady=4, sticky="ew")
+                row_frame.grid_columnconfigure(0, weight=1)
+                ctk.CTkLabel(
+                    row_frame,
+                    text=f"{file_path.name}{suffix_note}",
+                    font=ctk.CTkFont(size=14, weight="bold"),
+                    anchor="w",
+                ).grid(row=0, column=0, padx=(12, 8), pady=(8, 0), sticky="ew")
+                ctk.CTkLabel(
+                    row_frame,
+                    text=str(file_path.parent),
+                    text_color="gray",
+                    font=ctk.CTkFont(size=11),
+                    anchor="w",
+                ).grid(row=1, column=0, padx=(12, 8), pady=(0, 8), sticky="ew")
+                ctk.CTkButton(
+                    row_frame,
+                    text="Otevřít",
+                    width=84,
+                    command=lambda target=file_path: self._open_database(target),
+                ).grid(row=0, column=1, rowspan=2, padx=(6, 10), pady=8)
+        else:
+            ctk.CTkLabel(
+                card,
+                text=(
+                    f"Zatím nebyl nalezen žádný soubor {RODOKMEN_EXTENSION}. "
+                    "Vytvořte nový nebo otevřete existující."
+                ),
+                text_color="gray",
+                wraplength=540,
+                justify="left",
+                anchor="w",
+            ).grid(row=5, column=0, columnspan=2, padx=32, pady=(0, 20), sticky="ew")
+
+        ctk.CTkLabel(
+            card,
+            text=(
+                f"Soubor {RODOKMEN_EXTENSION} obsahuje celý rodokmen včetně fotografií "
+                "a nastavení. Můžete ho přenášet nebo otevírat přímo."
+            ),
+            text_color="gray",
+            font=ctk.CTkFont(size=11),
+            wraplength=540,
+            justify="center",
+        ).grid(row=6, column=0, columnspan=2, padx=32, pady=(0, 22))
+
+    def _close_auxiliary_windows(self) -> None:
+        tooltip = getattr(self, "graph_tooltip", None)
+        for child in list(self.winfo_children()):
+            if isinstance(child, (tk.Toplevel, ctk.CTkToplevel)) and child is not tooltip:
+                try:
+                    child.destroy()
+                except tk.TclError:
+                    pass
+        self.settings_window = None
+        self.lineage_window = None
+        self.photo_manager_window = None
+        self.person_photo_picker_window = None
+
+    def _open_database(
+        self,
+        path: Path,
+        *,
+        create_empty: bool = False,
+        show_errors: bool = True,
+    ) -> bool:
+        target = Path(path).expanduser().resolve()
+        if not create_empty and not target.exists():
+            if show_errors:
+                messagebox.showerror(
+                    "Soubor nebyl nalezen",
+                    f"Soubor „{target}“ neexistuje.",
+                    parent=self,
+                )
+            return False
+        if (
+            not create_empty
+            and self.store is not None
+            and target == self.store.path.resolve()
+        ):
+            self._update_window_title()
+            return True
+        if (
+            create_empty
+            and self.store is not None
+            and target == self.store.path.resolve()
+        ):
+            if show_errors:
+                messagebox.showwarning(
+                    "Soubor je otevřený",
+                    "Tento soubor je právě otevřený. Pro vytvoření nového rodokmenu zvolte prosím jiný název.",
+                    parent=self,
+                )
+            return False
+
+        try:
+            new_store = (
+                GenealogyStore.create_empty(target)
+                if create_empty
+                else GenealogyStore(target)
+            )
+            if create_empty:
+                new_store.appearance_mode = (
+                    "Dark" if ctk.get_appearance_mode() == "Dark" else "Light"
+                )
+        except (OSError, ValueError, sqlite3.Error) as error:
+            if show_errors:
+                messagebox.showerror("Soubor nelze otevřít", str(error), parent=self)
+            return False
+
+        self._close_auxiliary_windows()
+        self._graph_job += 1
+        if self.search_filter_job is not None:
+            self.after_cancel(self.search_filter_job)
+            self.search_filter_job = None
+        self._hide_graph_tooltip()
+
+        if self.store is not None:
+            self.store.close()
+        self.store = new_store
+        self.avatar_cache = AvatarCache(self.store)
+        ctk.set_appearance_mode(self.store.appearance_mode)
+        save_appearance_mode(self.store.appearance_mode)
+
+        if self.welcome_frame is not None and self.welcome_frame.winfo_exists():
+            self.welcome_frame.destroy()
+            self.welcome_frame = None
+        if not self.workspace_built:
+            self._build_layout()
+            self.workspace_built = True
+
+        self.selected_id = None
+        self.graph_depth = None
+        self.graph_show_siblings = False
+        self.siblings_button.configure(text="Zobrazit sourozence")
+        self.graph_scale = 0.62
+        self.search_entry.delete(0, "end")
+        self.title_entry.delete(0, "end")
+        self.title_entry.insert(0, self.store.title)
+        self._apply_people_list_theme()
+        self._update_window_title()
+        record_recent_file(self.store.path)
+        self._sync_parent_choices()
         self._refresh_people()
         self._select_initial_person()
         self._draw_graph()
+        return True
+
+    def _new_file(self, _event: tk.Event | None = None) -> None:
+        path = filedialog.asksaveasfilename(
+            title="Vytvořit nový rodokmen",
+            defaultextension=RODOKMEN_EXTENSION,
+            initialdir=str(self._dialog_initial_dir()),
+            initialfile=f"novy-rodokmen{RODOKMEN_EXTENSION}",
+            filetypes=RODOKMEN_SAVE_FILETYPES,
+            parent=self,
+        )
+        if not path:
+            return
+        target = ensure_rodokmen_extension(path)
+        self._open_database(target, create_empty=True)
+
+    def _open_file_dialog(self, _event: tk.Event | None = None) -> None:
+        path = filedialog.askopenfilename(
+            title="Otevřít rodokmen",
+            initialdir=str(self._dialog_initial_dir()),
+            filetypes=RODOKMEN_OPEN_FILETYPES,
+            parent=self,
+        )
+        if not path:
+            return
+        self._open_database(Path(path))
+
+    def _save_file_as(self, _event: tk.Event | None = None) -> None:
+        if self.store is None:
+            return
+        self._save_title()
+        suggested = _safe_filename(self.store.title, "rodokmen")
+        path = filedialog.asksaveasfilename(
+            title="Uložit rodokmen jako",
+            defaultextension=RODOKMEN_EXTENSION,
+            initialdir=str(self._dialog_initial_dir()),
+            initialfile=f"{suggested}{RODOKMEN_EXTENSION}",
+            filetypes=RODOKMEN_SAVE_FILETYPES,
+            parent=self,
+        )
+        if not path:
+            return
+        target = ensure_rodokmen_extension(path)
+        try:
+            self.store.save_copy(target)
+        except (OSError, sqlite3.Error) as error:
+            messagebox.showerror("Uložení se nezdařilo", str(error), parent=self)
+            return
+        if self._open_database(target):
+            messagebox.showinfo(
+                "Rodokmen uložen",
+                f"Rodokmen byl uložen do souboru:\n{target}",
+                parent=self,
+            )
 
     def _build_layout(self) -> None:
         self.grid_columnconfigure(0, weight=1)
@@ -309,18 +647,37 @@ class GenealogyApp(ctk.CTk):
 
         header = ctk.CTkFrame(self, corner_radius=0)
         header.grid(row=0, column=0, sticky="ew")
-        header.grid_columnconfigure(0, weight=1)
+        header.grid_columnconfigure(3, weight=1)
+        ctk.CTkButton(
+            header, text="Nový", width=74, command=self._new_file
+        ).grid(row=0, column=0, padx=(18, 4), pady=(12, 4))
+        ctk.CTkButton(
+            header, text="Otevřít", width=82, command=self._open_file_dialog
+        ).grid(row=0, column=1, padx=4, pady=(12, 4))
+        ctk.CTkButton(
+            header, text="Uložit jako", width=96, command=self._save_file_as
+        ).grid(row=0, column=2, padx=(4, 12), pady=(12, 4))
         self.title_entry = ctk.CTkEntry(
             header, placeholder_text="Název rodokmenu", font=ctk.CTkFont(size=20, weight="bold")
         )
-        self.title_entry.insert(0, self.store.title)
-        self.title_entry.grid(row=0, column=0, padx=(18, 8), pady=14, sticky="ew")
+        self.title_entry.insert(0, self.store.title if self.store else "")
+        self.title_entry.grid(row=0, column=3, padx=(4, 8), pady=(12, 4), sticky="ew")
         self.title_entry.bind("<FocusOut>", self._save_title)
-        ctk.CTkButton(header, text="Uložit název", width=110, command=self._save_title).grid(
-            row=0, column=1, padx=6, pady=14
+        ctk.CTkButton(header, text="Uložit název", width=108, command=self._save_title).grid(
+            row=0, column=4, padx=6, pady=(12, 4)
         )
-        ctk.CTkButton(header, text="Nastavení", width=110, command=self._open_settings).grid(
-            row=0, column=2, padx=(6, 18), pady=14
+        ctk.CTkButton(header, text="Nastavení", width=104, command=self._open_settings).grid(
+            row=0, column=5, padx=(6, 18), pady=(12, 4)
+        )
+        self.file_path_label = ctk.CTkLabel(
+            header,
+            text=f"Soubor: {self.store.path}" if self.store else "",
+            text_color="gray",
+            font=ctk.CTkFont(size=11),
+            anchor="w",
+        )
+        self.file_path_label.grid(
+            row=1, column=0, columnspan=6, padx=18, pady=(0, 8), sticky="ew"
         )
 
         workspace = ctk.CTkFrame(self, fg_color="transparent")
@@ -837,15 +1194,17 @@ class GenealogyApp(ctk.CTk):
         all_people_count = data["all_people_count"]
         self._update_depth_menu(data["full_max_generation"])
         if not people:
+            dark = ctk.get_appearance_mode() == "Dark"
             canvas.delete("all")
+            canvas.configure(background="#1c1e22" if dark else "#f5f3ed")
             self.graph_gender_by_id = gender_by_id
             self.graph_positions.clear()
             canvas.create_text(
                 40,
                 40,
                 anchor="nw",
-                text="Rodokmen je prázdný. Přidejte osobu v panelu Správa osob.",
-                fill="#333333",
+                text="Rodokmen je prázdný. Přidejte osobu tlačítkem + Přidat osobu.",
+                fill="#d8dce0" if dark else "#333333",
                 font=("TkDefaultFont", 14),
             )
             canvas.configure(scrollregion=(0, 0, 500, 300))
@@ -1332,10 +1691,12 @@ class GenealogyApp(ctk.CTk):
             self.graph_tooltip.withdraw()
 
     def _save_title(self, _event: tk.Event | None = None) -> None:
+        if self.store is None:
+            return
         self.store.title = self.title_entry.get()
         self.title_entry.delete(0, "end")
         self.title_entry.insert(0, self.store.title)
-        self.title(f"{APP_TITLE} — {self.store.title}")
+        self._update_window_title()
 
     def _all_people(self) -> dict[str, dict[str, Any]]:
         return {person["id"]: person for person in self.store.list_people()}
@@ -2472,6 +2833,8 @@ class GenealogyApp(ctk.CTk):
         self._draw_graph(preserve_view=True)
 
     def _open_settings(self) -> None:
+        if self.store is None:
+            return
         if self.settings_window and self.settings_window.winfo_exists():
             self.settings_window.focus()
             return
@@ -2479,7 +2842,7 @@ class GenealogyApp(ctk.CTk):
         window = ctk.CTkToplevel(self)
         self.settings_window = window
         window.title("Nastavení")
-        window.geometry("560x510")
+        window.geometry("580x600")
         window.transient(self)
         window.grid_columnconfigure(0, weight=1)
         window.grid_rowconfigure(1, weight=1)
@@ -2492,14 +2855,122 @@ class GenealogyApp(ctk.CTk):
         content.grid(row=1, column=0, padx=18, pady=(0, 18), sticky="nsew")
         content.grid_columnconfigure(0, weight=1)
 
+        file_section = ctk.CTkFrame(content)
+        file_section.grid(row=0, column=0, padx=6, pady=6, sticky="ew")
+        file_section.grid_columnconfigure(0, weight=1)
+        file_section.grid_columnconfigure(1, weight=1)
+        ctk.CTkLabel(
+            file_section,
+            text=f"Soubor rodokmenu ({RODOKMEN_EXTENSION})",
+            font=ctk.CTkFont(size=17, weight="bold"),
+        ).grid(row=0, column=0, columnspan=2, padx=14, pady=(12, 4), sticky="w")
+        ctk.CTkLabel(
+            file_section,
+            text=f"Aktuálně otevřený soubor:\n{self.store.path}",
+            wraplength=470,
+            justify="left",
+            anchor="w",
+        ).grid(row=1, column=0, columnspan=2, padx=14, pady=(0, 8), sticky="ew")
+
+        if supports_windows_file_association():
+            assoc_status = ctk.CTkLabel(
+                file_section,
+                text="",
+                text_color="gray",
+                wraplength=470,
+                justify="left",
+                anchor="w",
+            )
+            assoc_status.grid(
+                row=2, column=0, columnspan=2, padx=14, pady=(0, 8), sticky="ew"
+            )
+            register_btn = ctk.CTkButton(file_section, text="")
+            register_btn.grid(row=3, column=0, padx=(14, 6), pady=(0, 12), sticky="ew")
+            unregister_btn = ctk.CTkButton(
+                file_section,
+                text="Zrušit přiřazení",
+                fg_color="transparent",
+                border_width=1,
+                text_color=("gray10", "gray90"),
+            )
+            unregister_btn.grid(row=3, column=1, padx=(6, 14), pady=(0, 12), sticky="ew")
+
+            def refresh_assoc_ui() -> None:
+                registered = is_windows_file_association_registered()
+                if registered:
+                    assoc_status.configure(
+                        text=(
+                            f"Přípona {RODOKMEN_EXTENSION} je přiřazena aplikaci {APP_TITLE} "
+                            "(otevírá se poklepáním ve Windows)."
+                        )
+                    )
+                    register_btn.configure(text=f"Aktualizovat přiřazení {RODOKMEN_EXTENSION}")
+                    unregister_btn.configure(state="normal")
+                else:
+                    assoc_status.configure(
+                        text=(
+                            f"Přiřaďte příponu {RODOKMEN_EXTENSION} pro otevírání souborů "
+                            "poklepáním ve Windows (bez práv správce)."
+                        )
+                    )
+                    register_btn.configure(text=f"Přiřadit příponu {RODOKMEN_EXTENSION} (Windows)")
+                    unregister_btn.configure(state="disabled")
+
+            def do_register() -> None:
+                try:
+                    register_windows_file_association(Path(__file__).resolve())
+                except (OSError, RuntimeError) as error:
+                    messagebox.showerror(
+                        "Přiřazení se nezdařilo", str(error), parent=window
+                    )
+                    return
+                refresh_assoc_ui()
+                messagebox.showinfo(
+                    "Přípona přiřazena",
+                    f"Soubory {RODOKMEN_EXTENSION} se nyní otevřou v aplikaci {APP_TITLE} poklepáním.",
+                    parent=window,
+                )
+
+            def do_unregister() -> None:
+                try:
+                    unregister_windows_file_association()
+                except (OSError, RuntimeError) as error:
+                    messagebox.showerror(
+                        "Zrušení se nezdařilo", str(error), parent=window
+                    )
+                    return
+                refresh_assoc_ui()
+                messagebox.showinfo(
+                    "Přiřazení zrušeno",
+                    f"Přiřazení přípony {RODOKMEN_EXTENSION} bylo odebráno.",
+                    parent=window,
+                )
+
+            register_btn.configure(command=do_register)
+            unregister_btn.configure(command=do_unregister)
+            refresh_assoc_ui()
+        else:
+            ctk.CTkLabel(
+                file_section,
+                text=(
+                    f"Automatické přiřazení přípony {RODOKMEN_EXTENSION} pro otevření "
+                    "poklepáním je dostupné ve Windows. Soubor můžete kdykoli otevřít "
+                    "tlačítkem Otevřít nebo předáním cesty jako parametru při spuštění."
+                ),
+                text_color="gray",
+                wraplength=470,
+                justify="left",
+                anchor="w",
+            ).grid(row=2, column=0, columnspan=2, padx=14, pady=(0, 12), sticky="ew")
+
         appearance = ctk.CTkFrame(content)
-        appearance.grid(row=0, column=0, padx=6, pady=6, sticky="ew")
+        appearance.grid(row=1, column=0, padx=6, pady=6, sticky="ew")
         appearance.grid_columnconfigure(0, weight=1)
         ctk.CTkLabel(
             appearance, text="Vzhled", font=ctk.CTkFont(size=17, weight="bold")
         ).grid(row=0, column=0, padx=14, pady=(12, 4), sticky="w")
         ctk.CTkLabel(
-            appearance, text="Změna se projeví ihned a uloží se do databáze."
+            appearance, text="Změna se projeví ihned a uloží se do souboru rodokmenu."
         ).grid(row=1, column=0, padx=14, pady=(0, 12), sticky="w")
         mode_selector = ctk.CTkSegmentedButton(
             appearance,
@@ -2510,7 +2981,7 @@ class GenealogyApp(ctk.CTk):
         mode_selector.grid(row=0, column=1, rowspan=2, padx=14, pady=12)
 
         backup = ctk.CTkFrame(content)
-        backup.grid(row=1, column=0, padx=6, pady=6, sticky="ew")
+        backup.grid(row=2, column=0, padx=6, pady=6, sticky="ew")
         backup.grid_columnconfigure(0, weight=1)
         backup.grid_columnconfigure(1, weight=1)
         ctk.CTkLabel(
@@ -2530,15 +3001,15 @@ class GenealogyApp(ctk.CTk):
         ).grid(row=2, column=1, padx=14, pady=(0, 12), sticky="ew")
 
         photo_section = ctk.CTkFrame(content)
-        photo_section.grid(row=2, column=0, padx=6, pady=6, sticky="ew")
+        photo_section.grid(row=3, column=0, padx=6, pady=6, sticky="ew")
         photo_section.grid_columnconfigure(0, weight=1)
         ctk.CTkLabel(
             photo_section, text="Fotografie", font=ctk.CTkFont(size=17, weight="bold")
         ).grid(row=0, column=0, padx=14, pady=(12, 4), sticky="w")
         ctk.CTkLabel(
             photo_section,
-            text="Fotografie se ukládají do databáze aplikace. Osoby označíte rámečkem kolem obličeje.",
-            wraplength=430,
+            text=f"Fotografie se ukládají přímo do souboru {RODOKMEN_EXTENSION}. Osoby označíte rámečkem kolem obličeje.",
+            wraplength=470,
             justify="left",
         ).grid(row=1, column=0, padx=14, pady=(0, 10), sticky="w")
         ctk.CTkButton(
@@ -2546,7 +3017,7 @@ class GenealogyApp(ctk.CTk):
         ).grid(row=2, column=0, padx=14, pady=(0, 12), sticky="ew")
 
         lineage_section = ctk.CTkFrame(content)
-        lineage_section.grid(row=3, column=0, padx=6, pady=6, sticky="ew")
+        lineage_section.grid(row=4, column=0, padx=6, pady=6, sticky="ew")
         lineage_section.grid_columnconfigure(0, weight=1)
         ctk.CTkLabel(
             lineage_section, text="Rodové linie", font=ctk.CTkFont(size=17, weight="bold")
@@ -2554,7 +3025,7 @@ class GenealogyApp(ctk.CTk):
         ctk.CTkLabel(
             lineage_section,
             text="Názvy a barvy linií (proužek na kartě, barva spojnic). Linie lze přidávat i odebírat.",
-            wraplength=430,
+            wraplength=470,
             justify="left",
         ).grid(row=1, column=0, padx=14, pady=(0, 10), sticky="w")
         ctk.CTkButton(
@@ -2673,10 +3144,17 @@ class GenealogyApp(ctk.CTk):
                 self.lineage_menu.set(self._lineage_label(person.get("lineage")))
         self._draw_graph(preserve_view=True)
 
+    def _on_welcome_appearance_selected(self, label: str) -> None:
+        mode = "Dark" if label == "Tmavý" else "Light"
+        ctk.set_appearance_mode(mode)
+        save_appearance_mode(mode)
+
     def _on_appearance_mode_selected(self, label: str) -> None:
         mode = "Dark" if label == "Tmavý" else "Light"
-        self.store.appearance_mode = mode
+        if self.store is not None:
+            self.store.appearance_mode = mode
         ctk.set_appearance_mode(mode)
+        save_appearance_mode(mode)
         self._apply_people_list_theme()
         self._draw_graph(preserve_view=True)
 
@@ -3180,14 +3658,11 @@ class GenealogyApp(ctk.CTk):
         )
 
     def _export_graph_pdf(self) -> None:
-        filename = "".join(
-            "_" if character in '<>:"/\\|?*' else character
-            for character in self.store.title
-        ).strip()
+        filename = _safe_filename(self.store.title, "rodokmen")
         path = filedialog.asksaveasfilename(
             title="Exportovat graf do PDF",
             defaultextension=".pdf",
-            initialfile=f"{filename or 'rodokmen'}.pdf",
+            initialfile=f"{filename}.pdf",
             filetypes=[("PDF", "*.pdf")],
         )
         if not path:
@@ -3235,7 +3710,7 @@ class GenealogyApp(ctk.CTk):
             return
         self.title_entry.delete(0, "end")
         self.title_entry.insert(0, self.store.title)
-        self.title(f"{APP_TITLE} — {self.store.title}")
+        self._update_window_title()
         self.selected_id = None
         self._sync_parent_choices()
         self._refresh_people()
@@ -3248,10 +3723,11 @@ class GenealogyApp(ctk.CTk):
             self.after_cancel(self.search_filter_job)
             self.search_filter_job = None
         self._hide_graph_tooltip()
-        self.store.close()
+        if self.store is not None:
+            self.store.close()
         self.destroy()
 
 
 if __name__ == "__main__":
-    app = GenealogyApp()
+    app = GenealogyApp(initial_file=resolve_startup_file())
     app.mainloop()

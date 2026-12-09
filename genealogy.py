@@ -7,13 +7,20 @@ import base64
 import hashlib
 from io import BytesIO
 import math
+import os
 import re
 import sqlite3
+import tempfile
 import unicodedata
 import uuid
 from collections import defaultdict, deque
 from pathlib import Path
 from typing import Any
+
+
+RODOKMEN_EXTENSION = ".rodokmen"
+RODOKMEN_APPLICATION_ID = 0x52444B4D  # 'RDKM'
+_SQLITE_HEADER = b"SQLite format 3\x00"
 
 
 PERSON_FIELDS = (
@@ -428,12 +435,101 @@ class GenealogyStore:
     """Owns the normalized local genealogy database and validates relationships."""
 
     def __init__(self, path: str | Path):
+        raw_path = str(path)
+        self._is_memory = raw_path == ":memory:"
         self.path = Path(path)
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        self.connection = sqlite3.connect(self.path)
-        self.connection.row_factory = sqlite3.Row
-        self.connection.execute("PRAGMA foreign_keys = ON")
-        self._create_schema()
+        if not self._is_memory:
+            self._validate_file_header(self.path)
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.connection = sqlite3.connect(raw_path if self._is_memory else self.path)
+        try:
+            self.connection.row_factory = sqlite3.Row
+            self.connection.execute("PRAGMA foreign_keys = ON")
+            self._validate_database_contents()
+            self._create_schema()
+        except Exception:
+            self.connection.close()
+            raise
+
+    @staticmethod
+    def _validate_file_header(path: Path) -> None:
+        if not path.exists():
+            return
+        if path.is_dir():
+            raise ValueError("Vybraná cesta je složka, nikoliv soubor rodokmenu.")
+        if path.stat().st_size == 0:
+            return
+        with path.open("rb") as file:
+            header = file.read(len(_SQLITE_HEADER))
+        if header != _SQLITE_HEADER:
+            raise ValueError(
+                f"Soubor „{path.name}“ není platný soubor rodokmenu ({RODOKMEN_EXTENSION})."
+            )
+
+    def _validate_database_contents(self) -> None:
+        tables = {
+            row[0]
+            for row in self.connection.execute(
+                "SELECT name FROM sqlite_master "
+                "WHERE type = 'table' AND name NOT LIKE 'sqlite_%'"
+            )
+        }
+        if not tables:
+            return
+        app_id = self.connection.execute("PRAGMA application_id").fetchone()[0]
+        if (
+            app_id != RODOKMEN_APPLICATION_ID
+            and "persons" not in tables
+            and "people" not in tables
+        ):
+            raise ValueError(
+                f"Soubor „{self.path.name}“ neobsahuje databázi aplikace Rodokmen+."
+            )
+
+    @classmethod
+    def create_empty(cls, path: str | Path) -> "GenealogyStore":
+        """Create a brand new empty .rodokmen database, replacing any existing file."""
+        destination = Path(path)
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        fd, raw_tmp = tempfile.mkstemp(
+            dir=destination.parent, prefix=".rodokmen-new-", suffix=".tmp"
+        )
+        os.close(fd)
+        tmp_path = Path(raw_tmp)
+        try:
+            fresh = cls(tmp_path)
+            fresh.close()
+            os.replace(tmp_path, destination)
+        except Exception:
+            tmp_path.unlink(missing_ok=True)
+            raise
+        return cls(destination)
+
+    def save_copy(self, target_path: str | Path) -> Path:
+        """Write a consistent snapshot of this database to ``target_path``."""
+        destination = Path(target_path)
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        self.connection.commit()
+        if not self._is_memory and destination.resolve() == self.path.resolve():
+            return destination
+        fd, raw_tmp = tempfile.mkstemp(
+            dir=destination.parent, prefix=".rodokmen-save-", suffix=".tmp"
+        )
+        os.close(fd)
+        tmp_path = Path(raw_tmp)
+        target_conn: sqlite3.Connection | None = None
+        try:
+            target_conn = sqlite3.connect(tmp_path)
+            self.connection.backup(target_conn)
+            target_conn.close()
+            target_conn = None
+            os.replace(tmp_path, destination)
+        except Exception:
+            if target_conn is not None:
+                target_conn.close()
+            tmp_path.unlink(missing_ok=True)
+            raise
+        return destination
 
     def _create_schema(self) -> None:
         tables = {
@@ -458,6 +554,7 @@ class GenealogyStore:
                 "INSERT INTO metadata(key, value) VALUES ('schema_version', '2') "
                 "ON CONFLICT(key) DO UPDATE SET value = excluded.value"
             )
+        self.connection.execute(f"PRAGMA application_id = {RODOKMEN_APPLICATION_ID}")
 
     def _create_normalized_tables(self) -> None:
         statements = (
