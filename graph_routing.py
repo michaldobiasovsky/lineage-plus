@@ -9,6 +9,13 @@ from math import ceil, floor
 from time import sleep
 from typing import Any
 
+try:
+    import _graph_routing_cpp  # type: ignore[import-not-found]
+except ImportError:
+    _graph_routing_cpp = None
+
+USING_CPP_ROUTING = _graph_routing_cpp is not None
+
 
 CARD_WIDTH = 270
 MIN_CARD_HEIGHT = 118
@@ -143,6 +150,7 @@ def _route_family_connectors(
     grid_step: float,
     clearance: float,
     allow_crossings: bool,
+    _use_cpp: bool | None = None,
 ) -> list[FamilyRoute]:
     """Route family spokes using strict or bridge-enabled path constraints."""
     if not positions:
@@ -251,6 +259,49 @@ def _route_family_connectors(
         ceil((max_y + margin) / grid_step),
     )
 
+    ordered_metas = sorted(
+        family_meta,
+        key=lambda item: (item["hub"][1], item["family_id"]),
+    )
+
+    use_cpp = USING_CPP_ROUTING if _use_cpp is None else (_use_cpp and USING_CPP_ROUTING)
+    if use_cpp and _graph_routing_cpp is not None:
+        blocked_rects = [
+            (
+                floor((center_x - card_width / 2 - clearance) / grid_step),
+                floor((center_y - card_height / 2 - clearance) / grid_step),
+                ceil((center_x + card_width / 2 + clearance) / grid_step),
+                ceil((center_y + card_height / 2 + clearance) / grid_step),
+            )
+            for center_x, center_y in positions.values()
+        ]
+        for meta in family_meta:
+            hub_cell = _cell(meta["hub"], grid_step)
+            hub_radius = meta["radius_cells"]
+            blocked_rects.append(
+                (
+                    hub_cell[0] - hub_radius,
+                    hub_cell[1] - hub_radius,
+                    hub_cell[0] + hub_radius,
+                    hub_cell[1] + hub_radius,
+                )
+            )
+        cpp_routes = _route_with_cpp(
+            ordered_metas,
+            family_meta,
+            positions,
+            port_y,
+            blocked_rects,
+            protected_start_cells,
+            bounds,
+            card_width=card_width,
+            grid_step=grid_step,
+            clearance=clearance,
+            allow_crossings=allow_crossings,
+        )
+        if cpp_routes is not None:
+            return cpp_routes
+
     card_cells: set[Cell] = set()
     for center_x, center_y in positions.values():
         _block_rectangle(
@@ -278,10 +329,7 @@ def _route_family_connectors(
     occupied_edges: set[tuple[Cell, Cell]] = set()
     crossing_axes: dict[Cell, int] = {}
     crossed_cells: set[Cell] = set()
-    for meta in sorted(
-        family_meta,
-        key=lambda item: (item["hub"][1], item["family_id"]),
-    ):
+    for meta in ordered_metas:
         family_id = meta["family_id"]
         family = meta["family"]
         hub = meta["hub"]
@@ -416,6 +464,103 @@ def _route_family_connectors(
             union_type=str(family.get("unionType", "unknown")),
             family_kind=str(family.get("kind", "union")),
             hub=hub,
+            hub_radius=max(1.5, meta["radius_cells"]) * grid_step,
+            spokes=tuple(spokes),
+        )
+    return [routes_by_id[meta["family_id"]] for meta in family_meta]
+
+
+def _route_with_cpp(
+    ordered_metas: list[dict[str, Any]],
+    family_meta: list[dict[str, Any]],
+    positions: dict[str, Point],
+    port_y: dict[tuple[str, str, str], float],
+    blocked_rects: list[tuple[int, int, int, int]],
+    blocked_cells: set[Cell],
+    bounds: tuple[int, int, int, int],
+    *,
+    card_width: float,
+    grid_step: float,
+    clearance: float,
+    allow_crossings: bool,
+) -> list[FamilyRoute] | None:
+    """Delegate the A* routing loop to the C++17 extension; return None on fallback."""
+    assert _graph_routing_cpp is not None
+    tasks: list[tuple[Cell, list[Cell]]] = []
+    spoke_specs: list[tuple[str, str, str, float, float, float]] = []
+    family_spoke_counts: list[tuple[dict[str, Any], int]] = []
+
+    for meta in ordered_metas:
+        family_id = meta["family_id"]
+        hub = meta["hub"]
+        hub_cell = _cell(hub, grid_step)
+        candidate_ports = _hub_ports(hub_cell, meta["radius_cells"])
+        members = sorted(
+            meta["members"],
+            key=lambda person_id: (
+                abs(positions[person_id][0] - hub[0])
+                + abs(positions[person_id][1] - hub[1]),
+                person_id,
+            ),
+        )
+        family_spoke_counts.append((meta, len(members)))
+        for person_id in members:
+            center_x, _center_y = positions[person_id]
+            side = "right" if hub[0] > center_x else "left"
+            edge_x = center_x + (card_width / 2 if side == "right" else -card_width / 2)
+            edge_y = port_y[(family_id, person_id, side)]
+            start_x = _snap(
+                edge_x + (clearance + grid_step) * (1 if side == "right" else -1),
+                grid_step,
+            )
+            start_cell = _cell((start_x, edge_y), grid_step)
+            role = (
+                "partner"
+                if person_id in meta["partners"]
+                else "sibling"
+                if not meta["partners"]
+                else "child"
+            )
+            tasks.append((start_cell, candidate_ports))
+            spoke_specs.append((family_id, person_id, role, edge_x, edge_y, start_x))
+
+    outcome = _graph_routing_cpp.route_spokes(
+        bounds, blocked_rects, blocked_cells, tasks, allow_crossings
+    )
+    if outcome is None:
+        return None
+    succeeded, payload = outcome
+    if not succeeded:
+        family_id, person_id = spoke_specs[payload][0], spoke_specs[payload][1]
+        raise RuntimeError(
+            f"Nepodařilo se bezpečně propojit osobu {person_id} "
+            f"v rodinné vazbě {family_id}."
+        )
+
+    routes_by_id: dict[str, FamilyRoute] = {}
+    offset = 0
+    for meta, count in family_spoke_counts:
+        family = meta["family"]
+        spokes: list[FamilySpoke] = []
+        for index in range(offset, offset + count):
+            _family_id, person_id, role, edge_x, edge_y, start_x = spoke_specs[index]
+            chosen_path, raw_bridges = payload[index]
+            points: list[Point] = [(edge_x, edge_y), (start_x, edge_y)]
+            points.extend(
+                (cell[0] * grid_step, cell[1] * grid_step) for cell in chosen_path
+            )
+            compressed = tuple(_compress(points))
+            bridges = tuple(
+                BridgeCrossing((bx * grid_step, by * grid_step), orientation)
+                for bx, by, orientation in raw_bridges
+            )
+            spokes.append(FamilySpoke(person_id, role, compressed, bridges))
+        offset += count
+        routes_by_id[meta["family_id"]] = FamilyRoute(
+            family_id=meta["family_id"],
+            union_type=str(family.get("unionType", "unknown")),
+            family_kind=str(family.get("kind", "union")),
+            hub=meta["hub"],
             hub_radius=max(1.5, meta["radius_cells"]) * grid_step,
             spokes=tuple(spokes),
         )

@@ -29,7 +29,12 @@ jobs:
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          python -m pip install -r requirements.txt pyinstaller
+          python -m pip install -r requirements.txt pyinstaller setuptools
+
+      - name: Build C++ routing extension
+        run: |
+          python build_native.py
+          python -c "import graph_routing; assert graph_routing.USING_CPP_ROUTING, 'C++ routing extension failed to load'"
 
       - name: Run tests
         run: python -m unittest discover -s tests -v
@@ -44,6 +49,7 @@ jobs:
           --name RodokmenPlus
           --icon assets/rodokmen_plus.ico
           --collect-all customtkinter
+          --hidden-import _graph_routing_cpp
           --add-data "assets/rodokmen_plus.png;assets"
           main.py
 

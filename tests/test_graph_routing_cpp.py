@@ -1,0 +1,238 @@
+import concurrent.futures
+import unittest
+
+import graph_routing
+from graph_routing import (
+    CARD_WIDTH,
+    _route_family_connectors,
+    graph_routing_dimensions,
+    route_family_connectors,
+)
+
+
+def _sample_positions(layout, families, scale=0.62):
+    base_col, base_ch, base_rs = graph_routing_dimensions(layout, families)
+    margin = 48 * scale
+    cw = CARD_WIDTH * scale
+    ch = base_ch * scale
+    cs = base_col * scale
+    rs = base_rs * scale
+    max_gen = max(g for g, _ in layout.values())
+    positions = {
+        pid: (margin + (max_gen - g) * cs + cw / 2, margin + r * rs + ch / 2)
+        for pid, (g, r) in layout.items()
+    }
+    return positions, cw, ch, cs
+
+
+class CppGraphRoutingParityTests(unittest.TestCase):
+    def test_cpp_extension_is_loaded(self):
+        self.assertTrue(
+            graph_routing.USING_CPP_ROUTING,
+            "Expected compiled _graph_routing_cpp extension to be loaded.",
+        )
+
+    def test_strict_routing_matches_python_exactly(self):
+        layout = {
+            "gf1": (2, 0.0),
+            "gm1": (2, 1.0),
+            "gf2": (2, 2.5),
+            "gm2": (2, 3.5),
+            "father": (1, 0.5),
+            "uncle": (1, 1.7),
+            "mother": (1, 3.0),
+            "child1": (0, 0.8),
+            "child2": (0, 2.0),
+            "child3": (0, 3.2),
+        }
+        families = [
+            {
+                "id": "f_gp1",
+                "partner1Id": "gf1",
+                "partner2Id": "gm1",
+                "unionType": "marriage",
+                "kind": "union",
+                "children": [{"childId": "father"}, {"childId": "uncle"}],
+            },
+            {
+                "id": "f_gp2",
+                "partner1Id": "gf2",
+                "partner2Id": "gm2",
+                "unionType": "marriage",
+                "kind": "union",
+                "children": [{"childId": "mother"}],
+            },
+            {
+                "id": "f_parents",
+                "partner1Id": "father",
+                "partner2Id": "mother",
+                "unionType": "marriage",
+                "kind": "union",
+                "children": [
+                    {"childId": "child1"},
+                    {"childId": "child2"},
+                    {"childId": "child3"},
+                ],
+            },
+        ]
+        positions, cw, ch, cs = _sample_positions(layout, families)
+        kwargs = dict(
+            card_width=cw,
+            card_height=ch,
+            column_step=cs,
+            grid_step=8 * 0.62,
+            clearance=10 * 0.62,
+            allow_crossings=False,
+        )
+
+        cpp_routes = _route_family_connectors(
+            layout, families, positions, _use_cpp=True, **kwargs
+        )
+        py_routes = _route_family_connectors(
+            layout, families, positions, _use_cpp=False, **kwargs
+        )
+        self.assertEqual(cpp_routes, py_routes)
+
+    def test_bridge_crossing_routing_matches_python_exactly(self):
+        # Crossed partner-child layout that requires visible bridge crossings.
+        layout = {
+            "p1": (1, 0.0),
+            "p2": (1, 3.0),
+            "p3": (1, 1.0),
+            "p4": (1, 2.0),
+            "c1": (0, 3.0),
+            "c2": (0, 0.0),
+        }
+        families = [
+            {
+                "id": "f_cross_a",
+                "partner1Id": "p1",
+                "partner2Id": "p2",
+                "unionType": "marriage",
+                "kind": "union",
+                "children": [{"childId": "c1"}],
+            },
+            {
+                "id": "f_cross_b",
+                "partner1Id": "p3",
+                "partner2Id": "p4",
+                "unionType": "partnership",
+                "kind": "union",
+                "children": [{"childId": "c2"}],
+            },
+        ]
+        positions, cw, ch, cs = _sample_positions(layout, families, scale=1.0)
+        kwargs = dict(
+            card_width=cw,
+            card_height=ch,
+            column_step=cs,
+            grid_step=8.0,
+            clearance=10.0,
+            allow_crossings=True,
+        )
+
+        cpp_routes = _route_family_connectors(
+            layout, families, positions, _use_cpp=True, **kwargs
+        )
+        py_routes = _route_family_connectors(
+            layout, families, positions, _use_cpp=False, **kwargs
+        )
+        self.assertEqual(cpp_routes, py_routes)
+
+    def test_unroutable_case_raises_same_error_and_bridges_match_python(self):
+        layout = {
+            "parent1": (6, 10),
+            "parent2": (6, 11),
+            "child1": (5, 9),
+            "child2": (5, 14),
+            "parent3": (6, 12),
+            "parent4": (6, 13),
+            "child3": (5, 10),
+        }
+        families = [
+            {
+                "id": "family-a",
+                "partner1Id": "parent1",
+                "partner2Id": "parent2",
+                "children": [{"childId": "child1"}, {"childId": "child2"}],
+            },
+            {
+                "id": "family-b",
+                "partner1Id": "parent3",
+                "partner2Id": "parent4",
+                "children": [{"childId": "child3"}],
+            },
+        ]
+        positions = {
+            person_id: (109 if generation == 6 else 843, 49 + (row - 9) * 154)
+            for person_id, (generation, row) in layout.items()
+        }
+        kwargs = dict(
+            card_width=218.0,
+            card_height=98.0,
+            column_step=734.0,
+            grid_step=8.0,
+            clearance=10.0,
+        )
+        with self.assertRaises(RuntimeError) as cpp_exc:
+            _route_family_connectors(
+                layout, families, positions, allow_crossings=False, _use_cpp=True, **kwargs
+            )
+        with self.assertRaises(RuntimeError) as py_exc:
+            _route_family_connectors(
+                layout, families, positions, allow_crossings=False, _use_cpp=False, **kwargs
+            )
+        self.assertEqual(str(cpp_exc.exception), str(py_exc.exception))
+
+        cpp_bridged = _route_family_connectors(
+            layout, families, positions, allow_crossings=True, _use_cpp=True, **kwargs
+        )
+        py_bridged = _route_family_connectors(
+            layout, families, positions, allow_crossings=True, _use_cpp=False, **kwargs
+        )
+        self.assertEqual(cpp_bridged, py_bridged)
+        self.assertEqual(
+            sum(len(spoke.bridges) for route in cpp_bridged for spoke in route.spokes),
+            2,
+        )
+
+    def test_concurrent_calls_are_thread_safe(self):
+        layout = {
+            "p1": (1, 0.0),
+            "p2": (1, 1.0),
+            "c1": (0, 0.0),
+            "c2": (0, 1.0),
+        }
+        families = [
+            {
+                "id": "f1",
+                "partner1Id": "p1",
+                "partner2Id": "p2",
+                "unionType": "marriage",
+                "kind": "union",
+                "children": [{"childId": "c1"}, {"childId": "c2"}],
+            }
+        ]
+        positions, cw, ch, cs = _sample_positions(layout, families)
+
+        def run_once(_index: int):
+            return route_family_connectors(
+                layout,
+                families,
+                positions,
+                card_width=cw,
+                card_height=ch,
+                column_step=cs,
+                grid_step=8 * 0.62,
+                clearance=10 * 0.62,
+            )
+
+        expected = run_once(0)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as executor:
+            results = list(executor.map(run_once, range(12)))
+        for result in results:
+            self.assertEqual(result, expected)
+
+
+if __name__ == "__main__":
+    unittest.main()
