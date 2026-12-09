@@ -302,9 +302,11 @@ def select_visible_graph_people(
     layout: dict[str, tuple[int, float]],
     max_depth: int | None = None,
     show_siblings: bool = True,
+    show_side_branches: bool = False,
 ) -> set[str]:
     """Pick the root's ancestors, descendants and partners; optionally their
-    siblings; and cut ancestors older than ``max_depth`` generations."""
+    siblings or full collateral side branches; and cut ancestors older than
+    ``max_depth`` generations."""
     everyone = {person["id"] for person in people}
     if root_id not in everyone:
         return everyone
@@ -341,18 +343,31 @@ def select_visible_graph_people(
                     queue.append(other_id)
         return seen
 
+    def within_depth(person_id: str) -> bool:
+        return max_depth is None or layout.get(person_id, (0, 0))[0] <= max_depth
+
     visible = reach(root_id, parents_of) | reach(root_id, children_of)
     for person_id in list(visible):
         visible |= partners_of.get(person_id, set())
-    if show_siblings:
+    if show_side_branches:
+        queue = deque(person_id for person_id in visible if within_depth(person_id))
+        while queue:
+            current = queue.popleft()
+            neighbors = (
+                siblings_of.get(current, set())
+                | children_of.get(current, set())
+                | partners_of.get(current, set())
+            )
+            for other_id in neighbors:
+                if other_id not in visible and within_depth(other_id):
+                    visible.add(other_id)
+                    queue.append(other_id)
+    elif show_siblings:
         for person_id in list(visible):
-            visible |= siblings_of.get(person_id, set())
+            if within_depth(person_id):
+                visible |= siblings_of.get(person_id, set())
     if max_depth is not None:
-        visible = {
-            person_id
-            for person_id in visible
-            if layout.get(person_id, (0, 0))[0] <= max_depth
-        }
+        visible = {person_id for person_id in visible if within_depth(person_id)}
     return visible
 
 

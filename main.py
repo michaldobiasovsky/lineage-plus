@@ -311,6 +311,7 @@ class GenealogyApp(ctk.CTk):
         self.graph_avatar_photos: list[Any] = []
         self.avatar_cache: AvatarCache | None = None
         self.graph_show_siblings = False
+        self.graph_show_side_branches = False
         self.lineage_menu: ctk.CTkOptionMenu | None = None
 
         self.title(APP_TITLE)
@@ -574,7 +575,9 @@ class GenealogyApp(ctk.CTk):
         self.selected_id = None
         self.graph_depth = None
         self.graph_show_siblings = False
+        self.graph_show_side_branches = False
         self.siblings_button.configure(text="Zobrazit sourozence")
+        self.side_branches_button.configure(text="Zobrazit boční větve")
         self.graph_scale = 0.62
         self.search_entry.delete(0, "end")
         self.title_entry.delete(0, "end")
@@ -702,51 +705,61 @@ class GenealogyApp(ctk.CTk):
         tab.grid_rowconfigure(2, weight=1)
         toolbar = ctk.CTkFrame(tab)
         toolbar.grid(row=0, column=0, padx=8, pady=(8, 6), sticky="ew")
-        toolbar.grid_columnconfigure(8, weight=1)
-        ctk.CTkButton(toolbar, text="−", width=38, command=lambda: self._zoom_graph(0.82)).grid(
-            row=0, column=0, padx=(8, 3), pady=7
+        toolbar.grid_columnconfigure(0, weight=1)
+        top_row = ctk.CTkFrame(toolbar, fg_color="transparent")
+        top_row.grid(row=0, column=0, padx=6, pady=(6, 3), sticky="ew")
+        ctk.CTkButton(top_row, text="−", width=38, command=lambda: self._zoom_graph(0.82)).pack(
+            side="left", padx=(2, 3)
         )
-        ctk.CTkButton(toolbar, text="+", width=38, command=lambda: self._zoom_graph(1.22)).grid(
-            row=0, column=1, padx=3, pady=7
+        ctk.CTkButton(top_row, text="+", width=38, command=lambda: self._zoom_graph(1.22)).pack(
+            side="left", padx=3
         )
         ctk.CTkButton(
-            toolbar, text="Přizpůsobit", width=105, command=self._fit_graph
-        ).grid(row=0, column=2, padx=3, pady=7)
+            top_row, text="Přizpůsobit", width=102, command=self._fit_graph
+        ).pack(side="left", padx=3)
         ctk.CTkButton(
-            toolbar, text="Kořen", width=75, command=self._center_graph_root
-        ).grid(row=0, column=3, padx=3, pady=7)
+            top_row, text="Kořen", width=72, command=self._center_graph_root
+        ).pack(side="left", padx=3)
         ctk.CTkButton(
-            toolbar,
+            top_row,
             text="Upravit vybranou osobu",
-            width=165,
+            width=162,
             command=self._focus_person_editor,
-        ).grid(row=0, column=4, padx=3, pady=7)
+        ).pack(side="left", padx=3)
         ctk.CTkButton(
-            toolbar,
+            top_row,
             text="Export PDF",
-            width=100,
+            width=96,
             command=self._export_graph_pdf,
-        ).grid(row=0, column=5, padx=3, pady=7)
+        ).pack(side="left", padx=3)
+
+        filter_row = ctk.CTkFrame(toolbar, fg_color="transparent")
+        filter_row.grid(row=1, column=0, padx=6, pady=(3, 4), sticky="ew")
         self.depth_menu = ctk.CTkOptionMenu(
-            toolbar,
+            filter_row,
             values=["Úroveň: Vše"],
-            width=150,
+            width=142,
             command=self._set_graph_depth,
         )
-        self.depth_menu.grid(row=0, column=6, padx=3, pady=7)
+        self.depth_menu.pack(side="left", padx=(2, 3))
         self.siblings_button = ctk.CTkButton(
-            toolbar,
+            filter_row,
             text="Zobrazit sourozence",
             width=150,
             command=self._toggle_graph_siblings,
         )
-        self.siblings_button.grid(row=0, column=7, padx=3, pady=7)
+        self.siblings_button.pack(side="left", padx=3)
+        self.side_branches_button = ctk.CTkButton(
+            filter_row,
+            text="Zobrazit boční větve",
+            width=156,
+            command=self._toggle_graph_side_branches,
+        )
+        self.side_branches_button.pack(side="left", padx=3)
         self.graph_hint = ctk.CTkLabel(
             toolbar, text="", text_color="gray", justify="left"
         )
-        self.graph_hint.grid(
-            row=1, column=0, columnspan=8, padx=10, pady=(0, 6), sticky="w"
-        )
+        self.graph_hint.grid(row=2, column=0, padx=10, pady=(0, 6), sticky="w")
 
         ctk.CTkLabel(
             tab,
@@ -960,8 +973,23 @@ class GenealogyApp(ctk.CTk):
 
     def _toggle_graph_siblings(self) -> None:
         self.graph_show_siblings = not self.graph_show_siblings
+        if not self.graph_show_siblings and self.graph_show_side_branches:
+            self.graph_show_side_branches = False
+            self.side_branches_button.configure(text="Zobrazit boční větve")
         self.siblings_button.configure(
             text="Skrýt sourozence" if self.graph_show_siblings else "Zobrazit sourozence"
+        )
+        self._draw_graph()
+
+    def _toggle_graph_side_branches(self) -> None:
+        self.graph_show_side_branches = not self.graph_show_side_branches
+        if self.graph_show_side_branches and not self.graph_show_siblings:
+            self.graph_show_siblings = True
+            self.siblings_button.configure(text="Skrýt sourozence")
+        self.side_branches_button.configure(
+            text="Skrýt boční větve"
+            if self.graph_show_side_branches
+            else "Zobrazit boční větve"
         )
         self._draw_graph()
 
@@ -1062,13 +1090,20 @@ class GenealogyApp(ctk.CTk):
         root_id = self.store.root_id
         depth = self.graph_depth
         show_siblings = self.graph_show_siblings
+        show_side_branches = self.graph_show_side_branches
         scale = self.graph_scale
         self._graph_job += 1
         job = self._graph_job
 
         def work() -> dict[str, Any]:
             return self._compute_graph(
-                people, families, root_id, depth, show_siblings, scale
+                people,
+                families,
+                root_id,
+                depth,
+                show_siblings,
+                scale,
+                show_side_branches,
             )
 
         def done(data: dict[str, Any]) -> None:
@@ -1096,13 +1131,20 @@ class GenealogyApp(ctk.CTk):
         depth: int | None,
         show_siblings: bool,
         scale: float,
+        show_side_branches: bool = False,
     ) -> dict[str, Any]:
         """CPU-heavy part of drawing; touches no widgets or database."""
         all_people_count = len(people)
         full_layout = build_graph_layout(people, root_id, families)
         full_max_generation = max((g for g, _row in full_layout.values()), default=0)
         visible_ids = select_visible_graph_people(
-            people, families, root_id, full_layout, depth, show_siblings
+            people,
+            families,
+            root_id,
+            full_layout,
+            depth,
+            show_siblings,
+            show_side_branches,
         )
         people = [person for person in people if person["id"] in visible_ids]
         families = [

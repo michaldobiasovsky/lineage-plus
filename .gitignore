@@ -12,3 +12,4 @@ dist/
 *.rodokmen
 *.rodokmen-*
 *.html
+*.json

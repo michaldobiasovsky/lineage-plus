@@ -117,6 +117,60 @@ class GraphLayoutTests(unittest.TestCase):
         self.assertEqual(visible(None, True), {"root", "sib", "f", "m", "gf", "kid"})
         self.assertEqual(visible(1, False), {"root", "f", "m", "kid"})
 
+    def test_visible_people_side_branches_include_cousins_and_partners(self):
+        people = [
+            {"id": name}
+            for name in (
+                "root",
+                "mom",
+                "aunt",
+                "uncle_in_law",
+                "cousin",
+                "cousin_kid",
+                "gma",
+                "great_aunt",
+                "second_cousin",
+            )
+        ]
+        families = [
+            {"partner1Id": "mom", "children": [{"childId": "root"}]},
+            {"partner1Id": "gma", "children": [{"childId": "mom"}, {"childId": "aunt"}]},
+            {
+                "partner1Id": "aunt",
+                "partner2Id": "uncle_in_law",
+                "children": [{"childId": "cousin"}],
+            },
+            {"partner1Id": "cousin", "children": [{"childId": "cousin_kid"}]},
+            {
+                "partner1Id": None,
+                "partner2Id": None,
+                "kind": "sibling_group",
+                "children": [{"childId": "gma"}, {"childId": "great_aunt"}],
+            },
+            {"partner1Id": "great_aunt", "children": [{"childId": "second_cousin"}]},
+        ]
+        layout = build_graph_layout(people, "root", families)
+
+        siblings_only = select_visible_graph_people(
+            people, families, "root", layout, None, True, False
+        )
+        self.assertIn("aunt", siblings_only)
+        self.assertNotIn("cousin", siblings_only)
+        self.assertNotIn("uncle_in_law", siblings_only)
+
+        all_branches = select_visible_graph_people(
+            people, families, "root", layout, None, True, True
+        )
+        self.assertEqual(all_branches, {p["id"] for p in people})
+
+        depth_one_branches = select_visible_graph_people(
+            people, families, "root", layout, 1, True, True
+        )
+        self.assertEqual(
+            depth_one_branches,
+            {"root", "mom", "aunt", "uncle_in_law", "cousin", "cousin_kid"},
+        )
+
     def test_card_initials_and_maiden_name(self):
         self.assertEqual(person_initials({"firstName": "ž. Anna", "lastName": "novák"}), "ŽN")
         self.assertEqual(person_initials({}), "?")
