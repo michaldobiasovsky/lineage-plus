@@ -1,0 +1,83 @@
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version to release, e.g. 1.2.0 (tag v1.2.0 is created)"
+        required: true
+        type: string
+      prerelease:
+        description: "Mark as pre-release"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - name: Validate version
+        shell: pwsh
+        run: |
+          if ("${{ inputs.version }}" -notmatch '^\d+\.\d+\.\d+([-.][0-9A-Za-z.]+)?$') {
+            throw "Version must look like 1.2.0."
+          }
+
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Ensure tag does not exist
+        shell: pwsh
+        run: |
+          git fetch --tags
+          if (git tag -l "v${{ inputs.version }}") {
+            throw "Tag v${{ inputs.version }} already exists."
+          }
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt pyinstaller
+
+      - name: Run tests
+        run: python -m unittest discover -s tests -v
+
+      - name: Build single-file Windows executable
+        run: >-
+          python -m PyInstaller
+          --noconfirm
+          --clean
+          --onefile
+          --windowed
+          --name RodokmenPlus
+          --icon assets/rodokmen_plus.ico
+          --collect-all customtkinter
+          --add-data "assets/rodokmen_plus.png;assets"
+          main.py
+
+      - name: Name release asset
+        shell: pwsh
+        run: Copy-Item dist/RodokmenPlus.exe "dist/RodokmenPlus-${{ inputs.version }}-Windows-x64.exe"
+
+      - name: Create tag and release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $args = @(
+            "release", "create", "v${{ inputs.version }}",
+            "dist/RodokmenPlus-${{ inputs.version }}-Windows-x64.exe",
+            "--target", "${{ github.sha }}",
+            "--title", "Rodokmen Plus ${{ inputs.version }}",
+            "--generate-notes"
+          )
+          if ("${{ inputs.prerelease }}" -eq "true") { $args += "--prerelease" }
+          gh @args

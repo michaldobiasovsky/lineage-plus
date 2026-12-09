@@ -10,6 +10,7 @@ from pathlib import Path
 import re
 import sqlite3
 import sys
+import threading
 import tkinter as tk
 from tkinter import filedialog, messagebox
 from typing import Any
@@ -19,10 +20,12 @@ import customtkinter as ctk
 from genealogy import (
     GenealogyStore,
     build_graph_layout,
+    select_visible_graph_people,
     format_life_date,
     resolve_graph_genders,
 )
-from graph_routing import graph_routing_dimensions, route_family_connectors
+from graph_routing import CARD_WIDTH, graph_routing_dimensions, route_family_connectors
+from graph_cards import AvatarCache, maiden_name_line, person_initials
 from pdf_export import export_graph_pdf
 
 
@@ -249,6 +252,7 @@ class GenealogyApp(ctk.CTk):
         ctk.set_appearance_mode(self.store.appearance_mode)
         ctk.set_default_color_theme("blue")
         self.settings_window: ctk.CTkToplevel | None = None
+        self.lineage_window: ctk.CTkToplevel | None = None
         self.photo_manager_window: ctk.CTkToplevel | None = None
         self.person_photo_picker_window: ctk.CTkToplevel | None = None
         self.person_photos_container: ctk.CTkScrollableFrame | None = None
@@ -274,6 +278,15 @@ class GenealogyApp(ctk.CTk):
         self.graph_base_size = (1.0, 1.0)
         self.graph_drag_start: tuple[int, int] | None = None
         self.graph_dragged = False
+        self.graph_depth: int | None = None
+        self._graph_job = 0
+        self._busy_count = 0
+        self._busy_show_job: str | None = None
+        self.busy_overlay: ctk.CTkFrame | None = None
+        self.graph_avatar_photos: list[Any] = []
+        self.avatar_cache = AvatarCache(self.store)
+        self.graph_show_siblings = False
+        self.lineage_menu: ctk.CTkOptionMenu | None = None
 
         self.title(f"{APP_TITLE} — {self.store.title}")
         from PIL import Image, ImageTk
@@ -332,7 +345,7 @@ class GenealogyApp(ctk.CTk):
         tab.grid_rowconfigure(2, weight=1)
         toolbar = ctk.CTkFrame(tab)
         toolbar.grid(row=0, column=0, padx=8, pady=(8, 6), sticky="ew")
-        toolbar.grid_columnconfigure(6, weight=1)
+        toolbar.grid_columnconfigure(8, weight=1)
         ctk.CTkButton(toolbar, text="−", width=38, command=lambda: self._zoom_graph(0.82)).grid(
             row=0, column=0, padx=(8, 3), pady=7
         )
@@ -357,10 +370,26 @@ class GenealogyApp(ctk.CTk):
             width=100,
             command=self._export_graph_pdf,
         ).grid(row=0, column=5, padx=3, pady=7)
-        self.graph_hint = ctk.CTkLabel(
-            toolbar, text="", text_color="gray", justify="right"
+        self.depth_menu = ctk.CTkOptionMenu(
+            toolbar,
+            values=["Úroveň: Vše"],
+            width=150,
+            command=self._set_graph_depth,
         )
-        self.graph_hint.grid(row=0, column=6, padx=10, pady=7, sticky="e")
+        self.depth_menu.grid(row=0, column=6, padx=3, pady=7)
+        self.siblings_button = ctk.CTkButton(
+            toolbar,
+            text="Zobrazit sourozence",
+            width=150,
+            command=self._toggle_graph_siblings,
+        )
+        self.siblings_button.grid(row=0, column=7, padx=3, pady=7)
+        self.graph_hint = ctk.CTkLabel(
+            toolbar, text="", text_color="gray", justify="left"
+        )
+        self.graph_hint.grid(
+            row=1, column=0, columnspan=8, padx=10, pady=(0, 6), sticky="w"
+        )
 
         ctk.CTkLabel(
             tab,
@@ -537,7 +566,134 @@ class GenealogyApp(ctk.CTk):
             canvas.yview_scroll(units, "units")
         return "break"
 
-    def _draw_graph(self, preserve_view: bool = False) -> None:
+    def _lineage_colors(self) -> dict[str, str]:
+        return {item["key"]: item["color"] for item in self.store.list_lineages()}
+
+    def _lineage_label(self, value: str | None) -> str:
+        labels = {item["key"]: item["label"] for item in self.store.list_lineages()}
+        return labels.get(value or "other", value or labels.get("other", "Ostatní"))
+
+    def _lineage_labels(self, current: str | None) -> list[str]:
+        lineages = self.store.list_lineages()
+        labels = [item["label"] for item in lineages]
+        if current and current not in {item["key"] for item in lineages}:
+            labels.append(current)
+        return labels
+
+    def _lineage_value(self, label: str) -> str:
+        for item in self.store.list_lineages():
+            if item["label"] == label:
+                return item["key"]
+        return label or "other"
+
+    def _update_depth_menu(self, max_generation: int) -> None:
+        labels = ["Úroveň: Vše"] + [
+            "Gen 0 (Kořen)" if level == 0 else f"Gen {level}"
+            for level in range(max_generation + 1)
+        ]
+        self.depth_menu.configure(values=labels)
+        if self.graph_depth is not None and self.graph_depth > max_generation:
+            self.graph_depth = None
+        self.depth_menu.set(labels[0 if self.graph_depth is None else self.graph_depth + 1])
+
+    def _set_graph_depth(self, label: str) -> None:
+        digits = "".join(char for char in label if char.isdigit())
+        self.graph_depth = int(digits) if label.startswith("Gen") and digits else None
+        self._draw_graph()
+
+    def _toggle_graph_siblings(self) -> None:
+        self.graph_show_siblings = not self.graph_show_siblings
+        self.siblings_button.configure(
+            text="Skrýt sourozence" if self.graph_show_siblings else "Zobrazit sourozence"
+        )
+        self._draw_graph()
+
+    def _run_in_background(
+        self,
+        message: str,
+        work: Callable[[], Any],
+        on_done: Callable[[Any], None],
+        on_error: Callable[[BaseException], None] | None = None,
+    ) -> None:
+        """Run ``work`` in a thread while a spinner keeps the window responsive."""
+        outcome: dict[str, Any] = {}
+
+        def target() -> None:
+            try:
+                outcome["value"] = work()
+            except BaseException as error:  # handed back to the Tk thread
+                outcome["error"] = error
+
+        self._show_busy(message)
+        thread = threading.Thread(target=target, daemon=True)
+        thread.start()
+
+        def poll() -> None:
+            if thread.is_alive():
+                self.after(30, poll)
+                return
+            try:
+                if "error" in outcome:
+                    if on_error is None:
+                        raise outcome["error"]
+                    on_error(outcome["error"])
+                else:
+                    on_done(outcome["value"])
+            finally:
+                self._hide_busy()
+
+        self.after(30, poll)
+
+    def _ensure_busy_overlay(self) -> None:
+        # Built outside background work: widget creation starves while a worker holds the GIL.
+        if self.busy_overlay is not None:
+            return
+        overlay = ctk.CTkFrame(self, corner_radius=0)
+        box = ctk.CTkFrame(overlay, corner_radius=12)
+        box.place(relx=0.5, rely=0.5, anchor="center")
+        self.busy_label = ctk.CTkLabel(box, font=ctk.CTkFont(size=15, weight="bold"))
+        self.busy_label.pack(padx=36, pady=(24, 10))
+        self.busy_bar = ctk.CTkProgressBar(box, mode="indeterminate", width=240)
+        self.busy_bar.pack(padx=36, pady=(0, 26))
+        self.busy_overlay = overlay
+
+    def _show_busy(self, message: str) -> None:
+        self._ensure_busy_overlay()
+        self._busy_count += 1
+        if self._busy_count > 1:
+            if self.busy_overlay is not None:
+                self.busy_label.configure(text=message)
+            return
+
+        def reveal() -> None:
+            self._busy_show_job = None
+            if self._busy_count == 0:
+                return
+            self._ensure_busy_overlay()
+            self.busy_label.configure(text=message)
+            self.busy_overlay.place(relx=0, rely=0, relwidth=1, relheight=1)
+            self.busy_overlay.lift()
+            self.busy_bar.start()
+
+        # Short jobs finish before the delay, so the spinner never flickers.
+        self._busy_show_job = self.after(150, reveal)
+
+    def _hide_busy(self) -> None:
+        self._busy_count = max(0, self._busy_count - 1)
+        if self._busy_count:
+            return
+        if self._busy_show_job is not None:
+            self.after_cancel(self._busy_show_job)
+            self._busy_show_job = None
+        if self.busy_overlay is not None:
+            self.busy_bar.stop()
+            self.busy_overlay.place_forget()
+
+    def _draw_graph(
+        self,
+        preserve_view: bool = False,
+        on_drawn: Callable[[], None] | None = None,
+    ) -> None:
         if not hasattr(self, "graph_canvas") or not self.graph_canvas.winfo_exists():
             return
         self._hide_graph_tooltip()
@@ -546,8 +702,140 @@ class GenealogyApp(ctk.CTk):
         old_y = canvas.yview()[0] if preserve_view else 0.0
         people = self.store.list_people()
         families = self.store.list_families()
-        layout = build_graph_layout(people, self.store.root_id, families)
-        gender_by_id = resolve_graph_genders(people, families)
+        root_id = self.store.root_id
+        depth = self.graph_depth
+        show_siblings = self.graph_show_siblings
+        scale = self.graph_scale
+        self._graph_job += 1
+        job = self._graph_job
+
+        def work() -> dict[str, Any]:
+            return self._compute_graph(
+                people, families, root_id, depth, show_siblings, scale
+            )
+
+        def done(data: dict[str, Any]) -> None:
+            if job != self._graph_job or not canvas.winfo_exists():
+                return
+            self._render_graph(data, preserve_view, old_x, old_y)
+            if on_drawn is not None:
+                on_drawn()
+
+        def failed(error: BaseException) -> None:
+            if job != self._graph_job:
+                return
+            if isinstance(error, RuntimeError):
+                messagebox.showerror("Nelze překreslit graf", str(error), parent=self)
+                return
+            raise error
+
+        self._run_in_background("Překresluji rodokmen…", work, done, failed)
+
+    @staticmethod
+    def _compute_graph(
+        people: list[dict[str, Any]],
+        families: list[dict[str, Any]],
+        root_id: str | None,
+        depth: int | None,
+        show_siblings: bool,
+        scale: float,
+    ) -> dict[str, Any]:
+        """CPU-heavy part of drawing; touches no widgets or database."""
+        all_people_count = len(people)
+        full_layout = build_graph_layout(people, root_id, families)
+        full_max_generation = max((g for g, _row in full_layout.values()), default=0)
+        visible_ids = select_visible_graph_people(
+            people, families, root_id, full_layout, depth, show_siblings
+        )
+        people = [person for person in people if person["id"] in visible_ids]
+        families = [
+            family
+            for family in families
+            if len(
+                {
+                    person_id
+                    for person_id in (
+                        family.get("partner1Id"),
+                        family.get("partner2Id"),
+                        *(child.get("childId") for child in family.get("children", [])),
+                    )
+                    if person_id in visible_ids
+                }
+            )
+            >= 2
+        ]
+        layout = build_graph_layout(people, root_id, families)
+        data: dict[str, Any] = {
+            "all_people_count": all_people_count,
+            "full_max_generation": full_max_generation,
+            "people": people,
+            "families": families,
+            "layout": layout,
+            "gender_by_id": resolve_graph_genders(people, families),
+            "scale": scale,
+            "routes": [],
+        }
+        if not people:
+            return data
+
+        generations = {generation for generation, _row in layout.values()}
+        generation_span = max(generations) - min(generations)
+        base_column_step, base_card_height, base_row_step = graph_routing_dimensions(
+            layout, families
+        )
+        margin = 48 * scale
+        card_width = CARD_WIDTH * scale
+        card_height = base_card_height * scale
+        column_step = base_column_step * scale
+        row_step = base_row_step * scale
+        max_rows = ceil(max(row for _generation, row in layout.values()) + 1)
+        max_generation = max(generations)
+        positions = {
+            person_id: (
+                margin + (max_generation - generation) * column_step + card_width / 2,
+                margin + row * row_step + card_height / 2,
+            )
+            for person_id, (generation, row) in layout.items()
+        }
+        data.update(
+            margin=margin,
+            card_width=card_width,
+            card_height=card_height,
+            column_step=column_step,
+            row_step=row_step,
+            width=margin * 2 + generation_span * column_step + card_width,
+            height=margin * 2 + max_rows * row_step,
+            graph_base_size=(
+                96 + generation_span * base_column_step + CARD_WIDTH,
+                96 + max_rows * base_row_step,
+            ),
+            positions=positions,
+            routes=route_family_connectors(
+                layout,
+                families,
+                positions,
+                card_width=card_width,
+                card_height=card_height,
+                column_step=column_step,
+                grid_step=8 * scale,
+                clearance=10 * scale,
+            ),
+        )
+        return data
+
+    def _render_graph(
+        self, data: dict[str, Any], preserve_view: bool, old_x: float, old_y: float
+    ) -> None:
+        from PIL import Image, ImageTk
+
+        canvas = self.graph_canvas
+        people = data["people"]
+        layout = data["layout"]
+        gender_by_id = data["gender_by_id"]
+        scale = data["scale"]
+        routes = data["routes"]
+        all_people_count = data["all_people_count"]
+        self._update_depth_menu(data["full_max_generation"])
         if not people:
             canvas.delete("all")
             self.graph_gender_by_id = gender_by_id
@@ -567,25 +855,15 @@ class GenealogyApp(ctk.CTk):
         generations: dict[int, list[str]] = {}
         for person_id, (generation, _row) in layout.items():
             generations.setdefault(generation, []).append(person_id)
-        min_generation = min(generations)
         max_generation = max(generations)
-        generation_span = max_generation - min_generation
-        scale = self.graph_scale
-        base_column_step, base_card_height, base_row_step = graph_routing_dimensions(
-            layout, families
-        )
-        margin = 48 * scale
-        card_width = 218 * scale
-        card_height = base_card_height * scale
-        column_step = base_column_step * scale
-        row_step = base_row_step * scale
-        max_rows = max(len(ids) for ids in generations.values())
-        width = margin * 2 + generation_span * column_step + card_width
-        height = margin * 2 + max_rows * row_step
-        graph_base_size = (
-            96 + generation_span * base_column_step + 218,
-            96 + max_rows * base_row_step,
-        )
+        margin = data["margin"]
+        card_width = data["card_width"]
+        card_height = data["card_height"]
+        column_step = data["column_step"]
+        width = data["width"]
+        height = data["height"]
+        graph_base_size = data["graph_base_size"]
+        positions = data["positions"]
 
         dark = ctk.get_appearance_mode() == "Dark"
         text_color = "#f4f1e8" if dark else "#2b3035"
@@ -596,34 +874,11 @@ class GenealogyApp(ctk.CTk):
             "female": "#4b3038" if dark else "#f8e5e9",
         }
         line_color = "#6b7781" if dark else "#a5adb4"
-        lineage_colors = {
-            "dobiasovsky": "#6689a5",
-            "brezina": "#c19a55",
-            "vacek": "#559777",
-            "hlavacek": "#a65a61",
-            "hancl": "#7774ad",
-        }
+        lineage_colors = self._lineage_colors()
+        avatar_fill = "#3a4047" if dark else "#ece5d5"
+        avatar_border = "#6b7781" if dark else "#bfb29b"
+        self.graph_avatar_photos = []
         people_by_id = {person["id"]: person for person in people}
-        positions: dict[str, tuple[float, float]] = {}
-        for person_id, (generation, row) in layout.items():
-            x = margin + (max_generation - generation) * column_step + card_width / 2
-            y = margin + row * row_step + card_height / 2
-            positions[person_id] = (x, y)
-
-        try:
-            routes = route_family_connectors(
-                layout,
-                families,
-                positions,
-                card_width=card_width,
-                card_height=card_height,
-                column_step=column_step,
-                grid_step=8 * scale,
-                clearance=10 * scale,
-            )
-        except RuntimeError as error:
-            messagebox.showerror("Nelze překreslit graf", str(error), parent=self)
-            return
 
         canvas.delete("all")
         canvas.configure(background="#1c1e22" if dark else "#f5f3ed")
@@ -652,7 +907,10 @@ class GenealogyApp(ctk.CTk):
                     coordinate for point in spoke.points for coordinate in point
                 )
                 options: dict[str, Any] = {
-                    "fill": union_color if spoke.role == "partner" else line_color,
+                    "fill": lineage_colors.get(
+                        people_by_id[spoke.person_id].get("lineage"),
+                        union_color if spoke.role == "partner" else line_color,
+                    ),
                     "width": max(1, round(1.5 * scale)),
                     "tags": tags,
                 }
@@ -683,7 +941,10 @@ class GenealogyApp(ctk.CTk):
 
         for route in routes:
             for spoke in route.spokes:
-                color = union_color if spoke.role == "partner" else line_color
+                color = lineage_colors.get(
+                    people_by_id[spoke.person_id].get("lineage"),
+                    union_color if spoke.role == "partner" else line_color,
+                )
                 for bridge in spoke.bridges:
                     bridge_x, bridge_y = bridge.point
                     radius = max(1.5, 2.4 * scale)
@@ -750,7 +1011,7 @@ class GenealogyApp(ctk.CTk):
                 top = center_y - card_height / 2
                 right = center_x + card_width / 2
                 bottom = center_y + card_height / 2
-                lineage_color = lineage_colors.get(person.get("lineage"), "#89939c")
+                lineage_color = lineage_colors.get(person.get("lineage"), "#7c7265")
                 person_color = gender_card_colors.get(
                     gender_by_id.get(person_id), neutral_card_color
                 )
@@ -765,6 +1026,16 @@ class GenealogyApp(ctk.CTk):
                     width=max(1, round(2 * scale)),
                     tags=(person_tag, f"card:{person_id}"),
                 )
+                canvas.create_rectangle(
+                    left,
+                    top,
+                    left + max(4, 7 * scale),
+                    bottom,
+                    fill=lineage_color,
+                    outline=lineage_color,
+                    width=0,
+                    tags=(person_tag,),
+                )
                 name = self._display_name(person)
                 dates = " · ".join(
                     date
@@ -774,20 +1045,64 @@ class GenealogyApp(ctk.CTk):
                     )
                     if date
                 )
-                card_text = "\n".join(part for part in (name, dates) if part)
+                card_text = "\n".join(
+                    part for part in (name, maiden_name_line(person), dates) if part
+                )
+                diameter = max(18, 44 * scale)
+                avatar_x = left + 14 * scale + diameter / 2
+                avatar_box = (
+                    avatar_x - diameter / 2,
+                    center_y - diameter / 2,
+                    avatar_x + diameter / 2,
+                    center_y + diameter / 2,
+                )
+                avatar = self.avatar_cache.get(person_id)
+                if avatar is not None:
+                    size = max(8, round(diameter))
+                    photo = ImageTk.PhotoImage(
+                        avatar.resize((size, size), Image.Resampling.LANCZOS)
+                    )
+                    self.graph_avatar_photos.append(photo)
+                    canvas.create_image(
+                        avatar_x, center_y, image=photo, tags=(person_tag,)
+                    )
+                    canvas.create_oval(
+                        *avatar_box,
+                        outline=avatar_border,
+                        width=max(1, round(1.5 * scale)),
+                        tags=(person_tag,),
+                    )
+                else:
+                    canvas.create_oval(
+                        *avatar_box,
+                        fill=avatar_fill,
+                        outline=avatar_border,
+                        width=max(1, round(1.5 * scale)),
+                        tags=(person_tag,),
+                    )
+                    canvas.create_text(
+                        avatar_x,
+                        center_y,
+                        text=person_initials(person),
+                        fill=muted_color,
+                        font=("TkDefaultFont", -max(6, round(diameter * 0.36)), "bold"),
+                        tags=(person_tag,),
+                    )
+                text_x = avatar_box[2] + 8 * scale
                 canvas.create_text(
-                    center_x,
+                    text_x,
                     center_y,
+                    anchor="w",
                     text=card_text,
-                    width=max(40, card_width - 16 * scale),
+                    width=max(30, right - text_x - 6 * scale),
                     fill=text_color,
-                    justify="center",
-                    font=("TkDefaultFont", max(8, int(11 * scale))),
+                    justify="left",
+                    font=("TkDefaultFont", -max(6, round(14 * scale))),
                     tags=(person_tag,),
                 )
         canvas.configure(scrollregion=(0, 0, width, height))
         self.graph_hint.configure(
-            text=f"{len(people)} osob · dvojklik: upravit · tažení: posun · Ctrl+kolečko: zoom"
+            text=f"{len(people)} z {all_people_count} osob · dvojklik: upravit · tažení: posun · Ctrl+kolečko: zoom"
         )
         self._update_graph_selection()
         if preserve_view:
@@ -847,11 +1162,12 @@ class GenealogyApp(ctk.CTk):
             anchor_y = canvas.canvasy(event.y)
         old_scale = self.graph_scale
         self.graph_scale = max(0.5, min(1.35, self.graph_scale * factor))
-        self._draw_graph(preserve_view=True)
-        if event is None:
-            canvas.xview_moveto(x_view)
-            canvas.yview_moveto(y_view)
-        else:
+
+        def restore_view() -> None:
+            if event is None:
+                canvas.xview_moveto(x_view)
+                canvas.yview_moveto(y_view)
+                return
             ratio = self.graph_scale / old_scale
             region = canvas.cget("scrollregion")
             _, _, width, height = (float(value) for value in canvas.tk.splitlist(region))
@@ -859,6 +1175,8 @@ class GenealogyApp(ctk.CTk):
             target_y = max(0, anchor_y * ratio - event.y)
             canvas.xview_moveto(target_x / max(1, width))
             canvas.yview_moveto(target_y / max(1, height))
+
+        self._draw_graph(preserve_view=True, on_drawn=restore_view)
 
     def _fit_graph(self) -> None:
         width = max(1, self.graph_canvas.winfo_width() - 40)
@@ -1233,7 +1551,6 @@ class GenealogyApp(ctk.CTk):
             ("death", "Úmrtí"),
             ("place", "Místo / obec / farnost"),
             ("occupation", "Povolání / stav"),
-            ("lineage", "Rodová linie"),
         )
         fields_frame = ctk.CTkFrame(self.detail_frame, fg_color="transparent")
         fields_frame.grid(row=1, column=0, padx=8, pady=4, sticky="ew")
@@ -1265,6 +1582,14 @@ class GenealogyApp(ctk.CTk):
         )
         self.gender_menu.set(gender_values.get(person["gender"], "Neurčeno"))
         self.gender_menu.grid(row=0, column=1, sticky="w")
+        ctk.CTkLabel(gender_frame, text="Rodová linie").grid(
+            row=1, column=0, padx=(0, 12), pady=(6, 0), sticky="w"
+        )
+        self.lineage_menu = ctk.CTkOptionMenu(
+            gender_frame, values=self._lineage_labels(person.get("lineage"))
+        )
+        self.lineage_menu.set(self._lineage_label(person.get("lineage")))
+        self.lineage_menu.grid(row=1, column=1, pady=(6, 0), sticky="w")
 
         family_frame = ctk.CTkFrame(self.detail_frame, fg_color="transparent")
         family_frame.grid(row=3, column=0, padx=12, pady=(8, 2), sticky="ew")
@@ -1598,6 +1923,11 @@ class GenealogyApp(ctk.CTk):
         gender_labels = {"": "Neurčeno", "male": "Muž", "female": "Žena"}
         if self.gender_menu is not None:
             self.gender_menu.set(gender_labels.get(person.get("gender"), "Neurčeno"))
+        if self.lineage_menu is not None:
+            self.lineage_menu.configure(
+                values=self._lineage_labels(person.get("lineage"))
+            )
+            self.lineage_menu.set(self._lineage_label(person.get("lineage")))
         for field, picker in self.parent_menus.items():
             picker.set(person.get(field))
         if self.notes_field is not None:
@@ -2020,6 +2350,9 @@ class GenealogyApp(ctk.CTk):
         values["notes"] = self.notes_field.get("1.0", "end-1c") if self.notes_field else ""
         gender_labels = {"Neurčeno": "", "Muž": "male", "Žena": "female"}
         values["gender"] = gender_labels.get(self.gender_menu.get(), "") if self.gender_menu else ""
+        values["lineage"] = self._lineage_value(
+            self.lineage_menu.get() if self.lineage_menu else ""
+        )
         for field, menu in self.parent_menus.items():
             values[field] = self._choice_id(menu.get())
         try:
@@ -2192,6 +2525,134 @@ class GenealogyApp(ctk.CTk):
         ctk.CTkButton(
             photo_section, text="Spravovat fotografie…", command=self._open_photo_manager
         ).grid(row=2, column=0, padx=14, pady=(0, 12), sticky="ew")
+
+        lineage_section = ctk.CTkFrame(content)
+        lineage_section.grid(row=3, column=0, padx=6, pady=6, sticky="ew")
+        lineage_section.grid_columnconfigure(0, weight=1)
+        ctk.CTkLabel(
+            lineage_section, text="Rodové linie", font=ctk.CTkFont(size=17, weight="bold")
+        ).grid(row=0, column=0, padx=14, pady=(12, 4), sticky="w")
+        ctk.CTkLabel(
+            lineage_section,
+            text="Názvy a barvy linií (proužek na kartě, barva spojnic). Linie lze přidávat i odebírat.",
+            wraplength=430,
+            justify="left",
+        ).grid(row=1, column=0, padx=14, pady=(0, 10), sticky="w")
+        ctk.CTkButton(
+            lineage_section, text="Spravovat rodové linie…", command=self._open_lineage_manager
+        ).grid(row=2, column=0, padx=14, pady=(0, 12), sticky="ew")
+
+    def _open_lineage_manager(self) -> None:
+        if self.lineage_window and self.lineage_window.winfo_exists():
+            self.lineage_window.focus()
+            return
+        window = ctk.CTkToplevel(self)
+        self.lineage_window = window
+        window.title("Rodové linie")
+        window.geometry("560x520")
+        window.transient(self)
+        window.grid_columnconfigure(0, weight=1)
+        window.grid_rowconfigure(1, weight=1)
+        ctk.CTkLabel(
+            window, text="Rodové linie", font=ctk.CTkFont(size=22, weight="bold")
+        ).grid(row=0, column=0, padx=20, pady=(18, 8), sticky="w")
+        rows = ctk.CTkScrollableFrame(window)
+        rows.grid(row=1, column=0, padx=16, pady=8, sticky="nsew")
+        rows.grid_columnconfigure(1, weight=1)
+
+        def changed() -> None:
+            self._on_lineages_changed()
+            fill()
+
+        def fail(error: ValueError) -> None:
+            messagebox.showerror("Rodová linie", str(error), parent=window)
+            fill()
+
+        def pick_color(item: dict[str, str]) -> None:
+            from tkinter import colorchooser
+
+            _rgb, color = colorchooser.askcolor(
+                item["color"], parent=window, title=f"Barva — {item['label']}"
+            )
+            if not color:
+                return
+            try:
+                self.store.update_lineage(item["key"], item["label"], color)
+            except ValueError as error:
+                fail(error)
+                return
+            changed()
+
+        def rename(item: dict[str, str], entry: ctk.CTkEntry) -> None:
+            label = entry.get().strip()
+            if label == item["label"]:
+                return
+            try:
+                self.store.update_lineage(item["key"], label, item["color"])
+            except ValueError as error:
+                fail(error)
+                return
+            changed()
+
+        def remove(item: dict[str, str]) -> None:
+            if not messagebox.askyesno(
+                "Odebrat rodovou linii",
+                f"Odebrat linii „{item['label']}“? Osoby v ní přejdou do linie Ostatní.",
+                parent=window,
+            ):
+                return
+            try:
+                self.store.delete_lineage(item["key"])
+            except ValueError as error:
+                fail(error)
+                return
+            changed()
+
+        def add() -> None:
+            self.store.add_lineage("Nová linie", "#8a8f98")
+            changed()
+
+        def fill() -> None:
+            for child in rows.winfo_children():
+                child.destroy()
+            for index, item in enumerate(self.store.list_lineages()):
+                ctk.CTkButton(
+                    rows,
+                    text="",
+                    width=40,
+                    fg_color=item["color"],
+                    hover_color=item["color"],
+                    command=lambda item=item: pick_color(item),
+                ).grid(row=index, column=0, padx=(6, 8), pady=4)
+                entry = ctk.CTkEntry(rows)
+                entry.insert(0, item["label"])
+                entry.grid(row=index, column=1, padx=4, pady=4, sticky="ew")
+                entry.bind("<Return>", lambda _e, item=item, entry=entry: rename(item, entry))
+                entry.bind("<FocusOut>", lambda _e, item=item, entry=entry: rename(item, entry))
+                ctk.CTkButton(
+                    rows,
+                    text="Odebrat",
+                    width=80,
+                    fg_color="#a64242",
+                    hover_color="#873737",
+                    state="disabled" if item["key"] == "other" else "normal",
+                    command=lambda item=item: remove(item),
+                ).grid(row=index, column=2, padx=(8, 6), pady=4)
+
+        ctk.CTkButton(window, text="+ Přidat linii", command=add).grid(
+            row=2, column=0, padx=18, pady=(8, 18), sticky="ew"
+        )
+        fill()
+
+    def _on_lineages_changed(self) -> None:
+        if self.lineage_menu is not None and self.selected_id:
+            person = self.store.get_person(self.selected_id)
+            if person is not None:
+                self.lineage_menu.configure(
+                    values=self._lineage_labels(person.get("lineage"))
+                )
+                self.lineage_menu.set(self._lineage_label(person.get("lineage")))
+        self._draw_graph(preserve_view=True)
 
     def _on_appearance_mode_selected(self, label: str) -> None:
         mode = "Dark" if label == "Tmavý" else "Light"
@@ -2712,18 +3173,26 @@ class GenealogyApp(ctk.CTk):
         )
         if not path:
             return
-        try:
+        title = self.store.title
+        people = self.store.list_people()
+        root_id = self.store.root_id
+        families = self.store.list_families()
+        lineage_colors = self._lineage_colors()
+
+        def work() -> None:
             export_graph_pdf(
-                path,
-                self.store.title,
-                self.store.list_people(),
-                self.store.root_id,
-                self.store.list_families(),
+                path, title, people, root_id, families, lineage_colors=lineage_colors
             )
-        except (OSError, RuntimeError, ValueError) as error:
+
+        def done(_result: None) -> None:
+            messagebox.showinfo("Export dokončen", "Graf byl uložen do PDF.", parent=self)
+
+        def failed(error: BaseException) -> None:
+            if not isinstance(error, (OSError, RuntimeError, ValueError)):
+                raise error
             messagebox.showerror("Export PDF se nezdařil", str(error), parent=self)
-            return
-        messagebox.showinfo("Export dokončen", "Graf byl uložen do PDF.", parent=self)
+
+        self._run_in_background("Exportuji graf do PDF…", work, done, failed)
 
     def _import_json(self) -> None:
         path = filedialog.askopenfilename(

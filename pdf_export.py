@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from math import ceil
 from pathlib import Path
 import tempfile
 from typing import Any
@@ -16,16 +17,7 @@ from reportlab.pdfbase.ttfonts import TTFont
 from reportlab.pdfgen.canvas import Canvas
 
 from genealogy import build_graph_layout, format_life_date, resolve_graph_genders
-from graph_routing import graph_routing_dimensions, route_family_connectors
-
-
-LINEAGE_COLORS = {
-    "dobiasovsky": "#6689a5",
-    "brezina": "#c19a55",
-    "vacek": "#559777",
-    "hlavacek": "#a65a61",
-    "hancl": "#7774ad",
-}
+from graph_routing import CARD_WIDTH, graph_routing_dimensions, route_family_connectors
 
 
 def _font_candidates() -> list[Path]:
@@ -96,8 +88,10 @@ def export_graph_pdf(
     people: list[dict[str, Any]],
     root_id: str | None,
     families: list[dict[str, Any]] | None = None,
+    lineage_colors: dict[str, str] | None = None,
 ) -> None:
     """Write the full graph on a single, automatically oriented A0 page."""
+    lineage_colors = lineage_colors or {}
     layout = build_graph_layout(people, root_id, families)
     if not people or not layout:
         raise ValueError("Prázdný rodokmen nelze exportovat.")
@@ -106,11 +100,11 @@ def export_graph_pdf(
     min_generation = min(position[0] for position in layout.values())
     max_generation = max(position[0] for position in layout.values())
     generation_span = max_generation - min_generation
-    max_rows = max(position[1] for position in layout.values()) + 1
+    max_rows = ceil(max(position[1] for position in layout.values()) + 1)
     base_column_step, base_card_height, base_row_step = graph_routing_dimensions(
         layout, families or []
     )
-    graph_width = 96 + generation_span * base_column_step + 218
+    graph_width = 96 + generation_span * base_column_step + CARD_WIDTH
     graph_height = 96 + max_rows * base_row_step
     page_size = (
         portrait(A0) if graph_width <= graph_height else landscape(A0)
@@ -190,7 +184,7 @@ def export_graph_pdf(
         for person_id, (generation, row) in layout.items():
             generations.setdefault(generation, []).append(person_id)
             positions[person_id] = (
-                48 + (max_generation - generation) * base_column_step + 218 / 2,
+                48 + (max_generation - generation) * base_column_step + CARD_WIDTH / 2,
                 48 + row * base_row_step + base_card_height / 2,
             )
 
@@ -198,7 +192,7 @@ def export_graph_pdf(
             layout,
             families or [],
             positions,
-            card_width=218,
+            card_width=CARD_WIDTH,
             card_height=base_card_height,
             column_step=base_column_step,
             grid_step=8,
@@ -222,7 +216,12 @@ def export_graph_pdf(
             }.get(union_type)
             for spoke in route.spokes:
                 pdf.setStrokeColor(
-                    HexColor("#7b858d" if spoke.role == "partner" else "#a5adb4")
+                    HexColor(
+                        lineage_colors.get(
+                            people_by_id[spoke.person_id].get("lineage"),
+                            "#7b858d" if spoke.role == "partner" else "#a5adb4",
+                        )
+                    )
                 )
                 pdf.setLineWidth(max(0.55, 1.5 * scale))
                 pdf.setDash(dash if spoke.role == "partner" and dash else [])
@@ -257,7 +256,10 @@ def export_graph_pdf(
         for route in routes:
             for spoke in route.spokes:
                 color = HexColor(
-                    "#7b858d" if spoke.role == "partner" else "#a5adb4"
+                    lineage_colors.get(
+                        people_by_id[spoke.person_id].get("lineage"),
+                        "#7b858d" if spoke.role == "partner" else "#a5adb4",
+                    )
                 )
                 pdf.setStrokeColor(color)
                 pdf.setFillColor(white)
@@ -310,7 +312,7 @@ def export_graph_pdf(
         for generation, person_ids in generations.items():
             person_ids.sort(key=lambda person_id: layout[person_id][1])
             heading_x = (
-                48 + (max_generation - generation) * base_column_step + 109
+                48 + (max_generation - generation) * base_column_step + CARD_WIDTH / 2
             )
             pdf.setFillColor(HexColor("#68717a"))
             pdf.setFont(font_name, heading_size)
@@ -323,10 +325,10 @@ def export_graph_pdf(
             for person_id in person_ids:
                 person = people_by_id[person_id]
                 center_x, center_y = positions[person_id]
-                left = center_x - 109
+                left = center_x - CARD_WIDTH / 2
                 bottom = center_y - base_card_height / 2
-                lineage_color = LINEAGE_COLORS.get(
-                    person.get("lineage"), "#89939c"
+                lineage_color = lineage_colors.get(
+                    person.get("lineage"), "#7c7265"
                 )
                 gender_fill = {
                     "male": "#e2eff8",
@@ -340,11 +342,20 @@ def export_graph_pdf(
                 pdf.roundRect(
                     page_x(left),
                     page_y(bottom + base_card_height),
-                    218 * scale,
+                    CARD_WIDTH * scale,
                     base_card_height * scale,
                     5 * scale,
                     fill=1,
                     stroke=1,
+                )
+                pdf.setFillColor(HexColor(lineage_color))
+                pdf.rect(
+                    page_x(left),
+                    page_y(bottom + base_card_height),
+                    max(2, 7 * scale),
+                    base_card_height * scale,
+                    fill=1,
+                    stroke=0,
                 )
 
                 name = " ".join(
@@ -360,10 +371,10 @@ def export_graph_pdf(
                     )
                     if date
                 )
-                card_lines = _wrap_text(name, 202 * scale, font_name, 10 * scale)
+                card_lines = _wrap_text(name, (CARD_WIDTH - 16) * scale, font_name, 10 * scale)
                 if dates:
                     card_lines.extend(
-                        _wrap_text(dates, 202 * scale, font_name, 9 * scale)
+                        _wrap_text(dates, (CARD_WIDTH - 16) * scale, font_name, 9 * scale)
                     )
                 card_lines = card_lines[:4]
                 font_size = max(5, 9.5 * scale)

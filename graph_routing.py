@@ -6,8 +6,12 @@ from collections import defaultdict
 from dataclasses import dataclass
 from heapq import heappop, heappush
 from math import ceil, floor
+from time import sleep
 from typing import Any
 
+
+CARD_WIDTH = 270
+MIN_CARD_HEIGHT = 118
 
 Point = tuple[float, float]
 Cell = tuple[int, int]
@@ -70,8 +74,8 @@ def graph_routing_dimensions(
             required_width += 16 * radius_cells + 12
         generation_gaps.append(required_width)
     gap_width = max([64, *generation_gaps])
-    column_step = 218 + gap_width
-    card_height = max(98, 28 + max(0, maximum_ports - 1) * 12)
+    column_step = CARD_WIDTH + gap_width
+    card_height = max(MIN_CARD_HEIGHT, 28 + max(0, maximum_ports - 1) * 12)
     row_gaps = []
     for items in by_generation.values():
         family_member_counts = []
@@ -507,8 +511,22 @@ def _a_star(
     if start in goals:
         return [start]
 
-    def heuristic(cell: Cell) -> int:
-        return min(_manhattan(cell, target) for target in goals)
+    if len(goals) > 4:
+        goal_min_x = min(target[0] for target in goals)
+        goal_max_x = max(target[0] for target in goals)
+        goal_min_y = min(target[1] for target in goals)
+        goal_max_y = max(target[1] for target in goals)
+
+        def heuristic(cell: Cell) -> int:
+            # Distance to the goals' bounding box never overestimates.
+            return (
+                max(goal_min_x - cell[0], 0, cell[0] - goal_max_x)
+                + max(goal_min_y - cell[1], 0, cell[1] - goal_max_y)
+            )
+    else:
+
+        def heuristic(cell: Cell) -> int:
+            return min(_manhattan(cell, target) for target in goals)
 
     min_x, min_y, max_x, max_y = bounds
     directions = ((1, 0), (0, 1), (-1, 0), (0, -1))
@@ -533,6 +551,8 @@ def _a_star(
         expansions += 1
         if expansions > max_expansions:
             break
+        if expansions % 256 == 0:
+            sleep(0.0005)  # lets the UI thread run when routing is in a worker
         for direction, (dx, dy) in enumerate(directions):
             next_cell = (x + dx, y + dy)
             if not (min_x <= next_cell[0] <= max_x and min_y <= next_cell[1] <= max_y):

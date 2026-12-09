@@ -11,9 +11,11 @@ from PIL import Image
 from genealogy import (
     GenealogyStore,
     build_graph_layout,
+    select_visible_graph_people,
     format_life_date,
     resolve_graph_genders,
 )
+from graph_cards import maiden_name_line, person_initials
 from graph_routing import graph_routing_dimensions, route_family_connectors
 
 
@@ -76,6 +78,55 @@ class GraphLayoutTests(unittest.TestCase):
         self.assertGreater(layout["father"][0], layout["root"][0])
         self.assertLess(layout["child"][0], layout["root"][0])
         self.assertEqual(len(set(layout.values())), len(people))
+
+    def test_graph_layout_centres_parents_on_child_and_keeps_rows_apart(self):
+        people = [{"id": name} for name in ("root", "f", "m", "ff", "fm", "mf", "mm")]
+        families = [
+            {"partner1Id": "f", "partner2Id": "m", "children": [{"childId": "root"}]},
+            {"partner1Id": "ff", "partner2Id": "fm", "children": [{"childId": "f"}]},
+            {"partner1Id": "mf", "partner2Id": "mm", "children": [{"childId": "m"}]},
+        ]
+
+        layout = build_graph_layout(people, "root", families)
+
+        self.assertAlmostEqual(
+            layout["root"][1], (layout["f"][1] + layout["m"][1]) / 2
+        )
+        rows = sorted(layout[name][1] for name in ("ff", "fm", "mf", "mm"))
+        self.assertTrue(all(b - a >= 1 for a, b in zip(rows, rows[1:])))
+
+    def test_visible_people_respect_depth_and_sibling_toggle(self):
+        people = [{"id": name} for name in ("root", "sib", "f", "m", "gf", "kid")]
+        families = [
+            {
+                "partner1Id": "f",
+                "partner2Id": "m",
+                "children": [{"childId": "root"}, {"childId": "sib"}],
+            },
+            {"partner1Id": "gf", "children": [{"childId": "f"}]},
+            {"partner1Id": "root", "children": [{"childId": "kid"}]},
+        ]
+        layout = build_graph_layout(people, "root", families)
+
+        def visible(depth, siblings):
+            return select_visible_graph_people(
+                people, families, "root", layout, depth, siblings
+            )
+
+        self.assertEqual(visible(None, False), {"root", "f", "m", "gf", "kid"})
+        self.assertEqual(visible(None, True), {"root", "sib", "f", "m", "gf", "kid"})
+        self.assertEqual(visible(1, False), {"root", "f", "m", "kid"})
+
+    def test_card_initials_and_maiden_name(self):
+        self.assertEqual(person_initials({"firstName": "ž. Anna", "lastName": "novák"}), "ŽN")
+        self.assertEqual(person_initials({}), "?")
+        self.assertEqual(
+            maiden_name_line({"lastName": "Nováková", "maidenName": "Dvořáková"}),
+            "roz. Dvořáková",
+        )
+        self.assertEqual(
+            maiden_name_line({"lastName": "Dvořáková", "maidenName": "dvořáková"}), ""
+        )
 
     def test_graph_gender_uses_explicit_value_or_unambiguous_parent_role(self):
         people = [
@@ -400,6 +451,31 @@ class GenealogyStoreTests(unittest.TestCase):
 
         with self.assertRaisesRegex(ValueError, "cyklus"):
             self.store.save_person(father_id, {"fatherId": child_id})
+
+    def test_lineages_are_stored_in_database_and_survive_backup(self):
+        keys = [item["key"] for item in self.store.list_lineages()]
+        self.assertEqual(keys, ["other"])
+
+        key = self.store.add_lineage("Čech & Žák", "#112233")
+        self.assertEqual(key, "cech_zak")
+        person_id = self.store.add_person({"firstName": "Anna", "lineage": key})
+        self.store.update_lineage(key, "Čech", "#445566")
+        self.assertIn(
+            {"key": key, "label": "Čech", "color": "#445566"},
+            self.store.list_lineages(),
+        )
+        with self.assertRaisesRegex(ValueError, "#rrggbb"):
+            self.store.update_lineage(key, "Čech", "red")
+
+        backup = self.store.export_backup()
+        self.store.delete_lineage(key)
+        self.assertEqual(self.store.get_person(person_id)["lineage"], "other")
+        with self.assertRaises(ValueError):
+            self.store.delete_lineage("other")
+
+        self.store.import_backup(backup)
+        self.assertIn(key, [item["key"] for item in self.store.list_lineages()])
+        self.assertEqual(self.store.get_person(person_id)["lineage"], key)
 
     def test_appearance_mode_persists_and_rejects_unsupported_values(self):
         self.store.appearance_mode = "Dark"

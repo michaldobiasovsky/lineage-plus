@@ -7,7 +7,9 @@ import base64
 import hashlib
 from io import BytesIO
 import math
+import re
 import sqlite3
+import unicodedata
 import uuid
 from collections import defaultdict, deque
 from pathlib import Path
@@ -46,6 +48,10 @@ TEXT_FIELDS = {
     "avatar",
 }
 
+DEFAULT_LINEAGES = (("other", "Ostatní", "#7c7265"),)
+FALLBACK_LINEAGE = "other"
+_HEX_COLOR = re.compile(r"^#[0-9a-fA-F]{6}$")
+
 UNION_TYPES = {"marriage", "partnership", "unmarried", "biological", "unknown"}
 CHILD_RELATIONSHIP_TYPES = {"biological", "adopted", "foster", "step", "unknown"}
 PARENT_ROLES = {"father", "mother", "parent"}
@@ -75,7 +81,7 @@ def build_graph_layout(
     people: list[dict[str, Any]],
     root_id: str | None,
     families: list[dict[str, Any]] | None = None,
-) -> dict[str, tuple[int, int]]:
+) -> dict[str, tuple[int, float]]:
     """Return generation and row positions from family links for every person."""
     by_id = {person["id"]: person for person in people}
     if not by_id:
@@ -123,12 +129,224 @@ def build_graph_layout(
                 generations[neighbor_id] = generations[person_id] + offset
                 queue.append(neighbor_id)
 
-    row_by_generation: dict[int, int] = defaultdict(int)
-    positions: dict[str, tuple[int, int]] = {}
+    rows = _spread_rows(by_id, families, generations, root_id)
+    return {
+        person_id: (generation, rows[person_id])
+        for person_id, generation in generations.items()
+    }
+
+
+_ROW_GAP = 0.2
+_ROLE_ORDER = {"father": 0, "parent": 1, "mother": 2}
+
+
+class _RowNode:
+    """Subtree of the pedigree used to spread people along a generation column."""
+
+    def __init__(self, person_id: str):
+        self.person_id = person_id
+        self.ancestors: list[_RowNode] = []
+        self.descendants: list[_RowNode] = []
+        self.companions: list[_RowNode] = []
+        self.ancestor_breadth = 0.0
+        self.descendant_breadth = 0.0
+        self.primary_breadth = 1.0
+        self.family_breadth = 1.0
+        self.breadth = 1.0
+        self.row = 0.0
+
+    def children(self) -> list[_RowNode]:
+        return [*self.ancestors, *self.descendants, *self.companions]
+
+
+def _spread_rows(
+    by_id: dict[str, dict[str, Any]],
+    families: list[dict[str, Any]],
+    generations: dict[str, int],
+    root_id: str | None,
+) -> dict[str, float]:
+    """Spread people like a pedigree: parents are centred on their child and
+    subtrees get their own space, so cards in one generation never overlap."""
+    parents_of: dict[str, list[str]] = defaultdict(list)
+    children_of: dict[str, list[str]] = defaultdict(list)
+    companions_of: dict[str, list[str]] = defaultdict(list)
+
+    def remember(mapping: dict[str, list[str]], key: str, value: str) -> None:
+        if value != key and value not in mapping[key]:
+            mapping[key].append(value)
+
+    for family in families:
+        partners = [
+            (family.get(f"partner{index}Role") or "parent", family[f"partner{index}Id"])
+            for index in (1, 2)
+            if family.get(f"partner{index}Id") in by_id
+        ]
+        partners.sort(key=lambda item: _ROLE_ORDER.get(item[0], 1))
+        partner_ids = [partner_id for _role, partner_id in partners]
+        child_ids = [
+            child["childId"]
+            for child in family.get("children", [])
+            if child.get("childId") in by_id
+        ]
+        for partner_id in partner_ids:
+            for other_id in partner_ids:
+                remember(companions_of, partner_id, other_id)
+            for child_id in child_ids:
+                remember(children_of, partner_id, child_id)
+                remember(parents_of, child_id, partner_id)
+        for child_id in child_ids:
+            for sibling_id in child_ids:
+                remember(companions_of, child_id, sibling_id)
+
+    visited: set[str] = set()
+
+    def build(person_id: str) -> _RowNode:
+        visited.add(person_id)
+        node = _RowNode(person_id)
+        generation = generations[person_id]
+
+        def collect(candidates: list[str], expected: int) -> list[_RowNode]:
+            # Reserve the whole group first so its members stay peers of each
+            # other instead of becoming one another's companions.
+            chosen = [
+                candidate
+                for candidate in candidates
+                if candidate not in visited and generations[candidate] == expected
+            ]
+            visited.update(chosen)
+            return [build(candidate) for candidate in chosen]
+
+        node.ancestors = collect(parents_of[person_id], generation + 1)
+        node.descendants = collect(children_of[person_id], generation - 1)
+        node.companions = collect(companions_of[person_id], generation)
+        return node
+
+    def total(nodes: list[_RowNode]) -> float:
+        return sum(item.breadth for item in nodes) + _ROW_GAP * max(0, len(nodes) - 1)
+
+    def measure(node: _RowNode) -> None:
+        for child in node.children():
+            measure(child)
+        node.ancestor_breadth = total(node.ancestors)
+        node.descendant_breadth = total(node.descendants)
+        node.primary_breadth = max(1.0, node.descendant_breadth)
+        node.family_breadth = node.primary_breadth + sum(
+            _ROW_GAP + item.breadth for item in node.companions
+        )
+        node.breadth = max(node.ancestor_breadth, node.family_breadth)
+
+    def place(node: _RowNode, start: float) -> None:
+        family_start = start + (node.breadth - node.family_breadth) / 2
+        node.row = family_start + (node.primary_breadth - 1) / 2
+        cursor = family_start + (node.primary_breadth - node.descendant_breadth) / 2
+        for child in node.descendants:
+            place(child, cursor)
+            cursor += child.breadth + _ROW_GAP
+        cursor = family_start + node.primary_breadth + _ROW_GAP
+        for child in node.companions:
+            place(child, cursor)
+            cursor += child.breadth + _ROW_GAP
+        if node.ancestors:
+            ancestor_start = node.row + 0.5 - node.ancestor_breadth / 2
+            ancestor_start = max(
+                start, min(start + node.breadth - node.ancestor_breadth, ancestor_start)
+            )
+            cursor = ancestor_start
+            for child in node.ancestors:
+                place(child, cursor)
+                cursor += child.breadth + _ROW_GAP
+
+    def flatten(node: _RowNode, rows: dict[str, float]) -> None:
+        rows[node.person_id] = node.row
+        for child in node.children():
+            flatten(child, rows)
+
+    rows: dict[str, float] = {}
+    offset = 0.0
+    starts = [root_id] if root_id in by_id else []
+    starts.extend(person_id for person_id in by_id if person_id not in starts)
+    for start in starts:
+        if start in visited:
+            continue
+        tree = build(start)
+        measure(tree)
+        place(tree, offset)
+        flatten(tree, rows)
+        offset += tree.breadth + 2 * _ROW_GAP
+
+    # Cards from different subtrees may still meet in one column.
+    by_generation: dict[int, list[str]] = defaultdict(list)
     for person_id, generation in generations.items():
-        positions[person_id] = (generation, row_by_generation[generation])
-        row_by_generation[generation] += 1
-    return positions
+        by_generation[generation].append(person_id)
+    for person_ids in by_generation.values():
+        person_ids.sort(key=lambda person_id: rows[person_id])
+        floor = None
+        for person_id in person_ids:
+            if floor is not None and rows[person_id] < floor:
+                rows[person_id] = floor
+            floor = rows[person_id] + 1 + _ROW_GAP / 2
+    return rows
+
+
+def select_visible_graph_people(
+    people: list[dict[str, Any]],
+    families: list[dict[str, Any]],
+    root_id: str | None,
+    layout: dict[str, tuple[int, float]],
+    max_depth: int | None = None,
+    show_siblings: bool = True,
+) -> set[str]:
+    """Pick the root's ancestors, descendants and partners; optionally their
+    siblings; and cut ancestors older than ``max_depth`` generations."""
+    everyone = {person["id"] for person in people}
+    if root_id not in everyone:
+        return everyone
+
+    parents_of: dict[str, set[str]] = defaultdict(set)
+    children_of: dict[str, set[str]] = defaultdict(set)
+    partners_of: dict[str, set[str]] = defaultdict(set)
+    siblings_of: dict[str, set[str]] = defaultdict(set)
+    for family in families:
+        partners = {
+            family[key]
+            for key in ("partner1Id", "partner2Id")
+            if family.get(key) in everyone
+        }
+        children = {
+            child["childId"]
+            for child in family.get("children", [])
+            if child.get("childId") in everyone
+        }
+        for partner_id in partners:
+            partners_of[partner_id] |= partners - {partner_id}
+            children_of[partner_id] |= children
+        for child_id in children:
+            parents_of[child_id] |= partners
+            siblings_of[child_id] |= children - {child_id}
+
+    def reach(start: str, links: dict[str, set[str]]) -> set[str]:
+        seen = {start}
+        queue = deque([start])
+        while queue:
+            for other_id in links.get(queue.popleft(), ()):
+                if other_id not in seen:
+                    seen.add(other_id)
+                    queue.append(other_id)
+        return seen
+
+    visible = reach(root_id, parents_of) | reach(root_id, children_of)
+    for person_id in list(visible):
+        visible |= partners_of.get(person_id, set())
+    if show_siblings:
+        for person_id in list(visible):
+            visible |= siblings_of.get(person_id, set())
+    if max_depth is not None:
+        visible = {
+            person_id
+            for person_id in visible
+            if layout.get(person_id, (0, 0))[0] <= max_depth
+        }
+    return visible
 
 
 def resolve_graph_genders(
@@ -262,6 +480,14 @@ class GenealogyStore:
             )
             """,
             """
+            CREATE TABLE IF NOT EXISTS lineages (
+                key TEXT PRIMARY KEY,
+                label TEXT NOT NULL,
+                color TEXT NOT NULL,
+                sort_order INTEGER NOT NULL DEFAULT 0
+            )
+            """,
+            """
             CREATE TABLE IF NOT EXISTS places (
                 id TEXT PRIMARY KEY,
                 name TEXT NOT NULL,
@@ -367,6 +593,18 @@ class GenealogyStore:
         self.connection.execute(
             "INSERT OR IGNORE INTO metadata(key, value) VALUES ('appearance_mode', 'Light')"
         )
+        if not self.connection.execute(
+            "SELECT 1 FROM metadata WHERE key = 'lineages_seeded'"
+        ).fetchone():
+            for order, (key, label, color) in enumerate(DEFAULT_LINEAGES):
+                self.connection.execute(
+                    "INSERT OR IGNORE INTO lineages(key, label, color, sort_order) "
+                    "VALUES (?, ?, ?, ?)",
+                    (key, label, color, order),
+                )
+            self.connection.execute(
+                "INSERT INTO metadata(key, value) VALUES ('lineages_seeded', '1')"
+            )
 
     @staticmethod
     def _decode_image_data_url(data_url: str) -> tuple[str, bytes]:
@@ -561,6 +799,70 @@ class GenealogyStore:
         if mode not in ("Light", "Dark"):
             raise ValueError("Vzhled musí být světlý nebo tmavý.")
         self._set_metadata("appearance_mode", mode)
+
+    def list_lineages(self) -> list[dict[str, str]]:
+        return [
+            {"key": row["key"], "label": row["label"], "color": row["color"]}
+            for row in self.connection.execute(
+                "SELECT key, label, color FROM lineages "
+                "ORDER BY key = ?, sort_order, label COLLATE NOCASE",
+                (FALLBACK_LINEAGE,),
+            )
+        ]
+
+    @staticmethod
+    def _clean_lineage(label: str, color: str) -> tuple[str, str]:
+        label = str(label or "").strip()
+        color = str(color or "").strip()
+        if not label:
+            raise ValueError("Název rodové linie nesmí být prázdný.")
+        if not _HEX_COLOR.match(color):
+            raise ValueError("Barva rodové linie musí mít tvar #rrggbb.")
+        return label, color.lower()
+
+    def add_lineage(self, label: str, color: str) -> str:
+        label, color = self._clean_lineage(label, color)
+        base = re.sub(
+            r"[^a-z0-9]+",
+            "_",
+            unicodedata.normalize("NFKD", label).encode("ascii", "ignore").decode().lower(),
+        ).strip("_") or "linie"
+        key, suffix = base, 2
+        while self.connection.execute(
+            "SELECT 1 FROM lineages WHERE key = ?", (key,)
+        ).fetchone():
+            key = f"{base}_{suffix}"
+            suffix += 1
+        with self.connection:
+            order = self.connection.execute(
+                "SELECT COALESCE(MAX(sort_order), 0) + 1 FROM lineages"
+            ).fetchone()[0]
+            self.connection.execute(
+                "INSERT INTO lineages(key, label, color, sort_order) VALUES (?, ?, ?, ?)",
+                (key, label, color, order),
+            )
+        return key
+
+    def update_lineage(self, key: str, label: str, color: str) -> None:
+        label, color = self._clean_lineage(label, color)
+        with self.connection:
+            cursor = self.connection.execute(
+                "UPDATE lineages SET label = ?, color = ? WHERE key = ?",
+                (label, color, key),
+            )
+        if cursor.rowcount == 0:
+            raise ValueError("Rodová linie neexistuje.")
+
+    def delete_lineage(self, key: str) -> None:
+        """Remove a lineage; its people fall back to the default lineage."""
+        if key == FALLBACK_LINEAGE:
+            raise ValueError("Výchozí linii „Ostatní“ nelze odebrat.")
+        with self.connection:
+            self.connection.execute(
+                "UPDATE persons SET lineage = ? WHERE lineage = ?",
+                (FALLBACK_LINEAGE, key),
+            )
+            self.connection.execute("DELETE FROM lineages WHERE key = ?", (key,))
 
     def add_photo(
         self,
@@ -1832,6 +2134,7 @@ class GenealogyStore:
             "events": self.list_events(),
             "sources": self.list_sources(),
             "citations": self.list_citations(),
+            "lineages": self.list_lineages(),
             "collapsedIds": [],
             "collapsedDescendantIds": [],
             "expandedSiblingForIds": [],
@@ -2163,7 +2466,43 @@ class GenealogyStore:
             {source["id"] for source in sources},
         )
 
+        lineages_in: list[tuple[str, str, str]] | None = None
+        if isinstance(data.get("lineages"), list):
+            lineages_in = []
+            for raw in data["lineages"]:
+                if not isinstance(raw, dict) or not str(raw.get("key") or "").strip():
+                    raise ValueError("Záloha obsahuje neplatnou rodovou linii.")
+                label, color = self._clean_lineage(
+                    raw.get("label") or raw["key"], raw.get("color") or "#7c7265"
+                )
+                lineages_in.append((str(raw["key"]).strip(), label, color))
+
         with self.connection:
+            if lineages_in is not None:
+                self.connection.execute("DELETE FROM lineages")
+                for order, (key, label, color) in enumerate(lineages_in):
+                    self.connection.execute(
+                        "INSERT OR REPLACE INTO lineages(key, label, color, sort_order) "
+                        "VALUES (?, ?, ?, ?)",
+                        (key, label, color, order),
+                    )
+            known_keys = {
+                row[0] for row in self.connection.execute("SELECT key FROM lineages")
+            }
+            for person in incoming.values():
+                if person["lineage"] not in known_keys:
+                    self.connection.execute(
+                        "INSERT INTO lineages(key, label, color, sort_order) "
+                        "VALUES (?, ?, '#7c7265', 999)",
+                        (person["lineage"], person["lineage"]),
+                    )
+                    known_keys.add(person["lineage"])
+            if FALLBACK_LINEAGE not in known_keys:
+                self.connection.execute(
+                    "INSERT INTO lineages(key, label, color, sort_order) "
+                    "VALUES (?, 'Ostatní', '#7c7265', 999)",
+                    (FALLBACK_LINEAGE,),
+                )
             self.connection.execute("DELETE FROM citations")
             self.connection.execute("DELETE FROM events")
             self.connection.execute("DELETE FROM family_children")
