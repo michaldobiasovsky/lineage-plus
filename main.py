@@ -1137,12 +1137,14 @@ class GenealogyApp(ctk.CTk):
             self.detail_frame._parent_canvas.yview_moveto(0)
 
     def _center_graph_root(self) -> None:
-        root_id = self.store.root_id
-        if root_id not in self.graph_positions:
+        self._center_graph_on(self.store.root_id)
+
+    def _center_graph_on(self, person_id: str | None) -> None:
+        if person_id not in self.graph_positions:
             return
         canvas = self.graph_canvas
         canvas.update_idletasks()
-        x, y = self.graph_positions[root_id]
+        x, y = self.graph_positions[person_id]
         region = canvas.cget("scrollregion")
         if not region:
             return
@@ -1406,21 +1408,25 @@ class GenealogyApp(ctk.CTk):
     def _refresh_people(self) -> None:
         self.search_filter_job = None
         query = self.search_entry.get().strip().casefold()
+        event_texts = self.store.person_event_texts() if query else {}
         visible_ids: list[str] = []
         labels: list[str] = []
         for person, depth in self._ordered_people():
             searchable = " ".join(
-                str(person.get(field) or "")
-                for field in (
-                    "firstName",
-                    "lastName",
-                    "maidenName",
-                    "birth",
-                    "death",
-                    "place",
-                    "occupation",
-                    "notes",
-                )
+                [event_texts.get(person["id"], "")]
+                + [
+                    str(person.get(field) or "")
+                    for field in (
+                        "firstName",
+                        "lastName",
+                        "maidenName",
+                        "birth",
+                        "death",
+                        "place",
+                        "occupation",
+                        "notes",
+                    )
+                ]
             ).casefold()
             if query and query not in searchable:
                 continue
@@ -1481,6 +1487,19 @@ class GenealogyApp(ctk.CTk):
             person_id = self.visible_person_ids[index]
             if person_id != self.selected_id:
                 self._select_person(person_id)
+            self._show_person_in_graph(person_id)
+
+    def _show_person_in_graph(self, person_id: str) -> None:
+        if person_id in self.graph_positions:
+            self._center_graph_on(person_id)
+            return
+        # Hidden by the generation/sibling filter: widen it so the person appears.
+        self.graph_depth = None
+        if not self.graph_show_siblings:
+            self.graph_show_siblings = True
+            self.siblings_button.configure(text="Skrýt sourozence")
+        self.depth_menu.set("Vše")
+        self._draw_graph(on_drawn=lambda: self._center_graph_on(person_id))
 
     def _clear_detail(self) -> None:
         for widget in self.detail_frame.winfo_children():

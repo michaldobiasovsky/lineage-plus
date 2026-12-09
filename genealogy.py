@@ -1566,6 +1566,17 @@ class GenealogyStore:
                 person["spouse"] = "; ".join(spouse_notes.get(person_id, []))
         return list(people.values())
 
+    def person_event_texts(self) -> dict[str, str]:
+        """Places, occupations and descriptions of all events, for searching."""
+        texts: dict[str, list[str]] = defaultdict(list)
+        for event in self.list_events():
+            if event["personId"]:
+                texts[event["personId"]].extend(
+                    str(event.get(field) or "")
+                    for field in ("placeName", "description", "dateText")
+                )
+        return {person_id: " ".join(parts) for person_id, parts in texts.items()}
+
     def get_person(self, person_id: str) -> dict[str, Any] | None:
         row = self.connection.execute(
             "SELECT * FROM persons WHERE id = ?", (person_id,)
