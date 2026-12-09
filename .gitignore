@@ -10,4 +10,5 @@ dist/
 *.sqlite3
 *.sqlite3-*
 *.rodokmen
-*.rodokmen-*source.html
+*.rodokmen-*
+*.html
