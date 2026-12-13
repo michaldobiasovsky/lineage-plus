@@ -119,6 +119,30 @@ def _extract_tag_value(tags: Sequence[str], prefix: str) -> str | None:
     return None
 
 
+def _decode_touchpad_scroll(delta: int) -> tuple[int, int]:
+    """Decode Tk 9.0 <TouchpadScroll> packed delta into signed (dx, dy) pixels."""
+    delta_x = delta >> 16
+    low = delta & 0xFFFF
+    delta_y = low if low < 0x8000 else low - 0x10000
+    return delta_x, delta_y
+
+
+def _scroll_pixels_from_wheel(delta: int, num: int, platform: str) -> int:
+    """Convert mouse-wheel / touchpad event delta into vertical scroll pixels."""
+    if num == 4:
+        return -36
+    if num == 5:
+        return 36
+    if delta == 0:
+        return 0
+    if platform == "darwin":
+        return -delta * 4
+    pixels = round(-delta * 0.3)
+    if pixels == 0:
+        return -1 if delta > 0 else 1
+    return pixels
+
+
 def _person_matches_search(
     person: dict[str, Any], query: str, display_name: str
 ) -> bool:
@@ -147,6 +171,7 @@ class PersonPicker(ctk.CTkFrame):
         selected_id: str | None = None,
         allow_empty: bool = True,
         title: str = "Vybrat osobu",
+        on_change: Callable[[str | None], None] | None = None,
     ):
         super().__init__(parent, fg_color="transparent")
         self.app = app
@@ -154,6 +179,7 @@ class PersonPicker(ctk.CTkFrame):
         self.selected_id = selected_id
         self.allow_empty = allow_empty
         self.title = title
+        self.on_change = on_change
         self.grid_columnconfigure(0, weight=1)
         self.button = ctk.CTkButton(
             self,
@@ -312,9 +338,13 @@ class PersonPicker(ctk.CTkFrame):
             person = filtered_people[selection[0]]
             if person is None and not self.allow_empty:
                 return
-            self.selected_id = person["id"] if person else None
+            new_selected_id = person["id"] if person else None
+            changed = new_selected_id != self.selected_id
+            self.selected_id = new_selected_id
             self.button.configure(text=self._button_text())
             popup.destroy()
+            if changed and self.on_change is not None:
+                self.on_change(self.selected_id)
 
         search_value.trace_add("write", lambda *_args: refresh_results())
         people_list.bind(
@@ -358,6 +388,9 @@ class GenealogyApp(ctk.CTk):
         self.detail_actions_container: ctk.CTkFrame | None = None
         self.detail_action_items: list[tuple[ctk.CTkBaseClass, int]] = []
         self._detail_actions_layout: tuple[list[list[int]], int, tuple[int, ...]] | None = None
+        self.person_autosave_job: str | None = None
+        self._populating_person = False
+        self.autosave_status_label: ctk.CTkLabel | None = None
         self.search_filter_job: str | None = None
         self.hover_person_id: str | None = None
         self.hover_family_id: str | None = None
@@ -619,6 +652,7 @@ class GenealogyApp(ctk.CTk):
                 messagebox.showerror("Soubor nelze otevřít", str(error), parent=self)
             return False
 
+        self._flush_person_autosave()
         self._close_auxiliary_windows()
         self._graph_job += 1
         if self.search_filter_job is not None:
@@ -685,6 +719,7 @@ class GenealogyApp(ctk.CTk):
     def _save_file_as(self, _event: tk.Event | None = None) -> None:
         if self.store is None:
             return
+        self._flush_person_autosave()
         self._save_title()
         suggested = _safe_filename(self.store.title, "rodokmen")
         path = filedialog.asksaveasfilename(
@@ -972,16 +1007,18 @@ class GenealogyApp(ctk.CTk):
         self.detail_frame = ctk.CTkScrollableFrame(tab, label_text="Detail osoby")
         self.detail_frame.grid(row=0, column=0, sticky="nsew")
         self.detail_frame.grid_columnconfigure(0, weight=1)
+        # Use smooth 1-pixel scrolling and our unified wheel/touchpad handler.
+        self.detail_frame._parent_canvas.configure(yscrollincrement=1)
+        self.detail_frame._check_if_valid_scroll = lambda _widget: False
         self.detail_frame._parent_canvas.bind(
             "<Configure>", self._on_detail_canvas_configure, add="+"
         )
-        wheel_events = (
-            ("<Button-4>", "<Button-5>")
-            if sys.platform.startswith("linux")
-            else ("<MouseWheel>",)
-        )
-        for sequence in wheel_events:
+        for sequence in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
             self.bind_all(sequence, self._detail_scroll_wheel, add="+")
+        try:
+            self.bind_all("<TouchpadScroll>", self._detail_touchpad_scroll, add="+")
+        except tk.TclError:
+            pass
 
     def _detail_viewport_width(self, physical_width: int | None = None) -> int:
         if not hasattr(self, "detail_frame") or not self.detail_frame.winfo_exists():
@@ -1068,32 +1105,58 @@ class GenealogyApp(ctk.CTk):
             widget = widget.master
         return False
 
-    def _detail_scroll_wheel(self, event: tk.Event) -> str | None:
-        photos = self.person_photos_container
-        notes = getattr(self, "notes_field", None)
-        over_photos = self._is_widget_within(event.widget, photos)
-        over_notes = self._is_widget_within(event.widget, notes)
-        if not (over_photos or over_notes) or self.detail_frame._shift_pressed:
+    def _scroll_detail_canvas(
+        self, widget: Any, pixels_y: int, pixels_x: int = 0
+    ) -> str | None:
+        if (
+            not isinstance(widget, tk.Misc)
+            or not hasattr(self, "detail_frame")
+            or not self.detail_frame.winfo_exists()
+        ):
+            return None
+        if not self._is_widget_within(widget, self.detail_frame._parent_frame):
             return None
 
-        if sys.platform.startswith("linux"):
-            units = -1 if event.num == 4 else 1
-        elif sys.platform == "darwin":
-            units = -int(event.delta)
-        else:
-            units = -int(event.delta / 6)
-        if units == 0:
+        photos = self.person_photos_container
+        notes = getattr(self, "notes_field", None)
+        over_photos = self._is_widget_within(widget, photos)
+        over_notes = self._is_widget_within(widget, notes)
+
+        if over_photos and photos is not None:
+            horizontal = pixels_x if abs(pixels_x) > abs(pixels_y) else (
+                pixels_y if self.detail_frame._shift_pressed else 0
+            )
+            if horizontal:
+                photo_canvas = photos._parent_canvas
+                if photo_canvas.xview() != (0.0, 1.0):
+                    photo_canvas.configure(xscrollincrement=1)
+                    photo_canvas.xview_scroll(horizontal, "units")
+                return "break"
+
+        if pixels_y == 0:
             return None
 
         if over_notes and notes is not None:
             first, last = notes._textbox.yview()
-            if (units < 0 and first > 0) or (units > 0 and last < 1):
+            if (pixels_y < 0 and first > 0) or (pixels_y > 0 and last < 1):
                 return None
 
         canvas = self.detail_frame._parent_canvas
         if canvas.yview() != (0.0, 1.0):
-            canvas.yview_scroll(units, "units")
+            canvas.yview_scroll(pixels_y, "units")
         return "break"
+
+    def _detail_scroll_wheel(self, event: tk.Event) -> str | None:
+        pixels_y = _scroll_pixels_from_wheel(
+            getattr(event, "delta", 0),
+            getattr(event, "num", 0),
+            sys.platform,
+        )
+        return self._scroll_detail_canvas(event.widget, pixels_y)
+
+    def _detail_touchpad_scroll(self, event: tk.Event) -> str | None:
+        dx, dy = _decode_touchpad_scroll(int(getattr(event, "delta", 0)))
+        return self._scroll_detail_canvas(event.widget, -dy, -dx)
 
     def _lineage_colors(self) -> dict[str, str]:
         return {item["key"]: item["color"] for item in self.store.list_lineages()}
@@ -2152,6 +2215,8 @@ class GenealogyApp(ctk.CTk):
                 self._show_empty_details()
 
     def _select_person(self, person_id: str) -> None:
+        if self.selected_id is not None and person_id != self.selected_id:
+            self._flush_person_autosave()
         previous_id = self.selected_id
         self.selected_id = person_id
         self._update_people_selection()
@@ -2188,7 +2253,13 @@ class GenealogyApp(ctk.CTk):
         self.depth_menu.set("Vše")
         self._draw_graph(on_drawn=lambda: self._center_graph_on(person_id))
 
+    def _cancel_person_autosave(self) -> None:
+        if self.person_autosave_job is not None:
+            self.after_cancel(self.person_autosave_job)
+            self.person_autosave_job = None
+
     def _clear_detail(self) -> None:
+        self._cancel_person_autosave()
         for widget in self.detail_frame.winfo_children():
             widget.destroy()
         self.person_fields.clear()
@@ -2198,6 +2269,7 @@ class GenealogyApp(ctk.CTk):
         self.person_heading = None
         self.root_button = None
         self.siblings_label = None
+        self.autosave_status_label = None
         self.family_links_container = None
         self.family_link_labels.clear()
         self.detail_actions_container = None
@@ -2228,6 +2300,14 @@ class GenealogyApp(ctk.CTk):
             self._populate_person_editor(person)
             return
         self._clear_detail()
+        self._populating_person = True
+        try:
+            self._build_person_editor_widgets(person)
+        finally:
+            self._populating_person = False
+        self._update_graph_selection()
+
+    def _build_person_editor_widgets(self, person: dict[str, Any]) -> None:
         self.detail_frame.grid_columnconfigure(0, weight=1)
 
         heading = ctk.CTkFrame(self.detail_frame, fg_color="transparent")
@@ -2241,7 +2321,7 @@ class GenealogyApp(ctk.CTk):
             justify="left",
             wraplength=420,
         )
-        self.person_heading.grid(row=0, column=0, sticky="ew")
+        self.person_heading.grid(row=0, column=0, columnspan=2, sticky="ew")
         heading.bind("<Configure>", self._resize_person_heading)
         root_text = "Kořenová osoba" if person["id"] == self.store.root_id else "Nastavit jako kořen"
         self.root_button = ctk.CTkButton(
@@ -2252,6 +2332,14 @@ class GenealogyApp(ctk.CTk):
             state="disabled" if person["id"] == self.store.root_id else "normal",
         )
         self.root_button.grid(row=1, column=0, padx=0, pady=(6, 0), sticky="w")
+        self.autosave_status_label = ctk.CTkLabel(
+            heading,
+            text="Změny se ukládají automaticky",
+            text_color="gray",
+            font=ctk.CTkFont(size=11),
+            anchor="e",
+        )
+        self.autosave_status_label.grid(row=1, column=1, padx=(8, 0), pady=(6, 0), sticky="e")
 
         fields = (
             ("firstName", "Křestní jméno"),
@@ -2279,6 +2367,9 @@ class GenealogyApp(ctk.CTk):
             entry = ctk.CTkEntry(field_frame)
             entry.insert(0, person.get(field) or "")
             entry.grid(row=1, column=0, padx=4, pady=(0, 4), sticky="ew")
+            entry.bind("<KeyRelease>", self._schedule_person_autosave)
+            entry.bind("<FocusOut>", self._flush_person_autosave)
+            entry.bind("<Return>", self._flush_person_autosave)
             self.person_fields[field] = entry
 
         gender_frame = ctk.CTkFrame(self.detail_frame, fg_color="transparent")
@@ -2289,7 +2380,10 @@ class GenealogyApp(ctk.CTk):
         ).grid(row=0, column=0, padx=(0, 8), sticky="ew")
         gender_values = {"": "Neurčeno", "male": "Muž", "female": "Žena"}
         self.gender_menu = ctk.CTkOptionMenu(
-            gender_frame, width=140, values=list(gender_values.values())
+            gender_frame,
+            width=140,
+            values=list(gender_values.values()),
+            command=self._on_person_option_changed,
         )
         self.gender_menu.set(gender_values.get(person["gender"], "Neurčeno"))
         self.gender_menu.grid(row=0, column=1, sticky="e")
@@ -2297,7 +2391,10 @@ class GenealogyApp(ctk.CTk):
             row=1, column=0, padx=(0, 8), pady=(6, 0), sticky="ew"
         )
         self.lineage_menu = ctk.CTkOptionMenu(
-            gender_frame, width=140, values=self._lineage_labels(person.get("lineage"))
+            gender_frame,
+            width=140,
+            values=self._lineage_labels(person.get("lineage")),
+            command=self._on_person_option_changed,
         )
         self.lineage_menu.set(self._lineage_label(person.get("lineage")))
         self.lineage_menu.grid(row=1, column=1, pady=(6, 0), sticky="e")
@@ -2346,6 +2443,7 @@ class GenealogyApp(ctk.CTk):
                 people,
                 selected_id=person.get(field),
                 title=f"Vybrat osobu — {label.lower()}",
+                on_change=self._on_person_option_changed,
             )
             picker.grid(row=1, column=0, padx=4, pady=(0, 4), sticky="ew")
             self.parent_menus[field] = picker
@@ -2359,6 +2457,8 @@ class GenealogyApp(ctk.CTk):
         self.notes_field = ctk.CTkTextbox(notes_frame, height=115)
         self.notes_field.insert("1.0", person["notes"] or "")
         self.notes_field.grid(row=1, column=0, pady=(0, 4), sticky="ew")
+        self.notes_field.bind("<KeyRelease>", self._schedule_person_autosave)
+        self.notes_field.bind("<FocusOut>", self._flush_person_autosave)
 
         photos_section = ctk.CTkFrame(self.detail_frame, fg_color="transparent")
         photos_section.grid(row=6, column=0, padx=8, pady=(8, 2), sticky="ew")
@@ -2390,9 +2490,6 @@ class GenealogyApp(ctk.CTk):
         actions.grid_propagate(False)
         self.detail_actions_container = actions
         self._detail_actions_layout = None
-        save_btn = ctk.CTkButton(
-            actions, text="Uložit změny", width=116, command=self._save_person
-        )
         father_btn = ctk.CTkButton(
             actions,
             text="+ Otec",
@@ -2423,7 +2520,6 @@ class GenealogyApp(ctk.CTk):
             command=self._delete_selected_person,
         )
         self.detail_action_items = [
-            (save_btn, 116),
             (father_btn, 84),
             (mother_btn, 88),
             (sibling_btn, 116),
@@ -2446,7 +2542,6 @@ class GenealogyApp(ctk.CTk):
         self.siblings_label.grid(row=8, column=0, padx=12, pady=(0, 12), sticky="ew")
         if not relatives_text:
             self.siblings_label.grid_remove()
-        self._update_graph_selection()
 
     def _refresh_person_photos(self, person_id: str) -> None:
         container = self.person_photos_container
@@ -2634,44 +2729,57 @@ class GenealogyApp(ctk.CTk):
             self.person_heading.configure(wraplength=max(180, event.width - 16))
 
     def _populate_person_editor(self, person: dict[str, Any]) -> None:
-        if self.person_heading is not None:
-            self.person_heading.configure(text=self._display_name(person))
-        self._refresh_person_families(person["id"])
-        if self.root_button is not None:
-            is_root = person["id"] == self.store.root_id
-            self.root_button.configure(
-                text="Kořenová osoba" if is_root else "Nastavit jako kořen",
-                state="disabled" if is_root else "normal",
-            )
-        for field, entry in self.person_fields.items():
-            entry.delete(0, "end")
-            entry.insert(0, person.get(field) or "")
-        gender_labels = {"": "Neurčeno", "male": "Muž", "female": "Žena"}
-        if self.gender_menu is not None:
-            self.gender_menu.set(gender_labels.get(person.get("gender"), "Neurčeno"))
-        if self.lineage_menu is not None:
-            self.lineage_menu.configure(
-                values=self._lineage_labels(person.get("lineage"))
-            )
-            self.lineage_menu.set(self._lineage_label(person.get("lineage")))
-        for field, picker in self.parent_menus.items():
-            picker.set(person.get(field))
-        if self.notes_field is not None:
-            self.notes_field.delete("1.0", "end")
-            self.notes_field.insert("1.0", person.get("notes") or "")
+        self._cancel_person_autosave()
+        self._populating_person = True
+        try:
+            if self.person_heading is not None:
+                self.person_heading.configure(text=self._display_name(person))
+            if self.autosave_status_label is not None:
+                self.autosave_status_label.configure(
+                    text="Změny se ukládají automaticky"
+                )
+            self._refresh_person_families(person["id"])
+            if self.root_button is not None:
+                is_root = person["id"] == self.store.root_id
+                self.root_button.configure(
+                    text="Kořenová osoba" if is_root else "Nastavit jako kořen",
+                    state="disabled" if is_root else "normal",
+                )
+            for field, entry in self.person_fields.items():
+                entry.delete(0, "end")
+                entry.insert(0, person.get(field) or "")
+            gender_labels = {"": "Neurčeno", "male": "Muž", "female": "Žena"}
+            if self.gender_menu is not None:
+                self.gender_menu.set(gender_labels.get(person.get("gender"), "Neurčeno"))
+            if self.lineage_menu is not None:
+                self.lineage_menu.configure(
+                    values=self._lineage_labels(person.get("lineage"))
+                )
+                self.lineage_menu.set(self._lineage_label(person.get("lineage")))
+            for field, picker in self.parent_menus.items():
+                picker.set(person.get(field))
+            if self.notes_field is not None:
+                self.notes_field.delete("1.0", "end")
+                self.notes_field.insert("1.0", person.get("notes") or "")
+            self._refresh_siblings_label(person)
+            self._refresh_person_photos(person["id"])
+        finally:
+            self._populating_person = False
+
+    def _refresh_siblings_label(self, person: dict[str, Any]) -> None:
+        if self.siblings_label is None or not self.siblings_label.winfo_exists():
+            return
         people_by_id = {item["id"]: item for item in self.store.list_people()}
         relatives_text = " · ".join(
             self._display_name(people_by_id[sibling_id])
             for sibling_id in person["siblingIds"]
             if sibling_id in people_by_id
         )
-        if self.siblings_label is not None:
-            if relatives_text:
-                self.siblings_label.configure(text=f"Sourozenci: {relatives_text}")
-                self.siblings_label.grid()
-            else:
-                self.siblings_label.grid_remove()
-        self._refresh_person_photos(person["id"])
+        if relatives_text:
+            self.siblings_label.configure(text=f"Sourozenci: {relatives_text}")
+            self.siblings_label.grid()
+        else:
+            self.siblings_label.grid_remove()
 
     def _family_summary(self, person_id: str) -> str:
         type_labels = {
@@ -2798,6 +2906,7 @@ class GenealogyApp(ctk.CTk):
     def _edit_family_dialog(self, family_id: str) -> None:
         if self.store is None:
             return
+        self._flush_person_autosave()
         family = next(
             (item for item in self.store.list_families() if item["id"] == family_id),
             None,
@@ -3047,6 +3156,7 @@ class GenealogyApp(ctk.CTk):
         person_id = self.selected_id
         if not person_id:
             return
+        self._flush_person_autosave()
 
         dialog = ctk.CTkToplevel(self)
         dialog.title("Správa svazků a dětí")
@@ -3408,29 +3518,94 @@ class GenealogyApp(ctk.CTk):
     def _choice_id(choice: str) -> str | None:
         return choice.split(" | ", 1)[0] if " | " in choice else None
 
-    def _save_person(self) -> None:
-        if not self.selected_id:
+    def _schedule_person_autosave(self, _event: tk.Event | None = None) -> None:
+        if self._populating_person or self.store is None or not self.selected_id:
             return
-        values = {field: entry.get().strip() for field, entry in self.person_fields.items()}
-        values["notes"] = self.notes_field.get("1.0", "end-1c") if self.notes_field else ""
+        self._cancel_person_autosave()
+        if (
+            self.autosave_status_label is not None
+            and self.autosave_status_label.winfo_exists()
+        ):
+            self.autosave_status_label.configure(text="Ukládám…")
+        self.person_autosave_job = self.after(450, self._save_person)
+
+    def _flush_person_autosave(self, _event: tk.Event | None = None) -> None:
+        if self._populating_person or self.store is None or not self.selected_id:
+            return
+        self._save_person()
+
+    def _on_person_option_changed(self, _value: Any = None) -> None:
+        if self._populating_person or self.store is None or not self.selected_id:
+            return
+        self._save_person()
+
+    def _collect_person_form_values(self) -> dict[str, Any]:
+        values: dict[str, Any] = {
+            field: entry.get().strip() for field, entry in self.person_fields.items()
+        }
+        values["notes"] = (
+            self.notes_field.get("1.0", "end-1c") if self.notes_field else ""
+        )
         gender_labels = {"Neurčeno": "", "Muž": "male", "Žena": "female"}
-        values["gender"] = gender_labels.get(self.gender_menu.get(), "") if self.gender_menu else ""
+        values["gender"] = (
+            gender_labels.get(self.gender_menu.get(), "") if self.gender_menu else ""
+        )
         values["lineage"] = self._lineage_value(
             self.lineage_menu.get() if self.lineage_menu else ""
         )
         for field, menu in self.parent_menus.items():
             values[field] = self._choice_id(menu.get())
+        return values
+
+    def _save_person(self, *, redraw_editor: bool = False) -> bool:
+        self._cancel_person_autosave()
+        if self.store is None or not self.selected_id or not self.person_fields:
+            return True
+        current = self.store.get_person(self.selected_id)
+        if current is None:
+            return True
+        values = self._collect_person_form_values()
+        changed_fields = {
+            key
+            for key, new_value in values.items()
+            if (current.get(key) or "") != (new_value or "")
+        }
+        if not changed_fields:
+            if (
+                self.autosave_status_label is not None
+                and self.autosave_status_label.winfo_exists()
+            ):
+                self.autosave_status_label.configure(
+                    text="Změny se ukládají automaticky"
+                )
+            return True
         try:
             self.store.save_person(self.selected_id, values)
         except (ValueError, sqlite3.Error) as error:
             messagebox.showerror("Nelze uložit osobu", str(error), parent=self)
-            return
+            self._populate_person_editor(current)
+            return False
+        updated = self.store.get_person(self.selected_id)
+        if updated is not None and self.person_heading is not None and self.person_heading.winfo_exists():
+            self.person_heading.configure(text=self._display_name(updated))
         self._sync_parent_choices()
         self._refresh_people()
-        self._render_person()
-        self._draw_graph(preserve_view=True)
+        if updated is not None and (changed_fields & {"fatherId", "motherId"}):
+            self._refresh_person_families(self.selected_id)
+            self._refresh_siblings_label(updated)
+        if redraw_editor:
+            self._render_person()
+        if changed_fields - {"notes"}:
+            self._draw_graph(preserve_view=True)
+        if (
+            self.autosave_status_label is not None
+            and self.autosave_status_label.winfo_exists()
+        ):
+            self.autosave_status_label.configure(text="Uloženo")
+        return True
 
     def _add_person(self) -> None:
+        self._flush_person_autosave()
         person_id = self.store.add_person()
         self._sync_parent_choices()
         self._refresh_people()
@@ -3440,6 +3615,7 @@ class GenealogyApp(ctk.CTk):
     def _add_relative(self, relation: str) -> None:
         if not self.selected_id:
             return
+        self._flush_person_autosave()
         try:
             person_id = self.store.add_relative(self.selected_id, relation)
         except (ValueError, sqlite3.Error) as error:
@@ -3482,6 +3658,7 @@ class GenealogyApp(ctk.CTk):
         )
 
     def _add_selected_child(self) -> None:
+        self._flush_person_autosave()
         person = self.store.get_person(self.selected_id or "")
         if person is not None:
             self._add_child_dialog(person)
@@ -4314,6 +4491,7 @@ class GenealogyApp(ctk.CTk):
         window.after_idle(redraw_image)
 
     def _export_json(self, include_photos: bool = True) -> None:
+        self._flush_person_autosave()
         path = filedialog.asksaveasfilename(
             title="Exportovat rodokmen",
             defaultextension=".json",
@@ -4341,6 +4519,7 @@ class GenealogyApp(ctk.CTk):
         )
 
     def _export_graph_pdf(self) -> None:
+        self._flush_person_autosave()
         filename = _safe_filename(self.store.title, "rodokmen")
         path = filedialog.asksaveasfilename(
             title="Exportovat graf do PDF",
@@ -4402,6 +4581,8 @@ class GenealogyApp(ctk.CTk):
         messagebox.showinfo("Import dokončen", "Rodokmen byl úspěšně načten.", parent=self)
 
     def _close(self) -> None:
+        self._flush_person_autosave()
+        self._cancel_person_autosave()
         if self.search_filter_job is not None:
             self.after_cancel(self.search_filter_job)
             self.search_filter_job = None

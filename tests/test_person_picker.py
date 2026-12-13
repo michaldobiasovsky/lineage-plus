@@ -2,8 +2,10 @@ import unittest
 
 from main import (
     PersonPicker,
+    _decode_touchpad_scroll,
     _extract_tag_value,
     _person_matches_search,
+    _scroll_pixels_from_wheel,
     _wrap_toolbar_rows,
 )
 
@@ -68,6 +70,24 @@ class ToolbarWrapTests(unittest.TestCase):
             _wrap_toolbar_rows([200, 100], 50, gap=6),
             [[0], [1]],
         )
+
+
+class ScrollWheelHelperTests(unittest.TestCase):
+    def test_decode_touchpad_scroll_unpacks_signed_dx_and_dy(self):
+        self.assertEqual(_decode_touchpad_scroll((5 << 16) | 12), (5, 12))
+        packed_neg = ((-4) << 16) | ((-15) & 0xFFFF)
+        self.assertEqual(_decode_touchpad_scroll(packed_neg), (-4, -15))
+        self.assertEqual(_decode_touchpad_scroll(0), (0, 0))
+
+    def test_scroll_pixels_from_wheel_supports_linux_windows_and_touchpad_deltas(self):
+        self.assertEqual(_scroll_pixels_from_wheel(0, 4, "linux"), -36)
+        self.assertEqual(_scroll_pixels_from_wheel(0, 5, "linux"), 36)
+        self.assertEqual(_scroll_pixels_from_wheel(120, 0, "linux"), -36)
+        self.assertEqual(_scroll_pixels_from_wheel(-120, 0, "win32"), 36)
+        # Small precision-touchpad deltas must never round down to zero.
+        self.assertEqual(_scroll_pixels_from_wheel(1, 0, "win32"), -1)
+        self.assertEqual(_scroll_pixels_from_wheel(-1, 0, "win32"), 1)
+        self.assertEqual(_scroll_pixels_from_wheel(0, 0, "win32"), 0)
 
 
 if __name__ == "__main__":
