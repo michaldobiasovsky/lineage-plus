@@ -236,7 +236,7 @@ class FileSupportTests(unittest.TestCase):
             file_support.record_recent_file(db_path, config)
             file_support.save_appearance_mode("Light", config)
             self.assertEqual(
-                file_support.load_appearance_mode(config, search_dir=root),
+                file_support.load_appearance_mode(config, search_dir=root, fallback_db=db_path),
                 "Light",
             )
             self.assertEqual(

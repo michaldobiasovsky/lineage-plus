@@ -601,6 +601,100 @@ class GenealogyStoreTests(unittest.TestCase):
 
         self.assertEqual(self.store.get_person(existing_id)["firstName"], "Ponechat")
 
+    def test_single_mother_family_round_trips_and_legacy_duplicate_empty_roles_import(self):
+        mother_id = self.store.add_person({"firstName": "Jana", "lastName": "Nováková"})
+        child_id = self.store.add_person(
+            {"firstName": "Petra", "lastName": "Nováková", "motherId": mother_id}
+        )
+        family = self.store.list_families(mother_id)[0]
+        self.assertEqual(family["partner1Role"], "mother")
+        self.assertEqual(family["partner2Role"], "parent")
+
+        backup = self.store.export_backup()
+        other_store = GenealogyStore(Path(self.temp_dir.name) / "roundtrip.rodokmen")
+        try:
+            other_store.import_backup(backup)
+            self.assertEqual(other_store.get_person(child_id)["motherId"], mother_id)
+
+            # Simulate older exported backup where empty partner2 had role='mother'.
+            legacy_backup = self.store.export_backup()
+            legacy_backup["families"][0]["partner2Role"] = "mother"
+            legacy_backup["families"].append(
+                {
+                    "id": "orphaned-mother-family",
+                    "partner1Id": None,
+                    "partner2Id": None,
+                    "unionType": "unknown",
+                    "partner1Role": "mother",
+                    "partner2Role": "mother",
+                    "kind": "union",
+                    "children": [],
+                }
+            )
+            other_store.import_backup(legacy_backup)
+            self.assertEqual(other_store.get_person(child_id)["motherId"], mother_id)
+
+            # Two actual partners with identical non-parent roles are still rejected.
+            second_id = other_store.add_person({"firstName": "Eva", "lastName": "Nováková"})
+            invalid_backup = other_store.export_backup()
+            invalid_backup["families"][0]["partner2Id"] = second_id
+            invalid_backup["families"][0]["partner2Role"] = "mother"
+            with self.assertRaises(ValueError):
+                other_store.import_backup(invalid_backup)
+        finally:
+            other_store.close()
+
+    def test_save_family_updates_union_type_without_duplicating_or_losing_children(self):
+        mother_id = self.store.add_person({"firstName": "Anna", "lastName": "Nováková"})
+        father_id = self.store.add_person({"firstName": "Jan", "lastName": "Novák"})
+        child_id = self.store.add_person(
+            {"firstName": "Petr", "lastName": "Novák", "fatherId": father_id, "motherId": mother_id}
+        )
+        family = self.store.list_families(father_id)[0]
+        self.assertEqual(family["unionType"], "unknown")
+
+        # Update union type and swap partner order while keeping valid roles.
+        self.store.save_family(
+            family["id"],
+            {
+                "partner1Id": mother_id,
+                "partner2Id": father_id,
+                "partner1Role": "mother",
+                "partner2Role": "father",
+                "unionType": "partnership",
+            },
+        )
+        families = self.store.list_families()
+        self.assertEqual(len(families), 1)
+        self.assertEqual(families[0]["id"], family["id"])
+        self.assertEqual(families[0]["unionType"], "partnership")
+        self.assertEqual([c["childId"] for c in families[0]["children"]], [child_id])
+        self.assertEqual(self.store.get_person(child_id)["fatherId"], father_id)
+        self.assertEqual(self.store.get_person(child_id)["motherId"], mother_id)
+
+        # Reject setting the child itself as a partner in its own parent family.
+        with self.assertRaises(ValueError):
+            self.store.save_family(family["id"], {"partner1Id": child_id})
+
+        # Assigning a partner to a sibling_group promotes it to a union.
+        sib2_id = self.store.add_person({"firstName": "Eva", "lastName": "Svobodová"})
+        sib1_id = self.store.add_person({"firstName": "Karel", "lastName": "Svoboda"})
+        sib_family_id = self.store.create_family(kind="sibling_group")
+        self.store.add_family_child(sib_family_id, sib1_id)
+        self.store.add_family_child(sib_family_id, sib2_id)
+        parent_id = self.store.add_person({"firstName": "Marie", "lastName": "Svobodová"})
+        self.store.save_family(
+            sib_family_id,
+            {
+                "partner1Id": parent_id,
+                "partner1Role": "mother",
+                "unionType": "unmarried",
+            },
+        )
+        updated = next(f for f in self.store.list_families() if f["id"] == sib_family_id)
+        self.assertEqual(updated["kind"], "union")
+        self.assertEqual(updated["unionType"], "unmarried")
+
     def test_normalized_backup_round_trip_preserves_relationships_and_sources(self):
         father_id = self.store.add_person({"firstName": "Pavel", "gender": "male"})
         mother_id = self.store.add_person({"firstName": "Eva", "gender": "female"})

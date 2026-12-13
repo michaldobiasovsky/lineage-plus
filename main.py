@@ -49,6 +49,27 @@ from pdf_export import export_graph_pdf
 APP_TITLE = "Rodokmen+"
 NO_PERSON = "— neuvedeno —"
 
+UNION_TYPE_LABELS = {
+    "Manželství": "marriage",
+    "Partnerství": "partnership",
+    "Nesezdaný vztah": "unmarried",
+    "Biologický pár": "biological",
+    "Neupřesněno": "unknown",
+}
+UNION_TYPE_NAMES = {value: label for label, value in UNION_TYPE_LABELS.items()}
+PARENT_ROLE_LABELS = {"Otec": "father", "Matka": "mother", "Rodič": "parent"}
+PARENT_ROLE_NAMES = {value: label for label, value in PARENT_ROLE_LABELS.items()}
+CHILD_RELATIONSHIP_LABELS = {
+    "Biologické": "biological",
+    "Adoptované": "adopted",
+    "Pěstounské": "foster",
+    "Nevlastní": "step",
+    "Neupřesněné": "unknown",
+}
+CHILD_RELATIONSHIP_NAMES = {
+    value: label for label, value in CHILD_RELATIONSHIP_LABELS.items()
+}
+
 
 def _resource_path(relative_path: str) -> Path:
     bundle_root = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
@@ -91,6 +112,13 @@ def _wrap_toolbar_rows(
     return rows
 
 
+def _extract_tag_value(tags: Sequence[str], prefix: str) -> str | None:
+    for tag in tags:
+        if tag.startswith(prefix):
+            return tag.removeprefix(prefix)
+    return None
+
+
 def _person_matches_search(
     person: dict[str, Any], query: str, display_name: str
 ) -> bool:
@@ -130,6 +158,7 @@ class PersonPicker(ctk.CTkFrame):
         self.button = ctk.CTkButton(
             self,
             text=self._button_text(),
+            width=10,
             anchor="w",
             command=self._open_popup,
         )
@@ -139,6 +168,13 @@ class PersonPicker(ctk.CTkFrame):
     def _birth_year(value: Any) -> str:
         match = re.search(r"(?<!\d)\d{3,4}(?!\d)", str(value or ""))
         return match.group(0) if match else ""
+
+    @staticmethod
+    def _compact_button_caption(name: str, year: str, max_length: int = 24) -> str:
+        caption = f"{name} ({year})" if year else name
+        if len(caption) <= max_length:
+            return caption
+        return caption[: max_length - 1].rstrip() + "…"
 
     def _person_caption(self, person: dict[str, Any]) -> str:
         name = self.app._display_name(person)
@@ -150,7 +186,10 @@ class PersonPicker(ctk.CTkFrame):
             (item for item in self.people if item["id"] == self.selected_id), None
         )
         if person is not None:
-            return self._person_caption(person)
+            return self._compact_button_caption(
+                self.app._display_name(person),
+                self._birth_year(person.get("birth")),
+            )
         return NO_PERSON if self.allow_empty else "Vybrat osobu…"
 
     def get(self) -> str:
@@ -291,7 +330,7 @@ class PersonPicker(ctk.CTkFrame):
 
 class GenealogyApp(ctk.CTk):
     def __init__(self, initial_file: Path | None = None) -> None:
-        ctk.set_appearance_mode(load_appearance_mode())
+        ctk.set_appearance_mode(load_appearance_mode(fallback_db=initial_file))
         ctk.set_default_color_theme("blue")
         super().__init__()
         self.store: GenealogyStore | None = None
@@ -314,9 +353,14 @@ class GenealogyApp(ctk.CTk):
         self.person_heading: ctk.CTkLabel | None = None
         self.root_button: ctk.CTkButton | None = None
         self.siblings_label: ctk.CTkLabel | None = None
-        self.family_summary_label: ctk.CTkLabel | None = None
+        self.family_links_container: ctk.CTkFrame | None = None
+        self.family_link_labels: list[ctk.CTkLabel] = []
+        self.detail_actions_container: ctk.CTkFrame | None = None
+        self.detail_action_items: list[tuple[ctk.CTkBaseClass, int]] = []
+        self._detail_actions_layout: tuple[list[list[int]], int, tuple[int, ...]] | None = None
         self.search_filter_job: str | None = None
         self.hover_person_id: str | None = None
+        self.hover_family_id: str | None = None
         self.hover_job: str | None = None
         self.hover_pointer = (0, 0)
         self.graph_scale = 0.62
@@ -399,7 +443,7 @@ class GenealogyApp(ctk.CTk):
         mode_selector = ctk.CTkSegmentedButton(
             container,
             values=["Světlý", "Tmavý"],
-            command=self._on_welcome_appearance_selected,
+            command=self._on_appearance_mode_selected,
         )
         mode_selector.set(
             "Tmavý" if ctk.get_appearance_mode() == "Dark" else "Světlý"
@@ -568,10 +612,8 @@ class GenealogyApp(ctk.CTk):
                 if create_empty
                 else GenealogyStore(target)
             )
-            if create_empty:
-                new_store.appearance_mode = (
-                    "Dark" if ctk.get_appearance_mode() == "Dark" else "Light"
-                )
+            current_mode = "Dark" if ctk.get_appearance_mode() == "Dark" else "Light"
+            new_store.appearance_mode = current_mode
         except (OSError, ValueError, sqlite3.Error) as error:
             if show_errors:
                 messagebox.showerror("Soubor nelze otevřít", str(error), parent=self)
@@ -588,8 +630,6 @@ class GenealogyApp(ctk.CTk):
             self.store.close()
         self.store = new_store
         self.avatar_cache = AvatarCache(self.store)
-        ctk.set_appearance_mode(self.store.appearance_mode)
-        save_appearance_mode(self.store.appearance_mode)
 
         if self.welcome_frame is not None and self.welcome_frame.winfo_exists():
             self.welcome_frame.destroy()
@@ -932,6 +972,9 @@ class GenealogyApp(ctk.CTk):
         self.detail_frame = ctk.CTkScrollableFrame(tab, label_text="Detail osoby")
         self.detail_frame.grid(row=0, column=0, sticky="nsew")
         self.detail_frame.grid_columnconfigure(0, weight=1)
+        self.detail_frame._parent_canvas.bind(
+            "<Configure>", self._on_detail_canvas_configure, add="+"
+        )
         wheel_events = (
             ("<Button-4>", "<Button-5>")
             if sys.platform.startswith("linux")
@@ -939,6 +982,83 @@ class GenealogyApp(ctk.CTk):
         )
         for sequence in wheel_events:
             self.bind_all(sequence, self._detail_scroll_wheel, add="+")
+
+    def _detail_viewport_width(self, physical_width: int | None = None) -> int:
+        if not hasattr(self, "detail_frame") or not self.detail_frame.winfo_exists():
+            return 360
+        canvas = self.detail_frame._parent_canvas
+        width = physical_width if physical_width is not None else canvas.winfo_width()
+        if width <= 1:
+            return 360
+        return max(180, int(self.detail_frame._reverse_widget_scaling(width)))
+
+    def _on_detail_canvas_configure(self, event: tk.Event | None = None) -> None:
+        viewport = self._detail_viewport_width(
+            event.width if event is not None else None
+        )
+        self._update_detail_wraplengths(viewport)
+        self._reflow_detail_actions(viewport)
+
+    def _update_detail_wraplengths(self, viewport_width: int | None = None) -> None:
+        viewport = (
+            viewport_width
+            if viewport_width is not None
+            else self._detail_viewport_width()
+        )
+        text_wrap = max(160, viewport - 36)
+        if self.person_heading is not None and self.person_heading.winfo_exists():
+            self.person_heading.configure(wraplength=text_wrap)
+        if self.siblings_label is not None and self.siblings_label.winfo_exists():
+            self.siblings_label.configure(wraplength=text_wrap)
+        card_wrap = max(120, viewport - 135)
+        for label in list(self.family_link_labels):
+            if label.winfo_exists():
+                label.configure(wraplength=card_wrap)
+
+    def _reflow_detail_actions(self, viewport_width: int | None = None) -> None:
+        container = self.detail_actions_container
+        if (
+            container is None
+            or not container.winfo_exists()
+            or not self.detail_action_items
+        ):
+            return
+        viewport = (
+            viewport_width
+            if viewport_width is not None
+            else self._detail_viewport_width()
+        )
+        gap_x = 6
+        gap_y = 6
+        available_width = max(120, viewport - 24)
+        widths = [
+            max(
+                configured_width,
+                ceil(container._reverse_widget_scaling(widget.winfo_reqwidth())),
+            )
+            for widget, configured_width in self.detail_action_items
+        ]
+        row_height = max(
+            28,
+            *(
+                ceil(container._reverse_widget_scaling(widget.winfo_reqheight()))
+                for widget, _width in self.detail_action_items
+            ),
+        )
+        rows = _wrap_toolbar_rows(widths, available_width, gap=gap_x)
+        layout_key = (rows, row_height, tuple(widths))
+        if layout_key == self._detail_actions_layout:
+            return
+        self._detail_actions_layout = layout_key
+        for row_index, indices in enumerate(rows):
+            x = 0
+            y = row_index * (row_height + gap_y)
+            for item_index in indices:
+                widget, _configured_width = self.detail_action_items[item_index]
+                widget.place(x=x, y=y)
+                x += widths[item_index] + gap_x
+        total_height = len(rows) * row_height + max(0, len(rows) - 1) * gap_y
+        container.configure(height=total_height)
 
     @staticmethod
     def _is_widget_within(widget: tk.Misc, parent: tk.Misc | None) -> bool:
@@ -1714,53 +1834,131 @@ class GenealogyApp(ctk.CTk):
             self.graph_canvas.scan_dragto(event.x, event.y, gain=1)
         return "break"
 
-    def _finish_graph_drag(self, _event: tk.Event) -> str:
+    def _graph_person_at(self, x: float, y: float) -> str | None:
+        for item in reversed(self.graph_canvas.find_overlapping(x, y, x, y)):
+            person_id = _extract_tag_value(self.graph_canvas.gettags(item), "person:")
+            if person_id is not None:
+                return person_id
+        return None
+
+    def _graph_family_at(self, x: float, y: float, radius: float = 6.0) -> str | None:
+        if self._graph_person_at(x, y) is not None:
+            return None
+        for item in reversed(
+            self.graph_canvas.find_overlapping(
+                x - radius, y - radius, x + radius, y + radius
+            )
+        ):
+            family_id = _extract_tag_value(self.graph_canvas.gettags(item), "family:")
+            if family_id is not None:
+                return family_id
+        return None
+
+    def _finish_graph_drag(self, event: tk.Event) -> str:
         if self.graph_drag_start is None:
             return "break"
+        was_dragged = self.graph_dragged
         self.graph_drag_start = None
         self.graph_dragged = False
         self.graph_canvas.configure(cursor="")
+        if not was_dragged:
+            x = self.graph_canvas.canvasx(event.x)
+            y = self.graph_canvas.canvasy(event.y)
+            family_id = self._graph_family_at(x, y)
+            if family_id is not None:
+                self._hide_graph_tooltip()
+                self._edit_family_dialog(family_id)
         return "break"
 
     def _on_graph_double_click(self, event: tk.Event) -> str:
         x = self.graph_canvas.canvasx(event.x)
         y = self.graph_canvas.canvasy(event.y)
-        for item in reversed(self.graph_canvas.find_overlapping(x, y, x, y)):
-            person_id = next(
-                (
-                    tag.removeprefix("person:")
-                    for tag in self.graph_canvas.gettags(item)
-                    if tag.startswith("person:")
-                ),
-                None,
-            )
-            if person_id is not None:
-                self._select_person_from_graph(person_id)
-                break
+        person_id = self._graph_person_at(x, y)
+        if person_id is not None:
+            self._select_person_from_graph(person_id)
+            return "break"
+        family_id = self._graph_family_at(x, y)
+        if family_id is not None:
+            self._hide_graph_tooltip()
+            self._edit_family_dialog(family_id)
         return "break"
 
     def _on_graph_motion(self, event: tk.Event) -> None:
         if self.graph_drag_start is not None:
             return
-        current_items = self.graph_canvas.find_withtag("current")
-        person_id = None
-        if current_items:
-            for tag in self.graph_canvas.gettags(current_items[0]):
-                if tag.startswith("person:"):
-                    person_id = tag.removeprefix("person:")
-                    break
+        x = self.graph_canvas.canvasx(event.x)
+        y = self.graph_canvas.canvasy(event.y)
+        person_id = self._graph_person_at(x, y)
+        family_id = None if person_id is not None else self._graph_family_at(x, y)
+        self.graph_canvas.configure(cursor="hand2" if family_id is not None else "")
         self.hover_pointer = (event.x_root, event.y_root)
-        if person_id == self.hover_person_id:
+        if person_id == self.hover_person_id and family_id == self.hover_family_id:
             return
         self._hide_graph_tooltip()
         self.hover_person_id = person_id
+        self.hover_family_id = family_id
         if person_id:
             self.hover_job = self.after(
                 300, lambda selected_id=person_id: self._show_graph_tooltip(selected_id)
             )
+        elif family_id:
+            self.hover_job = self.after(
+                300, lambda selected_id=family_id: self._show_family_tooltip(selected_id)
+            )
 
     def _on_graph_leave(self, _event: tk.Event) -> None:
+        self.graph_canvas.configure(cursor="")
         self._hide_graph_tooltip()
+
+    def _show_family_tooltip(self, family_id: str) -> None:
+        if family_id != self.hover_family_id or self.store is None:
+            return
+        family = next(
+            (item for item in self.store.list_families() if item["id"] == family_id),
+            None,
+        )
+        if family is None:
+            return
+        self.hover_job = None
+        people_by_id = {item["id"]: item for item in self.store.list_people()}
+        partners = [
+            self._display_name(people_by_id[pid])
+            for pid in (family.get("partner1Id"), family.get("partner2Id"))
+            if pid in people_by_id
+        ]
+        children = [
+            self._display_name(people_by_id[child["childId"]])
+            for child in family.get("children", [])
+            if child.get("childId") in people_by_id
+        ]
+        is_sibling_group = family.get("kind") == "sibling_group"
+        heading = (
+            "Sourozenecká vazba"
+            if is_sibling_group
+            else f"Svazek · {UNION_TYPE_NAMES.get(family['unionType'], 'Neupřesněno')}"
+        )
+        details: list[str] = []
+        if partners:
+            details.append(f"Partneři: {' & '.join(partners)}")
+        elif not is_sibling_group:
+            details.append("Partneři: neuvedeno")
+        if children:
+            label = "Sourozenci" if is_sibling_group else "Děti"
+            details.append(f"{label}: {', '.join(children)}")
+        details.append("Kliknutím upravíte typ a detaily vazby.")
+
+        self.graph_tooltip_heading.configure(text=heading)
+        self.graph_tooltip_details.configure(text="\n".join(details))
+        self.graph_tooltip.update_idletasks()
+        width = self.graph_tooltip.winfo_width()
+        height = self.graph_tooltip.winfo_height()
+        screen_width = self.winfo_screenwidth()
+        screen_height = self.winfo_screenheight()
+        pos_x = min(self.hover_pointer[0] + 16, screen_width - width - 8)
+        pos_y = min(self.hover_pointer[1] + 16, screen_height - height - 8)
+        self.graph_tooltip.geometry(f"+{max(0, pos_x)}+{max(0, pos_y)}")
+        self.graph_tooltip.deiconify()
+        self.graph_tooltip.lift()
 
     def _show_graph_tooltip(self, person_id: str) -> None:
         if person_id != self.hover_person_id:
@@ -1810,6 +2008,7 @@ class GenealogyApp(ctk.CTk):
             self.after_cancel(self.hover_job)
             self.hover_job = None
         self.hover_person_id = None
+        self.hover_family_id = None
         if (
             hasattr(self, "graph_tooltip")
             and self.graph_tooltip.winfo_exists()
@@ -1999,7 +2198,11 @@ class GenealogyApp(ctk.CTk):
         self.person_heading = None
         self.root_button = None
         self.siblings_label = None
-        self.family_summary_label = None
+        self.family_links_container = None
+        self.family_link_labels.clear()
+        self.detail_actions_container = None
+        self.detail_action_items.clear()
+        self._detail_actions_layout = None
         self.person_photos_container = None
         self.person_photo_images.clear()
 
@@ -2080,23 +2283,24 @@ class GenealogyApp(ctk.CTk):
 
         gender_frame = ctk.CTkFrame(self.detail_frame, fg_color="transparent")
         gender_frame.grid(row=2, column=0, padx=12, pady=(6, 2), sticky="ew")
+        gender_frame.grid_columnconfigure(0, weight=1)
         ctk.CTkLabel(
-            gender_frame, text="Pohlaví (pro správné přiřazení potomků)"
-        ).grid(row=0, column=0, padx=(0, 12), sticky="w")
+            gender_frame, text="Pohlaví", anchor="w"
+        ).grid(row=0, column=0, padx=(0, 8), sticky="ew")
         gender_values = {"": "Neurčeno", "male": "Muž", "female": "Žena"}
         self.gender_menu = ctk.CTkOptionMenu(
-            gender_frame, values=list(gender_values.values())
+            gender_frame, width=140, values=list(gender_values.values())
         )
         self.gender_menu.set(gender_values.get(person["gender"], "Neurčeno"))
-        self.gender_menu.grid(row=0, column=1, sticky="w")
-        ctk.CTkLabel(gender_frame, text="Rodová linie").grid(
-            row=1, column=0, padx=(0, 12), pady=(6, 0), sticky="w"
+        self.gender_menu.grid(row=0, column=1, sticky="e")
+        ctk.CTkLabel(gender_frame, text="Rodová linie", anchor="w").grid(
+            row=1, column=0, padx=(0, 8), pady=(6, 0), sticky="ew"
         )
         self.lineage_menu = ctk.CTkOptionMenu(
-            gender_frame, values=self._lineage_labels(person.get("lineage"))
+            gender_frame, width=140, values=self._lineage_labels(person.get("lineage"))
         )
         self.lineage_menu.set(self._lineage_label(person.get("lineage")))
-        self.lineage_menu.grid(row=1, column=1, pady=(6, 0), sticky="w")
+        self.lineage_menu.grid(row=1, column=1, pady=(6, 0), sticky="e")
 
         family_frame = ctk.CTkFrame(self.detail_frame, fg_color="transparent")
         family_frame.grid(row=3, column=0, padx=12, pady=(8, 2), sticky="ew")
@@ -2105,23 +2309,19 @@ class GenealogyApp(ctk.CTk):
             family_frame,
             text="Svazky a děti",
             font=ctk.CTkFont(weight="bold"),
-        ).grid(row=0, column=0, pady=(0, 3), sticky="w")
+        ).grid(row=0, column=0, pady=(0, 4), sticky="w")
         ctk.CTkButton(
             family_frame,
             text="Spravovat svazky…",
-            width=145,
+            width=136,
             command=self._manage_selected_families,
-        ).grid(row=0, column=1, padx=(8, 0), sticky="e")
-        self.family_summary_label = ctk.CTkLabel(
-            family_frame,
-            text=self._family_summary(person["id"]),
-            text_color="gray",
-            anchor="w",
-            justify="left",
-        )
-        self.family_summary_label.grid(
+        ).grid(row=0, column=1, padx=(8, 0), pady=(0, 4), sticky="e")
+        self.family_links_container = ctk.CTkFrame(family_frame, fg_color="transparent")
+        self.family_links_container.grid(
             row=1, column=0, columnspan=2, pady=(0, 4), sticky="ew"
         )
+        self.family_links_container.grid_columnconfigure(0, weight=1)
+        self._refresh_person_families(person["id"])
 
         parents_frame = ctk.CTkFrame(self.detail_frame, fg_color="transparent")
         parents_frame.grid(row=4, column=0, padx=8, pady=4, sticky="ew")
@@ -2185,32 +2385,52 @@ class GenealogyApp(ctk.CTk):
         self.person_photos_container.grid(row=1, column=0, sticky="ew")
         self._refresh_person_photos(person["id"])
 
-        actions = ctk.CTkFrame(self.detail_frame, fg_color="transparent")
-        actions.grid(row=7, column=0, padx=8, pady=8, sticky="ew")
-        for column in range(3):
-            actions.grid_columnconfigure(column, weight=1)
-        ctk.CTkButton(actions, text="Uložit změny", command=self._save_person).grid(
-            row=0, column=0, padx=4, pady=4, sticky="ew"
+        actions = ctk.CTkFrame(self.detail_frame, fg_color="transparent", height=64)
+        actions.grid(row=7, column=0, padx=12, pady=8, sticky="ew")
+        actions.grid_propagate(False)
+        self.detail_actions_container = actions
+        self._detail_actions_layout = None
+        save_btn = ctk.CTkButton(
+            actions, text="Uložit změny", width=116, command=self._save_person
         )
-        ctk.CTkButton(actions, text="+ Otec", command=lambda: self._add_relative("father")).grid(
-            row=0, column=1, padx=4, pady=4, sticky="ew"
+        father_btn = ctk.CTkButton(
+            actions,
+            text="+ Otec",
+            width=84,
+            command=lambda: self._add_relative("father"),
         )
-        ctk.CTkButton(actions, text="+ Matka", command=lambda: self._add_relative("mother")).grid(
-            row=0, column=2, padx=4, pady=4, sticky="ew"
+        mother_btn = ctk.CTkButton(
+            actions,
+            text="+ Matka",
+            width=88,
+            command=lambda: self._add_relative("mother"),
         )
-        ctk.CTkButton(
-            actions, text="+ Sourozenec", command=lambda: self._add_relative("sibling")
-        ).grid(row=1, column=0, padx=4, pady=4, sticky="ew")
-        ctk.CTkButton(
-            actions, text="+ Potomek", command=self._add_selected_child
-        ).grid(row=1, column=1, padx=4, pady=4, sticky="ew")
-        ctk.CTkButton(
+        sibling_btn = ctk.CTkButton(
+            actions,
+            text="+ Sourozenec",
+            width=116,
+            command=lambda: self._add_relative("sibling"),
+        )
+        child_btn = ctk.CTkButton(
+            actions, text="+ Potomek", width=102, command=self._add_selected_child
+        )
+        delete_btn = ctk.CTkButton(
             actions,
             text="Smazat osobu",
+            width=116,
             fg_color="#a64242",
             hover_color="#873737",
             command=self._delete_selected_person,
-        ).grid(row=1, column=2, padx=4, pady=4, sticky="ew")
+        )
+        self.detail_action_items = [
+            (save_btn, 116),
+            (father_btn, 84),
+            (mother_btn, 88),
+            (sibling_btn, 116),
+            (child_btn, 102),
+            (delete_btn, 116),
+        ]
+        self.after_idle(self._on_detail_canvas_configure)
 
         people_by_id = {item["id"]: item for item in self.store.list_people()}
         siblings = [people_by_id[sid] for sid in person["siblingIds"] if sid in people_by_id]
@@ -2220,8 +2440,10 @@ class GenealogyApp(ctk.CTk):
             text=f"Sourozenci: {relatives_text}" if relatives_text else "",
             text_color="gray",
             anchor="w",
+            justify="left",
+            wraplength=max(160, self._detail_viewport_width() - 36),
         )
-        self.siblings_label.grid(row=8, column=0, padx=12, pady=(0, 12), sticky="w")
+        self.siblings_label.grid(row=8, column=0, padx=12, pady=(0, 12), sticky="ew")
         if not relatives_text:
             self.siblings_label.grid_remove()
         self._update_graph_selection()
@@ -2414,10 +2636,7 @@ class GenealogyApp(ctk.CTk):
     def _populate_person_editor(self, person: dict[str, Any]) -> None:
         if self.person_heading is not None:
             self.person_heading.configure(text=self._display_name(person))
-        if self.family_summary_label is not None:
-            self.family_summary_label.configure(
-                text=self._family_summary(person["id"])
-            )
+        self._refresh_person_families(person["id"])
         if self.root_button is not None:
             is_root = person["id"] == self.store.root_id
             self.root_button.configure(
@@ -2484,6 +2703,345 @@ class GenealogyApp(ctk.CTk):
                 f"{partner_name} · {type_labels.get(family['unionType'], 'typ neznámý')}{children}"
             )
         return "\n".join(summaries) if summaries else "Zatím není zadaný žádný svazek."
+
+    def _refresh_person_families(self, person_id: str) -> None:
+        container = self.family_links_container
+        if container is None or not container.winfo_exists() or self.store is None:
+            return
+        for child in container.winfo_children():
+            child.destroy()
+        self.family_link_labels.clear()
+
+        people_by_id = {person["id"]: person for person in self.store.list_people()}
+        partner_families = [
+            family
+            for family in self.store.list_families(person_id)
+            if person_id in (family["partner1Id"], family["partner2Id"])
+        ]
+        if not partner_families:
+            empty_label = ctk.CTkLabel(
+                container,
+                text="Zatím není zadaný žádný svazek.",
+                text_color="gray",
+                anchor="w",
+                justify="left",
+            )
+            empty_label.grid(row=0, column=0, sticky="ew")
+            return
+
+        wrap = max(120, self._detail_viewport_width() - 135)
+        for index, family in enumerate(partner_families):
+            family_id = family["id"]
+            partner_id = (
+                family["partner2Id"]
+                if family["partner1Id"] == person_id
+                else family["partner1Id"]
+            )
+            partner = people_by_id.get(partner_id) if partner_id else None
+            partner_name = self._display_name(partner) if partner else "Partner neuveden"
+            union_label = UNION_TYPE_NAMES.get(family["unionType"], "Neupřesněno")
+            child_names = [
+                self._display_name(child)
+                for item in family["children"]
+                if (child := people_by_id.get(item["childId"])) is not None
+            ]
+
+            card = ctk.CTkFrame(container, corner_radius=8)
+            card.grid(row=index, column=0, pady=3, sticky="ew")
+            card.grid_columnconfigure(0, weight=1)
+            card.configure(cursor="hand2")
+
+            open_dialog = lambda _event=None, fid=family_id: self._edit_family_dialog(fid)
+            title_label = ctk.CTkLabel(
+                card,
+                text=f"{partner_name} · {union_label}",
+                font=ctk.CTkFont(weight="bold"),
+                anchor="w",
+                justify="left",
+                wraplength=wrap,
+                cursor="hand2",
+            )
+            title_label.grid(
+                row=0,
+                column=0,
+                padx=(10, 6),
+                pady=(6, 2 if child_names else 6),
+                sticky="ew",
+            )
+            self.family_link_labels.append(title_label)
+            card.bind("<Button-1>", open_dialog)
+            title_label.bind("<Button-1>", open_dialog)
+
+            if child_names:
+                children_label = ctk.CTkLabel(
+                    card,
+                    text=f"Děti: {', '.join(child_names)}",
+                    text_color="gray",
+                    font=ctk.CTkFont(size=12),
+                    anchor="w",
+                    justify="left",
+                    wraplength=wrap,
+                    cursor="hand2",
+                )
+                children_label.grid(row=1, column=0, padx=(10, 6), pady=(0, 6), sticky="ew")
+                self.family_link_labels.append(children_label)
+                children_label.bind("<Button-1>", open_dialog)
+
+            ctk.CTkButton(
+                card,
+                text="Upravit",
+                width=66,
+                height=26,
+                command=lambda fid=family_id: self._edit_family_dialog(fid),
+            ).grid(row=0, column=1, rowspan=2 if child_names else 1, padx=(4, 8), pady=6)
+
+    def _edit_family_dialog(self, family_id: str) -> None:
+        if self.store is None:
+            return
+        family = next(
+            (item for item in self.store.list_families() if item["id"] == family_id),
+            None,
+        )
+        if family is None:
+            return
+
+        dialog = ctk.CTkToplevel(self)
+        dialog.title("Upravit vazbu")
+        dialog.geometry("540x560")
+        dialog.minsize(460, 480)
+        dialog.transient(self)
+        dialog.grab_set()
+        dialog.grid_columnconfigure(0, weight=1)
+        dialog.grid_rowconfigure(2, weight=1)
+
+        people = self.store.list_people()
+        people_by_id = {person["id"]: person for person in people}
+        is_sibling_group = family.get("kind") == "sibling_group"
+
+        header = ctk.CTkFrame(dialog, fg_color="transparent")
+        header.grid(row=0, column=0, padx=18, pady=(16, 8), sticky="ew")
+        header.grid_columnconfigure(0, weight=1)
+        ctk.CTkLabel(
+            header,
+            text="Úprava sourozenecké vazby" if is_sibling_group else "Úprava vazby / svazku",
+            font=ctk.CTkFont(size=20, weight="bold"),
+            anchor="w",
+        ).grid(row=0, column=0, sticky="ew")
+        subtitle = (
+            "Sourozenecká skupina bez zadaných rodičů. Přiřazením partnera ji lze převést na svazek."
+            if is_sibling_group
+            else "Zvolte typ svazku (manželství, partnerství apod.), partnery a jejich děti."
+        )
+        ctk.CTkLabel(
+            header,
+            text=subtitle,
+            text_color="gray",
+            wraplength=490,
+            justify="left",
+            anchor="w",
+        ).grid(row=1, column=0, pady=(2, 0), sticky="ew")
+
+        form = ctk.CTkFrame(dialog)
+        form.grid(row=1, column=0, padx=16, pady=(0, 10), sticky="ew")
+        form.grid_columnconfigure(0, weight=3)
+        form.grid_columnconfigure(1, weight=1)
+
+        ctk.CTkLabel(
+            form, text="Typ vazby / svazku", font=ctk.CTkFont(weight="bold")
+        ).grid(row=0, column=0, columnspan=2, padx=12, pady=(10, 3), sticky="w")
+        union_type_menu = ctk.CTkOptionMenu(form, values=list(UNION_TYPE_LABELS))
+        union_type_menu.set(UNION_TYPE_NAMES.get(family["unionType"], "Neupřesněno"))
+        union_type_menu.grid(row=1, column=0, columnspan=2, padx=12, pady=(0, 10), sticky="ew")
+
+        ctk.CTkLabel(form, text="Partner 1").grid(row=2, column=0, padx=(12, 6), pady=(2, 2), sticky="w")
+        ctk.CTkLabel(form, text="Role").grid(row=2, column=1, padx=(6, 12), pady=(2, 2), sticky="w")
+        partner1_picker = PersonPicker(
+            form,
+            self,
+            people,
+            selected_id=family["partner1Id"],
+            title="Vybrat partnera 1",
+        )
+        partner1_picker.grid(row=3, column=0, padx=(12, 6), pady=(0, 8), sticky="ew")
+        partner1_role_menu = ctk.CTkOptionMenu(
+            form, width=110, values=list(PARENT_ROLE_LABELS)
+        )
+        partner1_role_menu.set(PARENT_ROLE_NAMES.get(family["partner1Role"], "Rodič"))
+        partner1_role_menu.grid(row=3, column=1, padx=(6, 12), pady=(0, 8), sticky="ew")
+
+        ctk.CTkLabel(form, text="Partner 2").grid(row=4, column=0, padx=(12, 6), pady=(2, 2), sticky="w")
+        ctk.CTkLabel(form, text="Role").grid(row=4, column=1, padx=(6, 12), pady=(2, 2), sticky="w")
+        partner2_picker = PersonPicker(
+            form,
+            self,
+            people,
+            selected_id=family["partner2Id"],
+            title="Vybrat partnera 2",
+        )
+        partner2_picker.grid(row=5, column=0, padx=(12, 6), pady=(0, 12), sticky="ew")
+        partner2_role_menu = ctk.CTkOptionMenu(
+            form, width=110, values=list(PARENT_ROLE_LABELS)
+        )
+        partner2_role_menu.set(PARENT_ROLE_NAMES.get(family["partner2Role"], "Rodič"))
+        partner2_role_menu.grid(row=5, column=1, padx=(6, 12), pady=(0, 12), sticky="ew")
+
+        children_section = ctk.CTkFrame(dialog)
+        children_section.grid(row=2, column=0, padx=16, pady=(0, 10), sticky="nsew")
+        children_section.grid_columnconfigure(0, weight=1)
+        children_section.grid_rowconfigure(1, weight=1)
+        ctk.CTkLabel(
+            children_section,
+            text="Sourozenci ve skupině" if is_sibling_group else "Děti v této vazbě",
+            font=ctk.CTkFont(weight="bold"),
+        ).grid(row=0, column=0, columnspan=3, padx=12, pady=(10, 4), sticky="w")
+
+        dark = ctk.get_appearance_mode() == "Dark"
+        children_list = tk.Listbox(
+            children_section,
+            height=5,
+            activestyle="none",
+            borderwidth=0,
+            highlightthickness=0,
+            background="#24272b" if dark else "#ffffff",
+            foreground="#f2f2f2" if dark else "#20252a",
+            selectbackground="#435e76" if dark else "#c9d8e5",
+            selectforeground="#ffffff",
+        )
+        children_list.grid(row=1, column=0, columnspan=3, padx=12, pady=(0, 8), sticky="nsew")
+        child_ids: list[str] = []
+
+        add_child_picker = PersonPicker(
+            children_section,
+            self,
+            people,
+            allow_empty=True,
+            title="Přidat dítě do vazby",
+        )
+        add_child_picker.grid(row=2, column=0, padx=(12, 4), pady=(0, 10), sticky="ew")
+        child_rel_menu = ctk.CTkOptionMenu(
+            children_section, width=122, values=list(CHILD_RELATIONSHIP_LABELS)
+        )
+        child_rel_menu.set("Biologické")
+        child_rel_menu.grid(row=2, column=1, padx=4, pady=(0, 10), sticky="ew")
+
+        def sync_app() -> None:
+            self._sync_parent_choices()
+            self._refresh_people()
+            self._render_person()
+            self._draw_graph(preserve_view=True)
+
+        def refresh_children() -> None:
+            current = next(
+                (item for item in self.store.list_families() if item["id"] == family_id),
+                None,
+            )
+            children_list.delete(0, tk.END)
+            child_ids.clear()
+            if current is None:
+                return
+            for item in current["children"]:
+                cid = item["childId"]
+                child_ids.append(cid)
+                child = people_by_id.get(cid)
+                name = self._display_name(child) if child else cid
+                rel = CHILD_RELATIONSHIP_NAMES.get(item["relationshipType"], "Neupřesněné")
+                children_list.insert(tk.END, f"{name} — {rel}")
+
+        def add_child() -> None:
+            child_id = self._choice_id(add_child_picker.get())
+            if not child_id:
+                return
+            try:
+                self.store.add_family_child(
+                    family_id,
+                    child_id,
+                    CHILD_RELATIONSHIP_LABELS[child_rel_menu.get()],
+                )
+            except (ValueError, sqlite3.Error) as error:
+                messagebox.showerror("Nelze přidat dítě", str(error), parent=dialog)
+                return
+            add_child_picker.set(NO_PERSON)
+            refresh_children()
+            sync_app()
+
+        def remove_child() -> None:
+            selection = children_list.curselection()
+            if not selection:
+                return
+            index = selection[0]
+            if index >= len(child_ids):
+                return
+            self.store.remove_family_child(family_id, child_ids[index])
+            refresh_children()
+            sync_app()
+
+        ctk.CTkButton(
+            children_section, text="Přidat", width=72, command=add_child
+        ).grid(row=2, column=2, padx=(4, 12), pady=(0, 10))
+        ctk.CTkButton(
+            children_section,
+            text="Odebrat vybrané dítě",
+            fg_color="transparent",
+            border_width=1,
+            text_color=("gray10", "gray90"),
+            command=remove_child,
+        ).grid(row=3, column=0, columnspan=3, padx=12, pady=(0, 10), sticky="w")
+
+        def save_changes(_event: tk.Event | None = None) -> None:
+            try:
+                self.store.save_family(
+                    family_id,
+                    {
+                        "partner1Id": self._choice_id(partner1_picker.get()),
+                        "partner2Id": self._choice_id(partner2_picker.get()),
+                        "unionType": UNION_TYPE_LABELS[union_type_menu.get()],
+                        "partner1Role": PARENT_ROLE_LABELS[partner1_role_menu.get()],
+                        "partner2Role": PARENT_ROLE_LABELS[partner2_role_menu.get()],
+                    },
+                )
+            except (ValueError, sqlite3.Error) as error:
+                messagebox.showerror("Nelze uložit vazbu", str(error), parent=dialog)
+                return
+            sync_app()
+            dialog.destroy()
+
+        def delete_link() -> None:
+            if not messagebox.askyesno(
+                "Odstranit vazbu",
+                "Opravdu chcete odstranit tuto vazbu? Osoby samotné zůstanou v rodokmenu.",
+                parent=dialog,
+            ):
+                return
+            self.store.delete_family(family_id)
+            sync_app()
+            dialog.destroy()
+
+        footer = ctk.CTkFrame(dialog, fg_color="transparent")
+        footer.grid(row=3, column=0, padx=16, pady=(2, 16), sticky="ew")
+        footer.grid_columnconfigure(1, weight=1)
+        ctk.CTkButton(
+            footer,
+            text="Odstranit vazbu",
+            width=126,
+            fg_color="#a64242",
+            hover_color="#873737",
+            command=delete_link,
+        ).grid(row=0, column=0, sticky="w")
+        ctk.CTkButton(
+            footer,
+            text="Zrušit",
+            width=90,
+            fg_color="transparent",
+            border_width=1,
+            text_color=("gray10", "gray90"),
+            command=dialog.destroy,
+        ).grid(row=0, column=2, padx=(0, 8))
+        ctk.CTkButton(
+            footer, text="Uložit", width=104, command=save_changes
+        ).grid(row=0, column=3)
+
+        dialog.bind("<Escape>", lambda _event: dialog.destroy())
+        refresh_children()
 
     def _manage_selected_families(self) -> None:
         person_id = self.selected_id
@@ -3097,14 +3655,16 @@ class GenealogyApp(ctk.CTk):
             appearance, text="Vzhled", font=ctk.CTkFont(size=17, weight="bold")
         ).grid(row=0, column=0, padx=14, pady=(12, 4), sticky="w")
         ctk.CTkLabel(
-            appearance, text="Změna se projeví ihned a uloží se do souboru rodokmenu."
+            appearance, text="Změna se projeví ihned a platí pro celou aplikaci."
         ).grid(row=1, column=0, padx=14, pady=(0, 12), sticky="w")
         mode_selector = ctk.CTkSegmentedButton(
             appearance,
             values=["Světlý", "Tmavý"],
             command=self._on_appearance_mode_selected,
         )
-        mode_selector.set("Tmavý" if self.store.appearance_mode == "Dark" else "Světlý")
+        mode_selector.set(
+            "Tmavý" if ctk.get_appearance_mode() == "Dark" else "Světlý"
+        )
         mode_selector.grid(row=0, column=1, rowspan=2, padx=14, pady=12)
 
         backup = ctk.CTkFrame(content)
@@ -3271,19 +3831,15 @@ class GenealogyApp(ctk.CTk):
                 self.lineage_menu.set(self._lineage_label(person.get("lineage")))
         self._draw_graph(preserve_view=True)
 
-    def _on_welcome_appearance_selected(self, label: str) -> None:
-        mode = "Dark" if label == "Tmavý" else "Light"
-        ctk.set_appearance_mode(mode)
-        save_appearance_mode(mode)
-
     def _on_appearance_mode_selected(self, label: str) -> None:
         mode = "Dark" if label == "Tmavý" else "Light"
-        if self.store is not None:
-            self.store.appearance_mode = mode
         ctk.set_appearance_mode(mode)
         save_appearance_mode(mode)
-        self._apply_people_list_theme()
-        self._draw_graph(preserve_view=True)
+        if self.store is not None:
+            self.store.appearance_mode = mode
+        if self.workspace_built:
+            self._apply_people_list_theme()
+            self._draw_graph(preserve_view=True)
 
     def _open_photo_manager(self) -> None:
         if self.photo_manager_window and self.photo_manager_window.winfo_exists():

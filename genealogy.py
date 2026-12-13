@@ -565,11 +565,32 @@ class GenealogyStore:
                 self.connection.execute("DROP TABLE IF EXISTS sibling_links")
                 self.connection.execute("DROP TABLE legacy_people")
             self._migrate_legacy_photos()
+            self._repair_empty_partner_roles()
             self.connection.execute(
                 "INSERT INTO metadata(key, value) VALUES ('schema_version', '2') "
                 "ON CONFLICT(key) DO UPDATE SET value = excluded.value"
             )
         self.connection.execute(f"PRAGMA application_id = {RODOKMEN_APPLICATION_ID}")
+
+    def _repair_empty_partner_roles(self) -> None:
+        self.connection.execute(
+            """
+            UPDATE families
+            SET partner2_role = 'parent'
+            WHERE partner2_id IS NULL
+              AND partner1_role = partner2_role
+              AND partner1_role != 'parent'
+            """
+        )
+        self.connection.execute(
+            """
+            UPDATE families
+            SET partner1_role = 'parent'
+            WHERE partner1_id IS NULL
+              AND partner1_role = partner2_role
+              AND partner2_role != 'parent'
+            """
+        )
 
     def _create_normalized_tables(self) -> None:
         statements = (
@@ -1327,6 +1348,7 @@ class GenealogyStore:
         partner1_id = father_id or mother_id
         partner2_id = mother_id if father_id else None
         partner1_role = "father" if father_id else "mother"
+        partner2_role = "mother" if (father_id and mother_id) else "parent"
         row = self.connection.execute(
             """
             SELECT id FROM families
@@ -1334,10 +1356,10 @@ class GenealogyStore:
               AND partner1_id IS ?
               AND partner2_id IS ?
               AND partner1_role = ?
-              AND partner2_role = 'mother'
+              AND partner2_role = ?
             ORDER BY rowid LIMIT 1
             """,
-            (partner1_id, partner2_id, partner1_role),
+            (partner1_id, partner2_id, partner1_role, partner2_role),
         ).fetchone()
         return str(row["id"]) if row else None
 
@@ -1372,7 +1394,7 @@ class GenealogyStore:
                 partner2_id=mother_id if father_id else None,
                 union_type="unknown",
                 partner1_role="father" if father_id else "mother",
-                partner2_role="mother",
+                partner2_role="mother" if (father_id and mother_id) else "parent",
             )
         self._insert_family_child(family_id, child_id, "unknown", True)
 
@@ -1875,6 +1897,14 @@ class GenealogyStore:
             family["partner1Role"] == family["partner2Role"]
             and family["partner1Role"] != "parent"
         ):
+            if family["partner2Id"] is None:
+                family["partner2Role"] = "parent"
+            if family["partner1Id"] is None:
+                family["partner1Role"] = "parent"
+        if (
+            family["partner1Role"] == family["partner2Role"]
+            and family["partner1Role"] != "parent"
+        ):
             raise ValueError("Partneři nemohou mít stejnou rodičovskou roli.")
         if family["partner1Id"] and family["partner1Id"] == family["partner2Id"]:
             raise ValueError("Osoba nemůže být partnerem sama sobě.")
@@ -1883,11 +1913,23 @@ class GenealogyStore:
                 "SELECT 1 FROM persons WHERE id = ?", (partner_id,)
             ).fetchone():
                 raise ValueError("Vybraný partner v rodokmenu neexistuje.")
+        for child in family["children"]:
+            child_id = child["childId"]
+            for partner_id in (family["partner1Id"], family["partner2Id"]):
+                if not partner_id:
+                    continue
+                if partner_id == child_id:
+                    raise ValueError("Osoba nemůže být sama sobě rodičem.")
+                if self._is_ancestor(child_id, partner_id):
+                    raise ValueError("Nelze vytvořit cyklus v rodokmenu.")
+        kind = family["kind"]
+        if kind == "sibling_group" and (family["partner1Id"] or family["partner2Id"]):
+            kind = "union"
         with self.connection:
             self.connection.execute(
                 """
                 UPDATE families SET partner1_id = ?, partner2_id = ?,
-                    union_type = ?, partner1_role = ?, partner2_role = ?
+                    union_type = ?, partner1_role = ?, partner2_role = ?, kind = ?
                 WHERE id = ?
                 """,
                 (
@@ -1896,25 +1938,10 @@ class GenealogyStore:
                     family["unionType"],
                     family["partner1Role"],
                     family["partner2Role"],
+                    kind,
                     family_id,
                 ),
             )
-            for child in family["children"]:
-                if child["isPrimary"]:
-                    # Preserve the explicit parent roles on primary child links.
-                    self._set_parent_links(
-                        child["childId"],
-                        family["partner1Id"]
-                        if family["partner1Role"] == "father"
-                        else family["partner2Id"]
-                        if family["partner2Role"] == "father"
-                        else None,
-                        family["partner1Id"]
-                        if family["partner1Role"] == "mother"
-                        else family["partner2Id"]
-                        if family["partner2Role"] == "mother"
-                        else None,
-                    )
 
     def delete_family(self, family_id: str) -> None:
         with self.connection:
@@ -2766,6 +2793,11 @@ class GenealogyStore:
                 raise ValueError("Záloha obsahuje duplicitní nebo prázdný svazek.")
             if union_type not in UNION_TYPES or role1 not in PARENT_ROLES or role2 not in PARENT_ROLES:
                 raise ValueError("Svazek obsahuje neplatný typ nebo rodičovskou roli.")
+            if role1 == role2 and role1 != "parent":
+                if partner2 is None:
+                    role2 = "parent"
+                if partner1 is None:
+                    role1 = "parent"
             if role1 == role2 and role1 != "parent":
                 raise ValueError("Partneři nemohou mít stejnou rodičovskou roli.")
             if kind not in ("union", "sibling_group"):

@@ -1,6 +1,11 @@
 import unittest
 
-from main import PersonPicker, _person_matches_search, _wrap_toolbar_rows
+from main import (
+    PersonPicker,
+    _extract_tag_value,
+    _person_matches_search,
+    _wrap_toolbar_rows,
+)
 
 
 class PersonPickerTests(unittest.TestCase):
@@ -20,6 +25,22 @@ class PersonPickerTests(unittest.TestCase):
     def test_popup_birth_year_uses_first_four_digit_year_in_date(self):
         self.assertEqual(PersonPicker._birth_year("cca 12. 4. 1874"), "1874")
         self.assertEqual(PersonPicker._birth_year("neuvedeno"), "")
+
+    def test_compact_button_caption_truncates_long_names(self):
+        self.assertEqual(
+            PersonPicker._compact_button_caption("Jan Novák", "1900"),
+            "Jan Novák (1900)",
+        )
+        compact = PersonPicker._compact_button_caption(
+            "František Dobiášovský starší", "1874", max_length=24
+        )
+        self.assertLessEqual(len(compact), 24)
+        self.assertTrue(compact.endswith("…"))
+
+    def test_extract_tag_value(self):
+        tags = ("family-link", "family:fam-123")
+        self.assertEqual(_extract_tag_value(tags, "family:"), "fam-123")
+        self.assertIsNone(_extract_tag_value(tags, "person:"))
 
 
 class ToolbarWrapTests(unittest.TestCase):

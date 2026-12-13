@@ -104,13 +104,18 @@ def load_appearance_mode(
     config_path: Path | None = None,
     *,
     search_dir: Path | None = None,
+    fallback_db: Path | None = None,
 ) -> str:
     """Return the preferred startup appearance mode ('Dark', 'Light', or 'System')."""
     data = _load_config_dict(config_path)
     saved = data.get("appearance_mode")
     if saved in {"Dark", "Light"}:
         return saved
-    for candidate in discover_startup_files(config_path, search_dir=search_dir):
+    candidates: list[Path] = []
+    if fallback_db is not None and fallback_db.is_file():
+        candidates.append(fallback_db)
+    candidates.extend(discover_startup_files(config_path, search_dir=search_dir))
+    for candidate in candidates:
         mode = _read_database_appearance_mode(candidate)
         if mode in {"Dark", "Light"}:
             return mode
