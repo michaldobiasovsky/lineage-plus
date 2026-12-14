@@ -37,6 +37,7 @@ from genealogy import (
     RODOKMEN_EXTENSION,
     GenealogyStore,
     build_graph_layout,
+    compute_branch_controls,
     select_visible_graph_people,
     format_life_date,
     resolve_graph_genders,
@@ -394,11 +395,19 @@ class GenealogyApp(ctk.CTk):
         self.search_filter_job: str | None = None
         self.hover_person_id: str | None = None
         self.hover_family_id: str | None = None
+        self.hover_branch_control: tuple[str, str] | None = None
         self.hover_job: str | None = None
         self.hover_pointer = (0, 0)
         self.graph_scale = 0.62
         self.graph_positions: dict[str, tuple[float, float]] = {}
         self.graph_gender_by_id: dict[str, str] = {}
+        self.graph_branch_controls: dict[str, dict[str, tuple[str, int]]] = {}
+        self.collapsed_ancestors: set[str] = set()
+        self.expanded_ancestors: set[str] = set()
+        self.collapsed_descendants: set[str] = set()
+        self.expanded_descendants: set[str] = set()
+        self.collapsed_siblings: set[str] = set()
+        self.expanded_siblings: set[str] = set()
         self.graph_base_size = (1.0, 1.0)
         self.graph_drag_start: tuple[int, int] | None = None
         self.graph_dragged = False
@@ -676,6 +685,7 @@ class GenealogyApp(ctk.CTk):
         self.graph_depth = None
         self.graph_show_siblings = False
         self.graph_show_side_branches = False
+        self._reset_branch_overrides()
         self.siblings_button.configure(text="Zobrazit sourozence")
         self.side_branches_button.configure(text="Zobrazit boční větve")
         self.graph_scale = 0.62
@@ -1188,15 +1198,29 @@ class GenealogyApp(ctk.CTk):
             self.graph_depth = None
         self.depth_menu.set(labels[0 if self.graph_depth is None else self.graph_depth + 1])
 
+    def _reset_branch_overrides(self) -> None:
+        self.collapsed_ancestors.clear()
+        self.expanded_ancestors.clear()
+        self.collapsed_descendants.clear()
+        self.expanded_descendants.clear()
+        self.collapsed_siblings.clear()
+        self.expanded_siblings.clear()
+
     def _set_graph_depth(self, label: str) -> None:
         digits = "".join(char for char in label if char.isdigit())
         self.graph_depth = int(digits) if label.startswith("Gen") and digits else None
+        self.collapsed_ancestors.clear()
+        self.expanded_ancestors.clear()
         self._draw_graph()
 
     def _toggle_graph_siblings(self) -> None:
         self.graph_show_siblings = not self.graph_show_siblings
+        self.collapsed_siblings.clear()
+        self.expanded_siblings.clear()
         if not self.graph_show_siblings and self.graph_show_side_branches:
             self.graph_show_side_branches = False
+            self.collapsed_descendants.clear()
+            self.expanded_descendants.clear()
             self.side_branches_button.configure(text="Zobrazit boční větve")
         self.siblings_button.configure(
             text="Skrýt sourozence" if self.graph_show_siblings else "Zobrazit sourozence"
@@ -1251,6 +1275,10 @@ class GenealogyApp(ctk.CTk):
 
     def _toggle_graph_side_branches(self) -> None:
         self.graph_show_side_branches = not self.graph_show_side_branches
+        self.collapsed_descendants.clear()
+        self.expanded_descendants.clear()
+        self.collapsed_siblings.clear()
+        self.expanded_siblings.clear()
         if self.graph_show_side_branches and not self.graph_show_siblings:
             self.graph_show_siblings = True
             self.siblings_button.configure(text="Skrýt sourozence")
@@ -1359,6 +1387,12 @@ class GenealogyApp(ctk.CTk):
         depth = self.graph_depth
         show_siblings = self.graph_show_siblings
         show_side_branches = self.graph_show_side_branches
+        collapsed_ancestors = set(self.collapsed_ancestors)
+        expanded_ancestors = set(self.expanded_ancestors)
+        collapsed_descendants = set(self.collapsed_descendants)
+        expanded_descendants = set(self.expanded_descendants)
+        collapsed_siblings = set(self.collapsed_siblings)
+        expanded_siblings = set(self.expanded_siblings)
         scale = self.graph_scale
         self._graph_job += 1
         job = self._graph_job
@@ -1372,6 +1406,12 @@ class GenealogyApp(ctk.CTk):
                 show_siblings,
                 scale,
                 show_side_branches,
+                collapsed_ancestors=collapsed_ancestors,
+                expanded_ancestors=expanded_ancestors,
+                collapsed_descendants=collapsed_descendants,
+                expanded_descendants=expanded_descendants,
+                collapsed_siblings=collapsed_siblings,
+                expanded_siblings=expanded_siblings,
             )
 
         def done(data: dict[str, Any]) -> None:
@@ -1400,8 +1440,17 @@ class GenealogyApp(ctk.CTk):
         show_siblings: bool,
         scale: float,
         show_side_branches: bool = False,
+        *,
+        collapsed_ancestors: set[str] | None = None,
+        expanded_ancestors: set[str] | None = None,
+        collapsed_descendants: set[str] | None = None,
+        expanded_descendants: set[str] | None = None,
+        collapsed_siblings: set[str] | None = None,
+        expanded_siblings: set[str] | None = None,
     ) -> dict[str, Any]:
         """CPU-heavy part of drawing; touches no widgets or database."""
+        all_people = people
+        all_families = families
         all_people_count = len(people)
         full_layout = build_graph_layout(people, root_id, families)
         full_max_generation = max((g for g, _row in full_layout.values()), default=0)
@@ -1413,6 +1462,15 @@ class GenealogyApp(ctk.CTk):
             depth,
             show_siblings,
             show_side_branches,
+            collapsed_ancestors=collapsed_ancestors,
+            expanded_ancestors=expanded_ancestors,
+            collapsed_descendants=collapsed_descendants,
+            expanded_descendants=expanded_descendants,
+            collapsed_siblings=collapsed_siblings,
+            expanded_siblings=expanded_siblings,
+        )
+        branch_controls = compute_branch_controls(
+            all_people, all_families, root_id, visible_ids
         )
         people = [person for person in people if person["id"] in visible_ids]
         families = [
@@ -1439,6 +1497,7 @@ class GenealogyApp(ctk.CTk):
             "families": families,
             "layout": layout,
             "gender_by_id": resolve_graph_genders(people, families),
+            "branch_controls": branch_controls,
             "scale": scale,
             "routes": [],
         }
@@ -1553,6 +1612,7 @@ class GenealogyApp(ctk.CTk):
         canvas.configure(background="#1c1e22" if dark else "#f5f3ed")
         self.graph_base_size = graph_base_size
         self.graph_gender_by_id = gender_by_id
+        self.graph_branch_controls = data.get("branch_controls", {})
         self.graph_positions.clear()
         self.graph_positions.update(positions)
         union_labels = {
@@ -1769,6 +1829,47 @@ class GenealogyApp(ctk.CTk):
                     font=("TkDefaultFont", -max(6, round(14 * scale))),
                     tags=(person_tag,),
                 )
+
+        btn_radius = max(7.0, 10.5 * scale)
+        btn_fill = "#292d32" if dark else "#fffefa"
+        btn_outline = "#c8a878" if dark else "#9a7b4f"
+        btn_fg = "#e3c89e" if dark else "#8a6a3e"
+        btn_font = ("TkDefaultFont", -max(9, round(13 * scale)), "bold")
+        for person_id, controls in self.graph_branch_controls.items():
+            if person_id not in self.graph_positions:
+                continue
+            center_x, center_y = self.graph_positions[person_id]
+            left = center_x - card_width / 2
+            right = center_x + card_width / 2
+            bottom = center_y + card_height / 2
+            anchors = {
+                "ancestors": (left, center_y),
+                "descendants": (right, center_y),
+                "siblings": (center_x, bottom),
+            }
+            for direction, (action, _count) in controls.items():
+                if direction not in anchors:
+                    continue
+                bx, by = anchors[direction]
+                btn_tags = ("branch-toggle", f"branch:{direction}:{person_id}")
+                canvas.create_oval(
+                    bx - btn_radius,
+                    by - btn_radius,
+                    bx + btn_radius,
+                    by + btn_radius,
+                    fill=btn_fill,
+                    outline=btn_outline,
+                    width=max(1, round(1.8 * scale)),
+                    tags=btn_tags,
+                )
+                canvas.create_text(
+                    bx,
+                    by,
+                    text="+" if action == "expand" else "−",
+                    fill=btn_fg,
+                    font=btn_font,
+                    tags=btn_tags,
+                )
         canvas.configure(scrollregion=(0, 0, width, height))
         self.graph_hint.configure(
             text=f"{len(people)} z {all_people_count} osob · dvojklik: upravit · tažení: posun · Ctrl+kolečko: zoom"
@@ -1897,6 +1998,79 @@ class GenealogyApp(ctk.CTk):
             self.graph_canvas.scan_dragto(event.x, event.y, gain=1)
         return "break"
 
+    def _graph_branch_at(
+        self, x: float, y: float, radius: float = 3.0
+    ) -> tuple[str, str] | None:
+        for item in reversed(
+            self.graph_canvas.find_overlapping(
+                x - radius, y - radius, x + radius, y + radius
+            )
+        ):
+            raw = _extract_tag_value(self.graph_canvas.gettags(item), "branch:")
+            if raw is not None and ":" in raw:
+                direction, person_id = raw.split(":", 1)
+                return direction, person_id
+        return None
+
+    def _toggle_graph_branch(self, direction: str, person_id: str) -> None:
+        control = self.graph_branch_controls.get(person_id, {}).get(direction)
+        if control is None:
+            return
+        action, _count = control
+        if direction == "ancestors":
+            if action == "collapse":
+                self.collapsed_ancestors.add(person_id)
+                self.expanded_ancestors.discard(person_id)
+            else:
+                self.collapsed_ancestors.discard(person_id)
+                self.expanded_ancestors.add(person_id)
+        elif direction == "descendants":
+            if action == "collapse":
+                self.collapsed_descendants.add(person_id)
+                self.expanded_descendants.discard(person_id)
+            else:
+                self.collapsed_descendants.discard(person_id)
+                self.expanded_descendants.add(person_id)
+        elif direction == "siblings":
+            if action == "collapse":
+                self.collapsed_siblings.add(person_id)
+                self.expanded_siblings.discard(person_id)
+            else:
+                self.collapsed_siblings.discard(person_id)
+                self.expanded_siblings.add(person_id)
+
+        # Keep the clicked card anchored at the same screen offset after reflow.
+        canvas = self.graph_canvas
+        anchor_offset: tuple[float, float] | None = None
+        if person_id in self.graph_positions:
+            region = canvas.cget("scrollregion")
+            if region:
+                _, _, old_w, old_h = (
+                    float(value) for value in canvas.tk.splitlist(region)
+                )
+                old_px, old_py = self.graph_positions[person_id]
+                anchor_offset = (
+                    old_px - canvas.xview()[0] * old_w,
+                    old_py - canvas.yview()[0] * old_h,
+                )
+
+        def keep_card_in_place() -> None:
+            if anchor_offset is None or person_id not in self.graph_positions:
+                return
+            region = canvas.cget("scrollregion")
+            if not region:
+                return
+            _, _, new_w, new_h = (
+                float(value) for value in canvas.tk.splitlist(region)
+            )
+            new_px, new_py = self.graph_positions[person_id]
+            target_x = max(0.0, new_px - anchor_offset[0])
+            target_y = max(0.0, new_py - anchor_offset[1])
+            canvas.xview_moveto(min(1.0, target_x / max(1.0, new_w)))
+            canvas.yview_moveto(min(1.0, target_y / max(1.0, new_h)))
+
+        self._draw_graph(preserve_view=True, on_drawn=keep_card_in_place)
+
     def _graph_person_at(self, x: float, y: float) -> str | None:
         for item in reversed(self.graph_canvas.find_overlapping(x, y, x, y)):
             person_id = _extract_tag_value(self.graph_canvas.gettags(item), "person:")
@@ -1927,6 +2101,11 @@ class GenealogyApp(ctk.CTk):
         if not was_dragged:
             x = self.graph_canvas.canvasx(event.x)
             y = self.graph_canvas.canvasy(event.y)
+            branch = self._graph_branch_at(x, y)
+            if branch is not None:
+                self._hide_graph_tooltip()
+                self._toggle_graph_branch(*branch)
+                return "break"
             family_id = self._graph_family_at(x, y)
             if family_id is not None:
                 self._hide_graph_tooltip()
@@ -1936,6 +2115,8 @@ class GenealogyApp(ctk.CTk):
     def _on_graph_double_click(self, event: tk.Event) -> str:
         x = self.graph_canvas.canvasx(event.x)
         y = self.graph_canvas.canvasy(event.y)
+        if self._graph_branch_at(x, y) is not None:
+            return "break"
         person_id = self._graph_person_at(x, y)
         if person_id is not None:
             self._select_person_from_graph(person_id)
@@ -1951,16 +2132,31 @@ class GenealogyApp(ctk.CTk):
             return
         x = self.graph_canvas.canvasx(event.x)
         y = self.graph_canvas.canvasy(event.y)
-        person_id = self._graph_person_at(x, y)
-        family_id = None if person_id is not None else self._graph_family_at(x, y)
-        self.graph_canvas.configure(cursor="hand2" if family_id is not None else "")
+        branch = self._graph_branch_at(x, y)
+        person_id = None if branch is not None else self._graph_person_at(x, y)
+        family_id = (
+            None
+            if (branch is not None or person_id is not None)
+            else self._graph_family_at(x, y)
+        )
+        clickable = branch is not None or family_id is not None
+        self.graph_canvas.configure(cursor="hand2" if clickable else "")
         self.hover_pointer = (event.x_root, event.y_root)
-        if person_id == self.hover_person_id and family_id == self.hover_family_id:
+        if (
+            branch == self.hover_branch_control
+            and person_id == self.hover_person_id
+            and family_id == self.hover_family_id
+        ):
             return
         self._hide_graph_tooltip()
+        self.hover_branch_control = branch
         self.hover_person_id = person_id
         self.hover_family_id = family_id
-        if person_id:
+        if branch is not None:
+            self.hover_job = self.after(
+                220, lambda target=branch: self._show_branch_tooltip(*target)
+            )
+        elif person_id:
             self.hover_job = self.after(
                 300, lambda selected_id=person_id: self._show_graph_tooltip(selected_id)
             )
@@ -1972,6 +2168,54 @@ class GenealogyApp(ctk.CTk):
     def _on_graph_leave(self, _event: tk.Event) -> None:
         self.graph_canvas.configure(cursor="")
         self._hide_graph_tooltip()
+
+    def _show_branch_tooltip(self, direction: str, person_id: str) -> None:
+        if self.hover_branch_control != (direction, person_id):
+            return
+        control = self.graph_branch_controls.get(person_id, {}).get(direction)
+        if control is None:
+            return
+        self.hover_job = None
+        action, count = control
+        labels = {
+            ("ancestors", "collapse"): (
+                "Sbalit větev předků",
+                f"Skryje předky této osoby ({count}).",
+            ),
+            ("ancestors", "expand"): (
+                "Rozbalit větev předků",
+                f"Zobrazí rodiče této osoby (skryto předků: {count}).",
+            ),
+            ("descendants", "collapse"): (
+                "Sbalit větev potomků",
+                f"Skryje potomky v této větvi ({count}).",
+            ),
+            ("descendants", "expand"): (
+                "Rozbalit větev potomků",
+                f"Zobrazí potomky v této větvi (skryto: {count}).",
+            ),
+            ("siblings", "collapse"): (
+                "Sbalit sourozence",
+                f"Skryje sourozence této osoby ({count}).",
+            ),
+            ("siblings", "expand"): (
+                "Rozbalit sourozence",
+                f"Zobrazí sourozence této osoby ({count}).",
+            ),
+        }
+        heading, detail = labels.get((direction, action), ("Větev", ""))
+        self.graph_tooltip_heading.configure(text=heading)
+        self.graph_tooltip_details.configure(text=detail)
+        self.graph_tooltip.update_idletasks()
+        width = self.graph_tooltip.winfo_width()
+        height = self.graph_tooltip.winfo_height()
+        screen_width = self.winfo_screenwidth()
+        screen_height = self.winfo_screenheight()
+        pos_x = min(self.hover_pointer[0] + 16, screen_width - width - 8)
+        pos_y = min(self.hover_pointer[1] + 16, screen_height - height - 8)
+        self.graph_tooltip.geometry(f"+{max(0, pos_x)}+{max(0, pos_y)}")
+        self.graph_tooltip.deiconify()
+        self.graph_tooltip.lift()
 
     def _show_family_tooltip(self, family_id: str) -> None:
         if family_id != self.hover_family_id or self.store is None:
@@ -2072,6 +2316,7 @@ class GenealogyApp(ctk.CTk):
             self.hover_job = None
         self.hover_person_id = None
         self.hover_family_id = None
+        self.hover_branch_control = None
         if (
             hasattr(self, "graph_tooltip")
             and self.graph_tooltip.winfo_exists()
@@ -2245,12 +2490,16 @@ class GenealogyApp(ctk.CTk):
         if person_id in self.graph_positions:
             self._center_graph_on(person_id)
             return
-        # Hidden by the generation/sibling filter: widen it so the person appears.
+        # Hidden by a branch collapse or generation/sibling filter: widen so the person appears.
+        self._reset_branch_overrides()
         self.graph_depth = None
         if not self.graph_show_siblings:
             self.graph_show_siblings = True
             self.siblings_button.configure(text="Skrýt sourozence")
-        self.depth_menu.set("Vše")
+        if not self.graph_show_side_branches:
+            self.graph_show_side_branches = True
+            self.side_branches_button.configure(text="Skrýt boční větve")
+        self.depth_menu.set("Úroveň: Vše")
         self._draw_graph(on_drawn=lambda: self._center_graph_on(person_id))
 
     def _cancel_person_autosave(self) -> None:
@@ -2480,7 +2729,7 @@ class GenealogyApp(ctk.CTk):
         self.person_photos_container = ctk.CTkScrollableFrame(
             photos_section,
             orientation="horizontal",
-            height=182,
+            height=212,
         )
         self.person_photos_container.grid(row=1, column=0, sticky="ew")
         self._refresh_person_photos(person["id"])
@@ -2628,12 +2877,38 @@ class GenealogyApp(ctk.CTk):
                 command=lambda photo_id=photo_info["id"], pid=person_id: self._edit_person_photo(
                     photo_id, pid
                 ),
-            ).grid(row=2, column=0, padx=5, pady=(0, 5), sticky="ew")
+            ).grid(row=2, column=0, padx=5, pady=(0, 4), sticky="ew")
+            ctk.CTkButton(
+                card,
+                text="Odebrat",
+                height=25,
+                fg_color="#a64242",
+                hover_color="#873737",
+                command=lambda photo_id=photo_info["id"], pid=person_id: self._remove_person_photo(
+                    photo_id, pid
+                ),
+            ).grid(row=3, column=0, padx=5, pady=(0, 5), sticky="ew")
+
+    def _remove_person_photo(self, photo_id: str, person_id: str) -> None:
+        if self.store is None:
+            return
+        if not messagebox.askyesno(
+            "Odebrat fotografii",
+            "Odebrat tuto fotografii od osoby? Samotná fotografie zůstane uložená v galerii rodokmenu.",
+            parent=self,
+        ):
+            return
+        self.store.remove_photo_person(photo_id, person_id)
+        self._refresh_person_photos_if_selected(person_id)
+        self._draw_graph(preserve_view=True)
 
     def _edit_person_photo(self, photo_id: str, person_id: str) -> None:
         self._open_photo_editor(
             photo_id,
-            on_change=lambda: self._refresh_person_photos_if_selected(person_id),
+            on_change=lambda: (
+                self._refresh_person_photos_if_selected(person_id),
+                self._draw_graph(preserve_view=True),
+            ),
             person_id=person_id,
         )
 
@@ -3668,6 +3943,8 @@ class GenealogyApp(ctk.CTk):
             self._set_root(self.selected_id)
 
     def _set_root(self, person_id: str) -> None:
+        self._flush_person_autosave()
+        self._reset_branch_overrides()
         self.store.set_root(person_id)
         self._refresh_people()
         self._render_person()
@@ -3689,6 +3966,7 @@ class GenealogyApp(ctk.CTk):
             return
         self.store.delete_person(person_id)
         self.selected_id = None
+        self._reset_branch_overrides()
         self._sync_parent_choices()
         self._refresh_people()
         self._select_initial_person()
@@ -4574,6 +4852,7 @@ class GenealogyApp(ctk.CTk):
         self.title_entry.insert(0, self.store.title)
         self._update_window_title()
         self.selected_id = None
+        self._reset_branch_overrides()
         self._sync_parent_choices()
         self._refresh_people()
         self._select_initial_person()

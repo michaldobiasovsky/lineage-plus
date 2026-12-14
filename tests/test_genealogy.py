@@ -11,6 +11,7 @@ from PIL import Image
 from genealogy import (
     GenealogyStore,
     build_graph_layout,
+    compute_branch_controls,
     select_visible_graph_people,
     format_life_date,
     resolve_graph_genders,
@@ -170,6 +171,136 @@ class GraphLayoutTests(unittest.TestCase):
             depth_one_branches,
             {"root", "mom", "aunt", "uncle_in_law", "cousin", "cousin_kid"},
         )
+
+    def test_per_branch_collapse_and_expand_controls(self):
+        people = [
+            {"id": name}
+            for name in (
+                "root",
+                "father",
+                "mother",
+                "pgf",
+                "pgm",
+                "pggf",
+                "mgf",
+                "aunt",
+                "uncle",
+                "cousin",
+                "kid",
+                "grandkid",
+            )
+        ]
+        families = [
+            {
+                "partner1Id": "father",
+                "partner2Id": "mother",
+                "children": [{"childId": "root"}],
+            },
+            {
+                "partner1Id": "pgf",
+                "partner2Id": "pgm",
+                "children": [{"childId": "father"}],
+            },
+            {"partner1Id": "pggf", "children": [{"childId": "pgf"}]},
+            {"partner1Id": "mgf", "children": [{"childId": "mother"}]},
+            {
+                "partner1Id": None,
+                "partner2Id": None,
+                "kind": "sibling_group",
+                "children": [{"childId": "mother"}, {"childId": "aunt"}],
+            },
+            {
+                "partner1Id": "aunt",
+                "partner2Id": "uncle",
+                "children": [{"childId": "cousin"}],
+            },
+            {"partner1Id": "root", "children": [{"childId": "kid"}]},
+            {"partner1Id": "kid", "children": [{"childId": "grandkid"}]},
+        ]
+        layout = build_graph_layout(people, "root", families)
+
+        # Collapsing father's ancestors hides only paternal grandparents/great-grandparents.
+        collapsed_pat = select_visible_graph_people(
+            people,
+            families,
+            "root",
+            layout,
+            None,
+            False,
+            False,
+            collapsed_ancestors={"father"},
+        )
+        self.assertEqual(
+            collapsed_pat, {"root", "father", "mother", "mgf", "kid", "grandkid"}
+        )
+        controls = compute_branch_controls(people, families, "root", collapsed_pat)
+        self.assertEqual(controls["father"]["ancestors"], ("expand", 3))
+        self.assertEqual(controls["mother"]["ancestors"], ("collapse", 1))
+        self.assertEqual(controls["root"]["descendants"], ("collapse", 2))
+
+        # Expanding only father's branch past max_depth=1 opens pgf/pgm, leaving mgf hidden.
+        step_expanded = select_visible_graph_people(
+            people,
+            families,
+            "root",
+            layout,
+            1,
+            False,
+            False,
+            expanded_ancestors={"father"},
+        )
+        self.assertEqual(
+            step_expanded, {"root", "father", "mother", "pgf", "pgm", "kid", "grandkid"}
+        )
+        step_controls = compute_branch_controls(people, families, "root", step_expanded)
+        self.assertEqual(step_controls["pgf"]["ancestors"], ("expand", 1))
+        self.assertEqual(step_controls["mother"]["ancestors"], ("expand", 1))
+
+        # Expanding mother's sibling reveals aunt; expanding aunt's descendants reveals cousin+uncle.
+        with_aunt = select_visible_graph_people(
+            people,
+            families,
+            "root",
+            layout,
+            1,
+            False,
+            False,
+            expanded_siblings={"mother"},
+        )
+        self.assertIn("aunt", with_aunt)
+        self.assertNotIn("cousin", with_aunt)
+        aunt_controls = compute_branch_controls(people, families, "root", with_aunt)
+        self.assertEqual(aunt_controls["aunt"]["descendants"], ("expand", 1))
+
+        with_cousin = select_visible_graph_people(
+            people,
+            families,
+            "root",
+            layout,
+            1,
+            False,
+            False,
+            expanded_siblings={"mother"},
+            expanded_descendants={"aunt"},
+        )
+        self.assertIn("cousin", with_cousin)
+        self.assertIn("uncle", with_cousin)
+
+        # Collapsing root's descendants hides kid and grandkid.
+        collapsed_desc = select_visible_graph_people(
+            people,
+            families,
+            "root",
+            layout,
+            1,
+            False,
+            False,
+            collapsed_descendants={"root"},
+        )
+        self.assertNotIn("kid", collapsed_desc)
+        self.assertNotIn("grandkid", collapsed_desc)
+        desc_controls = compute_branch_controls(people, families, "root", collapsed_desc)
+        self.assertEqual(desc_controls["root"]["descendants"], ("expand", 2))
 
     def test_card_initials_and_maiden_name(self):
         self.assertEqual(person_initials({"firstName": "ž. Anna", "lastName": "novák"}), "ŽN")

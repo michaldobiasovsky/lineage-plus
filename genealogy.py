@@ -295,22 +295,17 @@ def _spread_rows(
     return rows
 
 
-def select_visible_graph_people(
+def _build_graph_relations(
     people: list[dict[str, Any]],
     families: list[dict[str, Any]],
-    root_id: str | None,
-    layout: dict[str, tuple[int, float]],
-    max_depth: int | None = None,
-    show_siblings: bool = True,
-    show_side_branches: bool = False,
-) -> set[str]:
-    """Pick the root's ancestors, descendants and partners; optionally their
-    siblings or full collateral side branches; and cut ancestors older than
-    ``max_depth`` generations."""
+) -> tuple[
+    set[str],
+    dict[str, set[str]],
+    dict[str, set[str]],
+    dict[str, set[str]],
+    dict[str, set[str]],
+]:
     everyone = {person["id"] for person in people}
-    if root_id not in everyone:
-        return everyone
-
     parents_of: dict[str, set[str]] = defaultdict(set)
     children_of: dict[str, set[str]] = defaultdict(set)
     partners_of: dict[str, set[str]] = defaultdict(set)
@@ -332,43 +327,234 @@ def select_visible_graph_people(
         for child_id in children:
             parents_of[child_id] |= partners
             siblings_of[child_id] |= children - {child_id}
+    return everyone, parents_of, children_of, partners_of, siblings_of
 
-    def reach(start: str, links: dict[str, set[str]]) -> set[str]:
-        seen = {start}
-        queue = deque([start])
-        while queue:
-            for other_id in links.get(queue.popleft(), ()):
-                if other_id not in seen:
-                    seen.add(other_id)
-                    queue.append(other_id)
-        return seen
+
+def _reach_nodes(start: str, links: dict[str, set[str]]) -> set[str]:
+    seen = {start}
+    queue = deque([start])
+    while queue:
+        for other_id in links.get(queue.popleft(), ()):
+            if other_id not in seen:
+                seen.add(other_id)
+                queue.append(other_id)
+    return seen
+
+
+def select_visible_graph_people(
+    people: list[dict[str, Any]],
+    families: list[dict[str, Any]],
+    root_id: str | None,
+    layout: dict[str, tuple[int, float]],
+    max_depth: int | None = None,
+    show_siblings: bool = True,
+    show_side_branches: bool = False,
+    *,
+    collapsed_ancestors: set[str] | None = None,
+    expanded_ancestors: set[str] | None = None,
+    collapsed_descendants: set[str] | None = None,
+    expanded_descendants: set[str] | None = None,
+    collapsed_siblings: set[str] | None = None,
+    expanded_siblings: set[str] | None = None,
+) -> set[str]:
+    """Pick visible people using global filters plus per-branch +/- overrides."""
+    everyone, parents_of, children_of, partners_of, siblings_of = (
+        _build_graph_relations(people, families)
+    )
+    if root_id not in everyone:
+        return everyone
+
+    c_anc = collapsed_ancestors or set()
+    e_anc = expanded_ancestors or set()
+    c_desc = collapsed_descendants or set()
+    e_desc = expanded_descendants or set()
+    c_sib = collapsed_siblings or set()
+    e_sib = expanded_siblings or set()
 
     def within_depth(person_id: str) -> bool:
         return max_depth is None or layout.get(person_id, (0, 0))[0] <= max_depth
 
-    visible = reach(root_id, parents_of) | reach(root_id, children_of)
+    # 1. Direct ancestors from root (respecting collapsed/expanded per-branch overrides).
+    core_ancestors = {root_id}
+    anc_queue = deque([root_id])
+    while anc_queue:
+        current = anc_queue.popleft()
+        if current in c_anc:
+            continue
+        force_parents = current in e_anc
+        for parent_id in parents_of.get(current, ()):
+            if parent_id in core_ancestors:
+                continue
+            if force_parents or within_depth(parent_id):
+                core_ancestors.add(parent_id)
+                anc_queue.append(parent_id)
+
+    # 2. Direct descendants from root (respecting collapsed_descendants).
+    core_descendants = {root_id}
+    desc_queue = deque([root_id])
+    while desc_queue:
+        current = desc_queue.popleft()
+        if current in c_desc:
+            continue
+        for child_id in children_of.get(current, ()):
+            if child_id in core_descendants:
+                continue
+            if within_depth(child_id) or current in e_desc:
+                core_descendants.add(child_id)
+                desc_queue.append(child_id)
+
+    visible = core_ancestors | core_descendants
     for person_id in list(visible):
-        visible |= partners_of.get(person_id, set())
-    if show_side_branches:
-        queue = deque(person_id for person_id in visible if within_depth(person_id))
-        while queue:
-            current = queue.popleft()
-            neighbors = (
-                siblings_of.get(current, set())
-                | children_of.get(current, set())
-                | partners_of.get(current, set())
-            )
-            for other_id in neighbors:
-                if other_id not in visible and within_depth(other_id):
-                    visible.add(other_id)
-                    queue.append(other_id)
-    elif show_siblings:
+        for partner_id in partners_of.get(person_id, ()):
+            if within_depth(partner_id) or person_id in e_anc or person_id in e_desc:
+                visible.add(partner_id)
+
+    def blocked_by_parent_collapse(child_id: str) -> bool:
+        if child_id in core_ancestors:
+            return False
+        visible_parents = parents_of.get(child_id, set()) & visible
+        return any(parent_id in c_desc for parent_id in visible_parents)
+
+    # 3. Direct siblings when show_siblings is enabled (without pulling in their partners/children).
+    if show_siblings and not show_side_branches:
         for person_id in list(visible):
-            if within_depth(person_id):
-                visible |= siblings_of.get(person_id, set())
-    if max_depth is not None:
-        visible = {person_id for person_id in visible if within_depth(person_id)}
+            if person_id in c_sib or not within_depth(person_id):
+                continue
+            for sibling_id in siblings_of.get(person_id, ()):
+                if (
+                    sibling_id not in visible
+                    and within_depth(sibling_id)
+                    and not blocked_by_parent_collapse(sibling_id)
+                ):
+                    visible.add(sibling_id)
+
+    # 4. Expand per-node +/- overrides and (when enabled) full collateral side branches.
+    queue = deque(visible)
+    while queue:
+        current = queue.popleft()
+
+        if current in e_anc and current not in c_anc:
+            for parent_id in parents_of.get(current, ()):
+                if parent_id not in visible:
+                    visible.add(parent_id)
+                    queue.append(parent_id)
+                for partner_id in partners_of.get(parent_id, ()):
+                    if partner_id not in visible:
+                        visible.add(partner_id)
+                        queue.append(partner_id)
+
+        if current not in c_sib and (
+            current in e_sib or (show_side_branches and within_depth(current))
+        ):
+            for sibling_id in siblings_of.get(current, ()):
+                if sibling_id in visible or blocked_by_parent_collapse(sibling_id):
+                    continue
+                if current in e_sib or within_depth(sibling_id):
+                    visible.add(sibling_id)
+                    queue.append(sibling_id)
+
+        if current not in c_desc and (
+            current in e_desc or (show_side_branches and within_depth(current))
+        ):
+            for child_id in children_of.get(current, ()):
+                if blocked_by_parent_collapse(child_id):
+                    continue
+                if child_id not in visible and (
+                    current in e_desc or within_depth(child_id)
+                ):
+                    visible.add(child_id)
+                    queue.append(child_id)
+                if child_id in visible:
+                    for co_parent in parents_of.get(child_id, ()):
+                        if co_parent not in visible and (
+                            current in e_desc or within_depth(co_parent)
+                        ):
+                            visible.add(co_parent)
+                            queue.append(co_parent)
+
+        if show_side_branches and within_depth(current):
+            for partner_id in partners_of.get(current, ()):
+                if partner_id not in visible and within_depth(partner_id):
+                    visible.add(partner_id)
+                    queue.append(partner_id)
+
     return visible
+
+
+def compute_branch_controls(
+    people: list[dict[str, Any]],
+    families: list[dict[str, Any]],
+    root_id: str | None,
+    visible_ids: set[str],
+) -> dict[str, dict[str, tuple[str, int]]]:
+    """Return per-card +/- branch toggle controls: {person_id: {direction: (action, count)}}.
+
+    Directions:
+    - ``"ancestors"`` (left edge): expand/collapse parents and older ancestors.
+    - ``"descendants"`` (right edge): expand/collapse off-spine children/descendants.
+    - ``"siblings"`` (bottom edge): expand/collapse parentless or detached siblings.
+    """
+    everyone, parents_of, children_of, _partners_of, siblings_of = (
+        _build_graph_relations(people, families)
+    )
+    if root_id not in everyone:
+        return {}
+
+    spine_ancestors = _reach_nodes(root_id, parents_of)
+    controls: dict[str, dict[str, tuple[str, int]]] = {}
+
+    for person_id in visible_ids:
+        if person_id not in everyone:
+            continue
+        card_controls: dict[str, tuple[str, int]] = {}
+
+        # Left control: ancestors (parents).
+        parents = parents_of.get(person_id, set())
+        if parents:
+            hidden_parents = parents - visible_ids
+            if hidden_parents:
+                all_anc = _reach_nodes(person_id, parents_of) - {person_id}
+                hidden_count = len(all_anc - visible_ids)
+                card_controls["ancestors"] = ("expand", max(1, hidden_count))
+            elif person_id in spine_ancestors:
+                all_anc = _reach_nodes(person_id, parents_of) - {person_id}
+                visible_count = len(all_anc & visible_ids)
+                card_controls["ancestors"] = ("collapse", max(1, visible_count))
+
+        # Right control: off-spine children/descendants.
+        off_spine_children = children_of.get(person_id, set()) - spine_ancestors
+        if off_spine_children:
+            hidden_children = off_spine_children - visible_ids
+            if hidden_children:
+                all_desc: set[str] = set()
+                for child_id in hidden_children:
+                    all_desc |= _reach_nodes(child_id, children_of)
+                hidden_count = len((all_desc - spine_ancestors) - visible_ids)
+                card_controls["descendants"] = ("expand", max(1, hidden_count))
+            else:
+                all_desc = set()
+                for child_id in off_spine_children:
+                    all_desc |= _reach_nodes(child_id, children_of)
+                visible_count = len((all_desc - spine_ancestors) & visible_ids)
+                card_controls["descendants"] = ("collapse", max(1, visible_count))
+
+        # Bottom control: siblings without a visible parent managing them.
+        visible_parents = parents_of.get(person_id, set()) & visible_ids
+        if not visible_parents:
+            off_spine_siblings = siblings_of.get(person_id, set()) - spine_ancestors
+            if off_spine_siblings:
+                hidden_siblings = off_spine_siblings - visible_ids
+                if hidden_siblings:
+                    card_controls["siblings"] = ("expand", len(hidden_siblings))
+                elif person_id in spine_ancestors:
+                    card_controls["siblings"] = (
+                        "collapse",
+                        len(off_spine_siblings & visible_ids),
+                    )
+
+        if card_controls:
+            controls[person_id] = card_controls
+    return controls
 
 
 def resolve_graph_genders(
