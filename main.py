@@ -14,6 +14,7 @@ import threading
 import tkinter as tk
 from tkinter import filedialog, messagebox
 from typing import Any
+import webbrowser
 
 import customtkinter as ctk
 
@@ -26,10 +27,14 @@ from file_support import (
     ensure_rodokmen_extension,
     is_windows_file_association_registered,
     load_appearance_mode,
+    load_auto_check_updates,
+    load_skipped_update_version,
     record_recent_file,
     register_windows_file_association,
     resolve_startup_file,
     save_appearance_mode,
+    save_auto_check_updates,
+    save_skipped_update_version,
     supports_windows_file_association,
     unregister_windows_file_association,
 )
@@ -45,6 +50,15 @@ from genealogy import (
 from graph_routing import CARD_WIDTH, graph_routing_dimensions, route_family_connectors
 from graph_cards import AvatarCache, maiden_name_line, person_initials
 from pdf_export import export_graph_pdf
+from updater import (
+    ReleaseInfo,
+    can_self_update,
+    check_for_update,
+    cleanup_stale_update_files,
+    download_update,
+    launch_windows_self_update,
+)
+from version import APP_VERSION
 
 
 APP_TITLE = "Rodokmen+"
@@ -369,6 +383,9 @@ class GenealogyApp(ctk.CTk):
         self.workspace_built = False
         self.file_path_label: ctk.CTkLabel | None = None
         self.settings_window: ctk.CTkToplevel | None = None
+        self.update_window: ctk.CTkToplevel | None = None
+        self._update_check_job: str | None = None
+        self._checking_updates = False
         self.lineage_window: ctk.CTkToplevel | None = None
         self.photo_manager_window: ctk.CTkToplevel | None = None
         self.person_photo_picker_window: ctk.CTkToplevel | None = None
@@ -456,6 +473,12 @@ class GenealogyApp(ctk.CTk):
                 self._show_welcome_screen()
         else:
             self._show_welcome_screen()
+
+        cleanup_stale_update_files()
+        if load_auto_check_updates():
+            self._update_check_job = self.after(
+                1800, lambda: self._start_update_check(manual=False)
+            )
 
     def _dialog_initial_dir(self) -> Path:
         if self.store is not None:
@@ -601,8 +624,13 @@ class GenealogyApp(ctk.CTk):
 
     def _close_auxiliary_windows(self) -> None:
         tooltip = getattr(self, "graph_tooltip", None)
+        update_win = getattr(self, "update_window", None)
         for child in list(self.winfo_children()):
-            if isinstance(child, (tk.Toplevel, ctk.CTkToplevel)) and child is not tooltip:
+            if (
+                isinstance(child, (tk.Toplevel, ctk.CTkToplevel))
+                and child is not tooltip
+                and child is not update_win
+            ):
                 try:
                     child.destroy()
                 except tk.TclError:
@@ -4174,6 +4202,300 @@ class GenealogyApp(ctk.CTk):
             lineage_section, text="Spravovat rodové linie…", command=self._open_lineage_manager
         ).grid(row=2, column=0, padx=14, pady=(0, 12), sticky="ew")
 
+        update_section = ctk.CTkFrame(content)
+        update_section.grid(row=5, column=0, padx=6, pady=6, sticky="ew")
+        update_section.grid_columnconfigure(0, weight=1)
+        ctk.CTkLabel(
+            update_section, text="Aktualizace", font=ctk.CTkFont(size=17, weight="bold")
+        ).grid(row=0, column=0, padx=14, pady=(12, 4), sticky="w")
+        ctk.CTkLabel(
+            update_section,
+            text=f"Aktuální verze aplikace: {APP_VERSION}",
+            text_color="gray",
+            anchor="w",
+        ).grid(row=1, column=0, padx=14, pady=(0, 6), sticky="ew")
+        auto_check_var = ctk.BooleanVar(value=load_auto_check_updates())
+        ctk.CTkCheckBox(
+            update_section,
+            text="Automaticky kontrolovat aktualizace při spuštění",
+            variable=auto_check_var,
+            command=lambda: save_auto_check_updates(auto_check_var.get()),
+        ).grid(row=2, column=0, padx=14, pady=(0, 10), sticky="w")
+        check_updates_btn = ctk.CTkButton(
+            update_section,
+            text="Zkontrolovat aktualizace",
+            command=lambda: self._start_update_check(
+                manual=True, parent=window, trigger_button=check_updates_btn
+            ),
+        )
+        check_updates_btn.grid(row=3, column=0, padx=14, pady=(0, 12), sticky="ew")
+
+    def _start_update_check(
+        self,
+        *,
+        manual: bool,
+        parent: tk.Misc | None = None,
+        trigger_button: ctk.CTkButton | None = None,
+    ) -> None:
+        self._update_check_job = None
+        if self._checking_updates:
+            return
+        self._checking_updates = True
+        if trigger_button is not None and trigger_button.winfo_exists():
+            trigger_button.configure(state="disabled", text="Kontroluji aktualizace…")
+
+        outcome: dict[str, Any] = {}
+
+        def worker() -> None:
+            try:
+                outcome["release"] = check_for_update(APP_VERSION)
+            except Exception as error:
+                outcome["error"] = error
+
+        thread = threading.Thread(target=worker, daemon=True)
+        thread.start()
+
+        def poll() -> None:
+            if not self.winfo_exists():
+                return
+            if thread.is_alive():
+                self.after(60, poll)
+                return
+            self._checking_updates = False
+            if trigger_button is not None and trigger_button.winfo_exists():
+                trigger_button.configure(state="normal", text="Zkontrolovat aktualizace")
+            owner = parent if (parent is not None and parent.winfo_exists()) else self
+            if "error" in outcome:
+                if manual:
+                    messagebox.showerror(
+                        "Kontrola aktualizací", str(outcome["error"]), parent=owner
+                    )
+                return
+            release: ReleaseInfo | None = outcome.get("release")
+            if release is None:
+                if manual:
+                    messagebox.showinfo(
+                        "Aktualizace",
+                        f"Používáte nejnovější verzi aplikace ({APP_VERSION}).",
+                        parent=owner,
+                    )
+                return
+            if not manual and release.version == load_skipped_update_version():
+                return
+            self._show_update_dialog(release, parent=owner)
+
+        self.after(60, poll)
+
+    def _show_update_dialog(
+        self, release: ReleaseInfo, parent: tk.Misc | None = None
+    ) -> None:
+        if self.update_window is not None and self.update_window.winfo_exists():
+            self.update_window.focus()
+            return
+        owner = parent if (parent is not None and parent.winfo_exists()) else self
+        window = ctk.CTkToplevel(owner)
+        self.update_window = window
+        window.title(f"Dostupná aktualizace — {release.version}")
+        window.geometry("540x430")
+        window.minsize(460, 360)
+        window.transient(owner)
+        window.grid_columnconfigure(0, weight=1)
+        window.grid_rowconfigure(2, weight=1)
+
+        ctk.CTkLabel(
+            window,
+            text=f"Je dostupná nová verze {APP_TITLE}",
+            font=ctk.CTkFont(size=20, weight="bold"),
+            anchor="w",
+        ).grid(row=0, column=0, padx=20, pady=(18, 4), sticky="ew")
+        size_mb = (
+            f" · {release.asset_size / (1024 * 1024):.1f} MB"
+            if release.asset_size > 0
+            else ""
+        )
+        ctk.CTkLabel(
+            window,
+            text=f"Aktuální verze: {APP_VERSION}  →  Nová verze: {release.version}{size_mb}",
+            text_color="gray",
+            anchor="w",
+        ).grid(row=1, column=0, padx=20, pady=(0, 10), sticky="ew")
+
+        notes_box = ctk.CTkTextbox(window)
+        notes_box.grid(row=2, column=0, padx=20, pady=(0, 10), sticky="nsew")
+        notes_box.insert(
+            "1.0",
+            release.notes
+            or "Podrobnosti o změnách najdete na stránce vydání na GitHubu.",
+        )
+        notes_box.configure(state="disabled")
+
+        progress_frame = ctk.CTkFrame(window, fg_color="transparent")
+        progress_frame.grid(row=3, column=0, padx=20, pady=(0, 8), sticky="ew")
+        progress_frame.grid_columnconfigure(0, weight=1)
+        progress_label = ctk.CTkLabel(progress_frame, text="", text_color="gray", anchor="w")
+        progress_label.grid(row=0, column=0, sticky="ew")
+        progress_bar = ctk.CTkProgressBar(progress_frame)
+        progress_bar.set(0)
+        progress_bar.grid(row=1, column=0, pady=(4, 0), sticky="ew")
+        progress_frame.grid_remove()
+
+        actions = ctk.CTkFrame(window, fg_color="transparent")
+        actions.grid(row=4, column=0, padx=20, pady=(4, 18), sticky="ew")
+        actions.grid_columnconfigure(1, weight=1)
+
+        cancelled = {"flag": False}
+        downloading = {"active": False}
+
+        def close_dialog() -> None:
+            cancelled["flag"] = True
+            if window.winfo_exists():
+                window.destroy()
+
+        def skip_version() -> None:
+            save_skipped_update_version(release.version)
+            close_dialog()
+
+        def open_release_page() -> None:
+            webbrowser.open(release.html_url)
+
+        skip_btn = ctk.CTkButton(
+            actions,
+            text="Přeskočit verzi",
+            width=120,
+            fg_color="transparent",
+            border_width=1,
+            text_color=("gray10", "gray90"),
+            command=skip_version,
+        )
+        skip_btn.grid(row=0, column=0, sticky="w")
+
+        later_btn = ctk.CTkButton(
+            actions,
+            text="Později",
+            width=86,
+            fg_color="transparent",
+            border_width=1,
+            text_color=("gray10", "gray90"),
+            command=close_dialog,
+        )
+        later_btn.grid(row=0, column=2, padx=(0, 8))
+
+        if can_self_update() and release.asset_url:
+            install_btn = ctk.CTkButton(
+                actions, text="Stáhnout a aktualizovat", width=180
+            )
+            install_btn.grid(row=0, column=3)
+
+            def start_download() -> None:
+                if downloading["active"]:
+                    return
+                downloading["active"] = True
+                cancelled["flag"] = False
+                install_btn.configure(state="disabled", text="Stahuji…")
+                skip_btn.configure(state="disabled")
+                later_btn.configure(text="Zrušit")
+                progress_frame.grid()
+                progress_label.configure(text="Stahuji aktualizaci…")
+                progress_bar.set(0)
+
+                current_exe = Path(sys.executable).resolve()
+                staged_path = current_exe.with_name(current_exe.name + ".new")
+                state: dict[str, Any] = {"downloaded": 0, "total": release.asset_size}
+
+                def on_progress(downloaded: int, total: int) -> None:
+                    state["downloaded"] = downloaded
+                    state["total"] = total
+
+                def worker() -> None:
+                    try:
+                        download_update(
+                            release,
+                            staged_path,
+                            on_progress=on_progress,
+                            should_cancel=lambda: cancelled["flag"],
+                        )
+                        state["done"] = True
+                    except Exception as error:
+                        state["error"] = error
+
+                thread = threading.Thread(target=worker, daemon=True)
+                thread.start()
+
+                def poll_download() -> None:
+                    if not window.winfo_exists():
+                        cancelled["flag"] = True
+                        return
+                    downloaded = state["downloaded"]
+                    total = state["total"]
+                    if total > 0:
+                        fraction = min(1.0, downloaded / total)
+                        progress_bar.set(fraction)
+                        progress_label.configure(
+                            text=(
+                                f"Stahuji aktualizaci… "
+                                f"{downloaded / (1024 * 1024):.1f} / {total / (1024 * 1024):.1f} MB "
+                                f"({int(fraction * 100)} %)"
+                            )
+                        )
+                    else:
+                        progress_label.configure(
+                            text=f"Stahuji aktualizaci… {downloaded / (1024 * 1024):.1f} MB"
+                        )
+                    if thread.is_alive():
+                        window.after(80, poll_download)
+                        return
+                    downloading["active"] = False
+                    if "error" in state:
+                        progress_frame.grid_remove()
+                        install_btn.configure(
+                            state="normal", text="Stáhnout a aktualizovat"
+                        )
+                        skip_btn.configure(state="normal")
+                        later_btn.configure(text="Později")
+                        if not cancelled["flag"]:
+                            if messagebox.askyesno(
+                                "Aktualizace se nezdařila",
+                                f"{state['error']}\n\nChcete místo toho otevřít stránku vydání v prohlížeči?",
+                                parent=window,
+                            ):
+                                open_release_page()
+                        return
+
+                    progress_label.configure(
+                        text="Aktualizace stažena. Restartuji aplikaci…"
+                    )
+                    progress_bar.set(1.0)
+                    window.update_idletasks()
+                    self._flush_person_autosave()
+                    self._save_title()
+                    open_file = self.store.path if self.store is not None else None
+                    try:
+                        launch_windows_self_update(
+                            staged_path,
+                            target_exe=current_exe,
+                            reopen_file=open_file,
+                        )
+                    except OSError as error:
+                        messagebox.showerror(
+                            "Nelze spustit aktualizaci", str(error), parent=window
+                        )
+                        return
+                    self._close()
+
+                window.after(80, poll_download)
+
+            install_btn.configure(command=start_download)
+        else:
+            ctk.CTkButton(
+                actions,
+                text="Otevřít vydání na GitHubu",
+                width=190,
+                command=open_release_page,
+            ).grid(row=0, column=3)
+
+        window.protocol("WM_DELETE_WINDOW", close_dialog)
+        window.bind("<Escape>", lambda _event: close_dialog())
+
     def _open_lineage_manager(self) -> None:
         if self.lineage_window and self.lineage_window.winfo_exists():
             self.lineage_window.focus()
@@ -4862,6 +5184,9 @@ class GenealogyApp(ctk.CTk):
     def _close(self) -> None:
         self._flush_person_autosave()
         self._cancel_person_autosave()
+        if self._update_check_job is not None:
+            self.after_cancel(self._update_check_job)
+            self._update_check_job = None
         if self.search_filter_job is not None:
             self.after_cancel(self.search_filter_job)
             self.search_filter_job = None

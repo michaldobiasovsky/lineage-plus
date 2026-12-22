@@ -52,6 +52,12 @@ jobs:
           python build_native.py
           python -c "import graph_routing; assert graph_routing.USING_CPP_ROUTING, 'C++ routing extension failed to load'"
 
+      - name: Stamp release version
+        shell: pwsh
+        run: |
+          $content = (Get-Content version.py -Raw) -replace 'APP_VERSION\s*=\s*"[^"]*"', 'APP_VERSION = "${{ inputs.version }}"'
+          Set-Content -Path version.py -Value $content -NoNewline -Encoding UTF8
+
       - name: Run tests
         run: python -m unittest discover -s tests -v
 
@@ -69,9 +75,13 @@ jobs:
           --add-data "assets/rodokmen_plus.png;assets"
           main.py
 
-      - name: Name release asset
+      - name: Name release asset and compute SHA-256
         shell: pwsh
-        run: Copy-Item dist/RodokmenPlus.exe "dist/RodokmenPlus-${{ inputs.version }}-Windows-x64.exe"
+        run: |
+          $asset = "dist/RodokmenPlus-${{ inputs.version }}-Windows-x64.exe"
+          Copy-Item dist/RodokmenPlus.exe $asset
+          $hash = (Get-FileHash -Path $asset -Algorithm SHA256).Hash.ToLowerInvariant()
+          Set-Content -Path "$asset.sha256" -Value "$hash  RodokmenPlus-${{ inputs.version }}-Windows-x64.exe" -Encoding ASCII
 
       - name: Create tag and release
         shell: pwsh
@@ -81,6 +91,7 @@ jobs:
           $args = @(
             "release", "create", "v${{ inputs.version }}",
             "dist/RodokmenPlus-${{ inputs.version }}-Windows-x64.exe",
+            "dist/RodokmenPlus-${{ inputs.version }}-Windows-x64.exe.sha256",
             "--target", "${{ github.sha }}",
             "--title", "Rodokmen Plus ${{ inputs.version }}",
             "--generate-notes"

@@ -146,6 +146,40 @@ def save_appearance_mode(mode: str, config_path: Path | None = None) -> None:
     _save_config_dict(data, config_path)
 
 
+def load_auto_check_updates(config_path: Path | None = None) -> bool:
+    """Return True if automatic update checks on startup are enabled."""
+    data = _load_config_dict(config_path)
+    value = data.get("auto_check_updates")
+    return value if isinstance(value, bool) else True
+
+
+def save_auto_check_updates(enabled: bool, config_path: Path | None = None) -> None:
+    """Persist whether automatic update checks run on startup."""
+    data = _load_config_dict(config_path)
+    data["auto_check_updates"] = bool(enabled)
+    _save_config_dict(data, config_path)
+
+
+def load_skipped_update_version(config_path: Path | None = None) -> str:
+    """Return the version string the user chose to skip, or empty string."""
+    data = _load_config_dict(config_path)
+    value = data.get("skipped_update_version")
+    return value.strip() if isinstance(value, str) else ""
+
+
+def save_skipped_update_version(
+    version: str, config_path: Path | None = None
+) -> None:
+    """Persist a release version to suppress automatic update prompts for."""
+    data = _load_config_dict(config_path)
+    cleaned = str(version or "").strip()
+    if cleaned:
+        data["skipped_update_version"] = cleaned
+    else:
+        data.pop("skipped_update_version", None)
+    _save_config_dict(data, config_path)
+
+
 def load_recent_files(
     config_path: Path | None = None,
     *,

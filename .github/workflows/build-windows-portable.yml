@@ -36,6 +36,14 @@ jobs:
           python build_native.py
           python -c "import graph_routing; assert graph_routing.USING_CPP_ROUTING, 'C++ routing extension failed to load'"
 
+      - name: Stamp tag version
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        run: |
+          $ver = "${{ github.ref_name }}".TrimStart('v')
+          $content = (Get-Content version.py -Raw) -replace 'APP_VERSION\s*=\s*"[^"]*"', "APP_VERSION = `"$ver`""
+          Set-Content -Path version.py -Value $content -NoNewline -Encoding UTF8
+
       - name: Run tests
         run: python -m unittest discover -s tests -v
 
