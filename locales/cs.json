@@ -469,8 +469,10 @@
     "UI scale": "Měřítko rozhraní",
     "Adjust text and control size (helpful on 4K / HiDPI displays).": "Upraví velikost písma a ovládacích prvků (vhodné pro 4K / HiDPI monitory).",
     "Auto ({percent} %)": "Automaticky ({percent} %)",
-    "‹ People": "‹ Osoby",
-    "› People": "› Osoby"
+    "Hide people panel (Ctrl+B)": "Skrýt panel osob (Ctrl+B)",
+    "Show people panel (Ctrl+B)": "Zobrazit panel osob (Ctrl+B)",
+    "Hide details panel (Ctrl+I)": "Skrýt panel detailů (Ctrl+I)",
+    "Show details panel (Ctrl+I)": "Zobrazit panel detailů (Ctrl+I)"
   },
   "plurals": {
     "people_count": {

@@ -469,8 +469,10 @@
     "UI scale": "UI scale",
     "Adjust text and control size (helpful on 4K / HiDPI displays).": "Adjust text and control size (helpful on 4K / HiDPI displays).",
     "Auto ({percent} %)": "Auto ({percent} %)",
-    "‹ People": "‹ People",
-    "› People": "› People"
+    "Hide people panel (Ctrl+B)": "Hide people panel (Ctrl+B)",
+    "Show people panel (Ctrl+B)": "Show people panel (Ctrl+B)",
+    "Hide details panel (Ctrl+I)": "Hide details panel (Ctrl+I)",
+    "Show details panel (Ctrl+I)": "Show details panel (Ctrl+I)"
   },
   "plurals": {
     "people_count": {

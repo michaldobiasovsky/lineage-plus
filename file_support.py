@@ -214,6 +214,22 @@ def save_show_people_panel(
     _save_config_dict(data, config_path)
 
 
+def load_show_detail_panel(config_path: Path | None = None) -> bool:
+    """Return True if the right person details panel should be visible."""
+    data = _load_config_dict(config_path)
+    value = data.get("show_detail_panel")
+    return value if isinstance(value, bool) else True
+
+
+def save_show_detail_panel(
+    visible: bool, config_path: Path | None = None
+) -> None:
+    """Persist whether the right person details panel is shown."""
+    data = _load_config_dict(config_path)
+    data["show_detail_panel"] = bool(visible)
+    _save_config_dict(data, config_path)
+
+
 def load_appearance_mode(
     config_path: Path | None = None,
     *,

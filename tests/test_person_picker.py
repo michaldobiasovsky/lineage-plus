@@ -471,6 +471,12 @@ class UiScalingTests(unittest.TestCase):
             file_support.save_show_people_panel(True, config)
             self.assertTrue(file_support.load_show_people_panel(config))
 
+            self.assertTrue(file_support.load_show_detail_panel(config))
+            file_support.save_show_detail_panel(False, config)
+            self.assertFalse(file_support.load_show_detail_panel(config))
+            file_support.save_show_detail_panel(True, config)
+            self.assertTrue(file_support.load_show_detail_panel(config))
+
     def test_add_relative_father_does_not_overwrite_new_parent_link_with_stale_autosave(self):
         import genealogy
         from i18n import t

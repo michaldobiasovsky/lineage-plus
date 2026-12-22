@@ -31,6 +31,7 @@ from file_support import (
     load_appearance_mode,
     load_auto_check_updates,
     load_language_preference,
+    load_show_detail_panel,
     load_show_people_panel,
     load_skipped_update_version,
     load_ui_scale_preference,
@@ -42,6 +43,7 @@ from file_support import (
     save_auto_check_updates,
     save_filetypes,
     save_language_preference,
+    save_show_detail_panel,
     save_show_people_panel,
     save_skipped_update_version,
     save_ui_scale_preference,
@@ -759,6 +761,33 @@ def _person_context_menu_spec(
     ]
 
 
+def _make_panel_toggle_icon(side: str, active: bool) -> ctk.CTkImage:
+    """Render a crisp VS-Code-style sidebar toggle icon for light and dark themes."""
+    from PIL import Image, ImageDraw
+
+    def render(stroke_hex: str, fill_hex: str) -> Image.Image:
+        w, h = 44, 34
+        img = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+        draw = ImageDraw.Draw(img)
+        if active:
+            if side == "left":
+                draw.rounded_rectangle((3, 3, 15, h - 4), radius=4, fill=fill_hex)
+            else:
+                draw.rounded_rectangle((w - 16, 3, w - 4, h - 4), radius=4, fill=fill_hex)
+        draw.rounded_rectangle(
+            (2, 2, w - 3, h - 3), radius=6, outline=stroke_hex, width=3
+        )
+        divider_x = 15 if side == "left" else w - 16
+        draw.line((divider_x, 3, divider_x, h - 4), fill=stroke_hex, width=3)
+        return img.resize((22, 17), Image.Resampling.LANCZOS)
+
+    return ctk.CTkImage(
+        light_image=render("#2b3035", "#2b3035"),
+        dark_image=render("#e6e9ed", "#e6e9ed"),
+        size=(22, 17),
+    )
+
+
 def _apply_windows_app_icon(window: Any, ico_path: Path | None) -> None:
     """Apply the Windows .ico to root and future CTkToplevel windows.
 
@@ -1011,8 +1040,11 @@ class GenealogyApp(ctk.CTk):
         self.workspace_frame: ctk.CTkFrame | None = None
         self.people_panel: ctk.CTkFrame | None = None
         self.graph_panel: ctk.CTkFrame | None = None
+        self.detail_panel: ctk.CTkFrame | None = None
         self.people_panel_visible = load_show_people_panel()
+        self.detail_panel_visible = load_show_detail_panel()
         self.toggle_people_button: ctk.CTkButton | None = None
+        self.toggle_detail_button: ctk.CTkButton | None = None
         self.workspace_built = False
         self.file_path_label: ctk.CTkLabel | None = None
         self.settings_window: ctk.CTkToplevel | None = None
@@ -1107,6 +1139,14 @@ class GenealogyApp(ctk.CTk):
                 dark_image=welcome_icon,
                 size=(72, 72),
             )
+        self._panel_toggle_icons = {
+            ("left", True): _make_panel_toggle_icon("left", True),
+            ("left", False): _make_panel_toggle_icon("left", False),
+            ("right", True): _make_panel_toggle_icon("right", True),
+            ("right", False): _make_panel_toggle_icon("right", False),
+        }
+        self._button_tooltip_win: ctk.CTkToplevel | None = None
+        self._button_tooltip_job: str | None = None
         self.iconphoto(True, self._app_icon)
         if sys.platform.startswith("win"):
             _apply_windows_app_icon(self, ico_path if ico_path.is_file() else None)
@@ -1139,6 +1179,8 @@ class GenealogyApp(ctk.CTk):
         self.bind("<Control-Shift-s>", self._save_file_as)
         self.bind("<Control-b>", self._toggle_people_panel)
         self.bind("<Control-B>", self._toggle_people_panel)
+        self.bind("<Control-i>", self._toggle_detail_panel)
+        self.bind("<Control-I>", self._toggle_detail_panel)
 
         if initial_file is not None:
             if not self._open_database(initial_file, show_errors=True):
@@ -1307,6 +1349,8 @@ class GenealogyApp(ctk.CTk):
                 self._apply_window_geometry_for_scale()
             self._update_window_title()
             self._show_welcome_screen()
+            if reopen_settings:
+                self._open_settings()
             return
 
         self._flush_person_autosave()
@@ -1348,7 +1392,9 @@ class GenealogyApp(ctk.CTk):
         self.workspace_frame = None
         self.people_panel = None
         self.graph_panel = None
+        self.detail_panel = None
         self.toggle_people_button = None
+        self.toggle_detail_button = None
         self.lineage_filter_button = None
         self.file_path_label = None
         self.busy_overlay = None
@@ -1413,33 +1459,26 @@ class GenealogyApp(ctk.CTk):
         container = ctk.CTkFrame(self, fg_color="transparent")
         container.grid(row=0, column=0, rowspan=2, sticky="nsew")
         container.grid_columnconfigure(0, weight=1)
-        container.grid_rowconfigure(0, weight=1)
+        container.grid_rowconfigure(1, weight=1)
         self.welcome_frame = container
 
-        top_controls = ctk.CTkFrame(container, fg_color="transparent")
-        top_controls.place(relx=1.0, rely=0.0, anchor="ne", x=-20, y=16)
-
-        lang_options = _language_option_labels()
-        lang_selector = ctk.CTkSegmentedButton(
-            top_controls,
-            values=list(lang_options.keys()),
-            command=lambda label: self._on_language_preference_selected(label),
-        )
-        lang_selector.set(_language_option_names().get(load_language_preference(), t("System")))
-        lang_selector.grid(row=0, column=0, padx=(0, 10))
-
-        mode_selector = ctk.CTkSegmentedButton(
-            top_controls,
-            values=[t("Light"), t("Dark")],
-            command=self._on_appearance_mode_selected,
-        )
-        mode_selector.set(
-            t("Dark") if ctk.get_appearance_mode() == "Dark" else t("Light")
-        )
-        mode_selector.grid(row=0, column=1)
+        top_bar = ctk.CTkFrame(container, fg_color="transparent")
+        top_bar.grid(row=0, column=0, padx=20, pady=(14, 0), sticky="ew")
+        top_bar.grid_columnconfigure(0, weight=1)
+        ctk.CTkButton(
+            top_bar,
+            text="⚙",
+            width=40,
+            height=36,
+            font=ctk.CTkFont(size=19),
+            fg_color="transparent",
+            border_width=1,
+            text_color=("gray10", "gray90"),
+            command=self._open_settings,
+        ).grid(row=0, column=1, sticky="e")
 
         card = ctk.CTkFrame(container, corner_radius=16, width=640)
-        card.place(relx=0.5, rely=0.5, anchor="center")
+        card.grid(row=1, column=0, padx=24, pady=(8, 24))
         card.grid_columnconfigure(0, weight=1)
         card.grid_columnconfigure(1, weight=1)
 
@@ -1549,6 +1588,7 @@ class GenealogyApp(ctk.CTk):
         ).grid(row=6, column=0, columnspan=2, padx=32, pady=(0, 22))
 
     def _close_auxiliary_windows(self, *, include_update: bool = False) -> None:
+        self._hide_button_tooltip()
         tooltip = getattr(self, "graph_tooltip", None)
         update_win = None if include_update else getattr(self, "update_window", None)
         for child in list(self.winfo_children()):
@@ -1723,30 +1763,68 @@ class GenealogyApp(ctk.CTk):
 
         header = ctk.CTkFrame(self, corner_radius=0)
         header.grid(row=0, column=0, sticky="ew")
-        header.grid_columnconfigure(3, weight=1)
+        header.grid_columnconfigure(4, weight=1)
         self.header_frame = header
+        self.toggle_people_button = ctk.CTkButton(
+            header,
+            text="",
+            image=self._panel_toggle_icons[("left", self.people_panel_visible)],
+            width=38,
+            height=30,
+            fg_color="transparent",
+            border_width=1,
+            command=self._toggle_people_panel,
+        )
+        self.toggle_people_button.grid(row=0, column=0, padx=(14, 6), pady=(12, 4))
+        self._attach_button_tooltip(
+            self.toggle_people_button,
+            lambda: (
+                t("Hide people panel (Ctrl+B)")
+                if self.people_panel_visible
+                else t("Show people panel (Ctrl+B)")
+            ),
+        )
         ctk.CTkButton(
             header, text=t("New"), width=74, command=self._new_file
-        ).grid(row=0, column=0, padx=(18, 4), pady=(12, 4))
+        ).grid(row=0, column=1, padx=(4, 4), pady=(12, 4))
         ctk.CTkButton(
             header, text=t("Open"), width=82, command=self._open_file_dialog
-        ).grid(row=0, column=1, padx=4, pady=(12, 4))
+        ).grid(row=0, column=2, padx=4, pady=(12, 4))
         ctk.CTkButton(
             header, text=t("Save as"), width=96, command=self._save_file_as
-        ).grid(row=0, column=2, padx=(4, 12), pady=(12, 4))
+        ).grid(row=0, column=3, padx=(4, 12), pady=(12, 4))
         self.title_entry = ctk.CTkEntry(
             header,
             placeholder_text=t("Family tree title"),
             font=ctk.CTkFont(size=20, weight="bold"),
         )
         self.title_entry.insert(0, self.store.title if self.store else "")
-        self.title_entry.grid(row=0, column=3, padx=(4, 8), pady=(12, 4), sticky="ew")
+        self.title_entry.grid(row=0, column=4, padx=(4, 8), pady=(12, 4), sticky="ew")
         self.title_entry.bind("<FocusOut>", self._save_title)
         ctk.CTkButton(header, text=t("Save title"), width=108, command=self._save_title).grid(
-            row=0, column=4, padx=6, pady=(12, 4)
+            row=0, column=5, padx=6, pady=(12, 4)
         )
         ctk.CTkButton(header, text=t("Settings"), width=104, command=self._open_settings).grid(
-            row=0, column=5, padx=(6, 18), pady=(12, 4)
+            row=0, column=6, padx=(6, 6), pady=(12, 4)
+        )
+        self.toggle_detail_button = ctk.CTkButton(
+            header,
+            text="",
+            image=self._panel_toggle_icons[("right", self.detail_panel_visible)],
+            width=38,
+            height=30,
+            fg_color="transparent",
+            border_width=1,
+            command=self._toggle_detail_panel,
+        )
+        self.toggle_detail_button.grid(row=0, column=7, padx=(4, 14), pady=(12, 4))
+        self._attach_button_tooltip(
+            self.toggle_detail_button,
+            lambda: (
+                t("Hide details panel (Ctrl+I)")
+                if self.detail_panel_visible
+                else t("Show details panel (Ctrl+I)")
+            ),
         )
         self.file_path_label = ctk.CTkLabel(
             header,
@@ -1756,7 +1834,7 @@ class GenealogyApp(ctk.CTk):
             anchor="w",
         )
         self.file_path_label.grid(
-            row=1, column=0, columnspan=6, padx=18, pady=(0, 8), sticky="ew"
+            row=1, column=0, columnspan=8, padx=18, pady=(0, 8), sticky="ew"
         )
 
         workspace = ctk.CTkFrame(self, fg_color="transparent")
@@ -1775,41 +1853,121 @@ class GenealogyApp(ctk.CTk):
         detail_panel.grid(row=0, column=2, padx=(8, 0), sticky="nsew")
         self.people_panel = people_panel
         self.graph_panel = graph_panel
+        self.detail_panel = detail_panel
         self._build_people_tab(people_panel)
         self._build_graph_tab(graph_panel)
         self._build_detail_panel(detail_panel)
-        self._apply_people_panel_visibility()
+        self._apply_panel_visibility()
+
+    def _hide_button_tooltip(self, _event: tk.Event | None = None) -> None:
+        if self._button_tooltip_job is not None:
+            try:
+                self.after_cancel(self._button_tooltip_job)
+            except tk.TclError:
+                pass
+            self._button_tooltip_job = None
+        if self._button_tooltip_win is not None:
+            try:
+                if self._button_tooltip_win.winfo_exists():
+                    self._button_tooltip_win.destroy()
+            except tk.TclError:
+                pass
+            self._button_tooltip_win = None
+
+    def _attach_button_tooltip(
+        self, widget: ctk.CTkBaseClass, text_provider: Callable[[], str]
+    ) -> None:
+        def show() -> None:
+            self._button_tooltip_job = None
+            if not widget.winfo_exists():
+                return
+            self._hide_button_tooltip()
+            tip = ctk.CTkToplevel(self)
+            tip.withdraw()
+            tip.overrideredirect(True)
+            frame = ctk.CTkFrame(tip, corner_radius=6, border_width=1)
+            frame.pack(fill="both", expand=True)
+            ctk.CTkLabel(
+                frame,
+                text=text_provider(),
+                font=ctk.CTkFont(size=12),
+            ).pack(padx=8, pady=4)
+            tip.update_idletasks()
+            bx = widget.winfo_rootx()
+            by = widget.winfo_rooty() + widget.winfo_height() + 6
+            tip_w = tip.winfo_reqwidth()
+            screen_w = self.winfo_screenwidth()
+            x = max(8, min(bx, screen_w - tip_w - 8))
+            tip.geometry(f"+{x}+{by}")
+            tip.deiconify()
+            tip.lift()
+            self._button_tooltip_win = tip
+
+        def schedule(_event: tk.Event) -> None:
+            self._hide_button_tooltip()
+            self._button_tooltip_job = self.after(350, show)
+
+        widget.bind("<Enter>", schedule, add="+")
+        widget.bind("<Leave>", self._hide_button_tooltip, add="+")
+        widget.bind("<ButtonPress-1>", self._hide_button_tooltip, add="+")
 
     def _toggle_people_panel(self, _event: tk.Event | None = None) -> None:
         if not self.workspace_built:
             return
+        self._hide_button_tooltip()
         self.people_panel_visible = not self.people_panel_visible
         save_show_people_panel(self.people_panel_visible)
-        self._apply_people_panel_visibility()
+        self._apply_panel_visibility()
 
-    def _apply_people_panel_visibility(self) -> None:
+    def _toggle_detail_panel(self, _event: tk.Event | None = None) -> None:
+        if not self.workspace_built:
+            return
+        self._hide_button_tooltip()
+        self.detail_panel_visible = not self.detail_panel_visible
+        save_show_detail_panel(self.detail_panel_visible)
+        self._apply_panel_visibility()
+
+    def _apply_panel_visibility(self) -> None:
         if (
             self.workspace_frame is None
             or self.people_panel is None
             or self.graph_panel is None
+            or self.detail_panel is None
             or not self.workspace_frame.winfo_exists()
         ):
             return
         if self.people_panel_visible:
             self.workspace_frame.grid_columnconfigure(0, weight=2, minsize=180)
             self.people_panel.grid()
-            self.graph_panel.grid_configure(padx=8)
-            label = t("‹ People")
         else:
             self.people_panel.grid_remove()
             self.workspace_frame.grid_columnconfigure(0, weight=0, minsize=0)
-            self.graph_panel.grid_configure(padx=(0, 8))
-            label = t("› People")
+
+        if self.detail_panel_visible:
+            self.workspace_frame.grid_columnconfigure(2, weight=4, minsize=300)
+            self.detail_panel.grid()
+        else:
+            self.detail_panel.grid_remove()
+            self.workspace_frame.grid_columnconfigure(2, weight=0, minsize=0)
+
+        left_pad = 8 if self.people_panel_visible else 0
+        right_pad = 8 if self.detail_panel_visible else 0
+        self.graph_panel.grid_configure(padx=(left_pad, right_pad))
+
         if (
             self.toggle_people_button is not None
             and self.toggle_people_button.winfo_exists()
         ):
-            self.toggle_people_button.configure(text=label)
+            self.toggle_people_button.configure(
+                image=self._panel_toggle_icons[("left", self.people_panel_visible)]
+            )
+        if (
+            self.toggle_detail_button is not None
+            and self.toggle_detail_button.winfo_exists()
+        ):
+            self.toggle_detail_button.configure(
+                image=self._panel_toggle_icons[("right", self.detail_panel_visible)]
+            )
         self.after_idle(self._reflow_graph_toolbar)
         self.after_idle(self._update_graph_minimap_viewport)
 
@@ -1826,15 +1984,6 @@ class GenealogyApp(ctk.CTk):
         self.graph_toolbar_flow = flow
         self._graph_toolbar_layout = None
 
-        self.toggle_people_button = ctk.CTkButton(
-            flow,
-            text=t("‹ People") if self.people_panel_visible else t("› People"),
-            width=92,
-            fg_color="transparent",
-            border_width=1,
-            text_color=("gray10", "gray90"),
-            command=self._toggle_people_panel,
-        )
         zoom_out = ctk.CTkButton(
             flow, text="−", width=38, command=lambda: self._zoom_graph(0.82)
         )
@@ -1884,7 +2033,6 @@ class GenealogyApp(ctk.CTk):
             command=self._open_lineage_filter_dialog,
         )
         self.graph_toolbar_items = [
-            (self.toggle_people_button, 92),
             (zoom_out, 38),
             (zoom_in, 38),
             (fit_btn, 102),
@@ -3374,6 +3522,10 @@ class GenealogyApp(ctk.CTk):
         self._focus_person_editor()
 
     def _focus_person_editor(self) -> None:
+        if not self.detail_panel_visible and self.workspace_built:
+            self.detail_panel_visible = True
+            save_show_detail_panel(True)
+            self._apply_panel_visibility()
         if hasattr(self, "detail_frame") and self.detail_frame.winfo_exists():
             self.detail_frame._parent_canvas.yview_moveto(0)
 
@@ -5824,16 +5976,15 @@ class GenealogyApp(ctk.CTk):
         self._draw_graph(preserve_view=True)
 
     def _open_settings(self) -> None:
-        if self.store is None:
-            return
         if self.settings_window and self.settings_window.winfo_exists():
             self.settings_window.focus()
             return
 
+        has_open_store = self.store is not None
         window = ctk.CTkToplevel(self)
         self.settings_window = window
         window.title(t("Settings"))
-        window.geometry("600x660")
+        window.geometry("600x660" if has_open_store else "580x560")
         _prepare_dialog_window(window, self)
         window.grid_columnconfigure(0, weight=1)
         window.grid_rowconfigure(1, weight=1)
@@ -5846,135 +5997,143 @@ class GenealogyApp(ctk.CTk):
         content.grid(row=1, column=0, padx=18, pady=(0, 18), sticky="nsew")
         content.grid_columnconfigure(0, weight=1)
 
-        file_section = ctk.CTkFrame(content)
-        file_section.grid(row=0, column=0, padx=6, pady=6, sticky="ew")
-        file_section.grid_columnconfigure(0, weight=1)
-        file_section.grid_columnconfigure(1, weight=1)
-        ctk.CTkLabel(
-            file_section,
-            text=t("Family tree file ({ext})", ext=LINEAGE_EXTENSION),
-            font=ctk.CTkFont(size=17, weight="bold"),
-        ).grid(row=0, column=0, columnspan=2, padx=14, pady=(12, 4), sticky="w")
-        ctk.CTkLabel(
-            file_section,
-            text=t("Currently open file:\n{path}", path=self.store.path),
-            wraplength=470,
-            justify="left",
-            anchor="w",
-        ).grid(row=1, column=0, columnspan=2, padx=14, pady=(0, 8), sticky="ew")
+        section_row = 0
 
-        if supports_windows_file_association():
-            assoc_status = ctk.CTkLabel(
+        if has_open_store or supports_windows_file_association():
+            file_section = ctk.CTkFrame(content)
+            file_section.grid(row=section_row, column=0, padx=6, pady=6, sticky="ew")
+            section_row += 1
+            file_section.grid_columnconfigure(0, weight=1)
+            file_section.grid_columnconfigure(1, weight=1)
+            ctk.CTkLabel(
                 file_section,
-                text="",
-                text_color="gray",
-                wraplength=470,
-                justify="left",
-                anchor="w",
-            )
-            assoc_status.grid(
-                row=2, column=0, columnspan=2, padx=14, pady=(0, 8), sticky="ew"
-            )
-            register_btn = ctk.CTkButton(file_section, text="")
-            register_btn.grid(row=3, column=0, padx=(14, 6), pady=(0, 12), sticky="ew")
-            unregister_btn = ctk.CTkButton(
-                file_section,
-                text=t("Remove association"),
-                fg_color="transparent",
-                border_width=1,
-                text_color=("gray10", "gray90"),
-            )
-            unregister_btn.grid(row=3, column=1, padx=(6, 14), pady=(0, 12), sticky="ew")
+                text=t("Family tree file ({ext})", ext=LINEAGE_EXTENSION),
+                font=ctk.CTkFont(size=17, weight="bold"),
+            ).grid(row=0, column=0, columnspan=2, padx=14, pady=(12, 4), sticky="w")
+            file_row = 1
+            if self.store is not None:
+                ctk.CTkLabel(
+                    file_section,
+                    text=t("Currently open file:\n{path}", path=self.store.path),
+                    wraplength=470,
+                    justify="left",
+                    anchor="w",
+                ).grid(row=file_row, column=0, columnspan=2, padx=14, pady=(0, 8), sticky="ew")
+                file_row += 1
 
-            def refresh_assoc_ui() -> None:
-                registered = is_windows_file_association_registered()
-                if registered:
-                    assoc_status.configure(
-                        text=t(
-                            "Extensions {ext} and {legacy} are associated with {app} "
-                            "(open by double-clicking in Windows).",
+            if supports_windows_file_association():
+                assoc_status = ctk.CTkLabel(
+                    file_section,
+                    text="",
+                    text_color="gray",
+                    wraplength=470,
+                    justify="left",
+                    anchor="w",
+                )
+                assoc_status.grid(
+                    row=file_row, column=0, columnspan=2, padx=14, pady=(0, 8), sticky="ew"
+                )
+                register_btn = ctk.CTkButton(file_section, text="")
+                register_btn.grid(row=file_row + 1, column=0, padx=(14, 6), pady=(0, 12), sticky="ew")
+                unregister_btn = ctk.CTkButton(
+                    file_section,
+                    text=t("Remove association"),
+                    fg_color="transparent",
+                    border_width=1,
+                    text_color=("gray10", "gray90"),
+                )
+                unregister_btn.grid(row=file_row + 1, column=1, padx=(6, 14), pady=(0, 12), sticky="ew")
+
+                def refresh_assoc_ui() -> None:
+                    registered = is_windows_file_association_registered()
+                    if registered:
+                        assoc_status.configure(
+                            text=t(
+                                "Extensions {ext} and {legacy} are associated with {app} "
+                                "(open by double-clicking in Windows).",
+                                ext=LINEAGE_EXTENSION,
+                                legacy=RODOKMEN_EXTENSION,
+                                app=app_title(),
+                            )
+                        )
+                        register_btn.configure(
+                            text=t("Update {ext} association", ext=LINEAGE_EXTENSION)
+                        )
+                        unregister_btn.configure(state="normal")
+                    else:
+                        assoc_status.configure(
+                            text=t(
+                                "Associate {ext} and {legacy} files to open them by "
+                                "double-clicking in Windows (no administrator rights needed).",
+                                ext=LINEAGE_EXTENSION,
+                                legacy=RODOKMEN_EXTENSION,
+                            )
+                        )
+                        register_btn.configure(
+                            text=t("Associate {ext} files (Windows)", ext=LINEAGE_EXTENSION)
+                        )
+                        unregister_btn.configure(state="disabled")
+
+                def do_register() -> None:
+                    try:
+                        register_windows_file_association(Path(__file__).resolve())
+                    except (OSError, RuntimeError) as error:
+                        messagebox.showerror(
+                            t("Association failed"), str(error), parent=window
+                        )
+                        return
+                    refresh_assoc_ui()
+                    messagebox.showinfo(
+                        t("File association registered"),
+                        t(
+                            "{ext} and {legacy} files will now open in {app} when double-clicked.",
                             ext=LINEAGE_EXTENSION,
                             legacy=RODOKMEN_EXTENSION,
                             app=app_title(),
+                        ),
+                        parent=window,
+                    )
+
+                def do_unregister() -> None:
+                    try:
+                        unregister_windows_file_association()
+                    except (OSError, RuntimeError) as error:
+                        messagebox.showerror(
+                            t("Failed to remove association"), str(error), parent=window
                         )
-                    )
-                    register_btn.configure(
-                        text=t("Update {ext} association", ext=LINEAGE_EXTENSION)
-                    )
-                    unregister_btn.configure(state="normal")
-                else:
-                    assoc_status.configure(
-                        text=t(
-                            "Associate {ext} and {legacy} files to open them by "
-                            "double-clicking in Windows (no administrator rights needed).",
+                        return
+                    refresh_assoc_ui()
+                    messagebox.showinfo(
+                        t("Association removed"),
+                        t(
+                            "File association for {ext} and {legacy} has been removed.",
                             ext=LINEAGE_EXTENSION,
                             legacy=RODOKMEN_EXTENSION,
-                        )
+                        ),
+                        parent=window,
                     )
-                    register_btn.configure(
-                        text=t("Associate {ext} files (Windows)", ext=LINEAGE_EXTENSION)
-                    )
-                    unregister_btn.configure(state="disabled")
 
-            def do_register() -> None:
-                try:
-                    register_windows_file_association(Path(__file__).resolve())
-                except (OSError, RuntimeError) as error:
-                    messagebox.showerror(
-                        t("Association failed"), str(error), parent=window
-                    )
-                    return
+                register_btn.configure(command=do_register)
+                unregister_btn.configure(command=do_unregister)
                 refresh_assoc_ui()
-                messagebox.showinfo(
-                    t("File association registered"),
-                    t(
-                        "{ext} and {legacy} files will now open in {app} when double-clicked.",
+            else:
+                ctk.CTkLabel(
+                    file_section,
+                    text=t(
+                        "Automatic {ext} double-click association in Windows is available on Windows. "
+                        "On Linux/Fedora it is installed by the RPM package, or you can open files "
+                        "via Open or as a command-line argument.",
                         ext=LINEAGE_EXTENSION,
-                        legacy=RODOKMEN_EXTENSION,
-                        app=app_title(),
                     ),
-                    parent=window,
-                )
-
-            def do_unregister() -> None:
-                try:
-                    unregister_windows_file_association()
-                except (OSError, RuntimeError) as error:
-                    messagebox.showerror(
-                        t("Failed to remove association"), str(error), parent=window
-                    )
-                    return
-                refresh_assoc_ui()
-                messagebox.showinfo(
-                    t("Association removed"),
-                    t(
-                        "File association for {ext} and {legacy} has been removed.",
-                        ext=LINEAGE_EXTENSION,
-                        legacy=RODOKMEN_EXTENSION,
-                    ),
-                    parent=window,
-                )
-
-            register_btn.configure(command=do_register)
-            unregister_btn.configure(command=do_unregister)
-            refresh_assoc_ui()
-        else:
-            ctk.CTkLabel(
-                file_section,
-                text=t(
-                    "Automatic {ext} double-click association in Windows is available on Windows. "
-                    "On Linux/Fedora it is installed by the RPM package, or you can open files "
-                    "via Open or as a command-line argument.",
-                    ext=LINEAGE_EXTENSION,
-                ),
-                text_color="gray",
-                wraplength=470,
-                justify="left",
-                anchor="w",
-            ).grid(row=2, column=0, columnspan=2, padx=14, pady=(0, 12), sticky="ew")
+                    text_color="gray",
+                    wraplength=470,
+                    justify="left",
+                    anchor="w",
+                ).grid(row=file_row, column=0, columnspan=2, padx=14, pady=(0, 12), sticky="ew")
 
         appearance = ctk.CTkFrame(content)
-        appearance.grid(row=1, column=0, padx=6, pady=6, sticky="ew")
+        appearance.grid(row=section_row, column=0, padx=6, pady=6, sticky="ew")
+        section_row += 1
         appearance.grid_columnconfigure(0, weight=1)
         ctk.CTkLabel(
             appearance, text=t("Appearance"), font=ctk.CTkFont(size=17, weight="bold")
@@ -6022,7 +6181,8 @@ class GenealogyApp(ctk.CTk):
         scale_menu.grid(row=2, column=1, rowspan=2, padx=14, pady=(4, 12), sticky="e")
 
         language_section = ctk.CTkFrame(content)
-        language_section.grid(row=2, column=0, padx=6, pady=6, sticky="ew")
+        language_section.grid(row=section_row, column=0, padx=6, pady=6, sticky="ew")
+        section_row += 1
         language_section.grid_columnconfigure(0, weight=1)
         ctk.CTkLabel(
             language_section, text=t("Language"), font=ctk.CTkFont(size=17, weight="bold")
@@ -6047,71 +6207,75 @@ class GenealogyApp(ctk.CTk):
         )
         lang_selector.grid(row=2, column=0, padx=14, pady=(0, 12), sticky="w")
 
-        backup = ctk.CTkFrame(content)
-        backup.grid(row=3, column=0, padx=6, pady=6, sticky="ew")
-        backup.grid_columnconfigure(0, weight=1)
-        backup.grid_columnconfigure(1, weight=1)
-        ctk.CTkLabel(
-            backup, text=t("JSON backup"), font=ctk.CTkFont(size=17, weight="bold")
-        ).grid(row=0, column=0, columnspan=2, padx=14, pady=(12, 4), sticky="w")
-        include_photos = ctk.BooleanVar(value=True)
-        ctk.CTkCheckBox(
-            backup,
-            text=t("Include photos (larger file)"),
-            variable=include_photos,
-        ).grid(row=1, column=0, columnspan=2, padx=14, pady=(4, 10), sticky="w")
-        ctk.CTkButton(
-            backup,
-            text=t("Export JSON"),
-            command=lambda: self._export_json(include_photos.get()),
-        ).grid(row=2, column=0, padx=14, pady=(0, 12), sticky="ew")
-        ctk.CTkButton(
-            backup, text=t("Import JSON"), command=self._import_json
-        ).grid(row=2, column=1, padx=14, pady=(0, 12), sticky="ew")
+        if has_open_store:
+            backup = ctk.CTkFrame(content)
+            backup.grid(row=section_row, column=0, padx=6, pady=6, sticky="ew")
+            section_row += 1
+            backup.grid_columnconfigure(0, weight=1)
+            backup.grid_columnconfigure(1, weight=1)
+            ctk.CTkLabel(
+                backup, text=t("JSON backup"), font=ctk.CTkFont(size=17, weight="bold")
+            ).grid(row=0, column=0, columnspan=2, padx=14, pady=(12, 4), sticky="w")
+            include_photos = ctk.BooleanVar(value=True)
+            ctk.CTkCheckBox(
+                backup,
+                text=t("Include photos (larger file)"),
+                variable=include_photos,
+            ).grid(row=1, column=0, columnspan=2, padx=14, pady=(4, 10), sticky="w")
+            ctk.CTkButton(
+                backup,
+                text=t("Export JSON"),
+                command=lambda: self._export_json(include_photos.get()),
+            ).grid(row=2, column=0, padx=14, pady=(0, 12), sticky="ew")
+            ctk.CTkButton(
+                backup, text=t("Import JSON"), command=self._import_json
+            ).grid(row=2, column=1, padx=14, pady=(0, 12), sticky="ew")
 
-        photo_section = ctk.CTkFrame(content)
-        photo_section.grid(row=4, column=0, padx=6, pady=6, sticky="ew")
-        photo_section.grid_columnconfigure(0, weight=1)
-        ctk.CTkLabel(
-            photo_section, text=t("Photos"), font=ctk.CTkFont(size=17, weight="bold")
-        ).grid(row=0, column=0, padx=14, pady=(12, 4), sticky="w")
-        ctk.CTkLabel(
-            photo_section,
-            text=t(
-                "Photos are stored directly inside the {ext} file. Tag people by "
-                "drawing a box around their face.",
-                ext=LINEAGE_EXTENSION,
-            ),
-            wraplength=470,
-            justify="left",
-        ).grid(row=1, column=0, padx=14, pady=(0, 10), sticky="w")
-        ctk.CTkButton(
-            photo_section, text=t("Manage photos…"), command=self._open_photo_manager
-        ).grid(row=2, column=0, padx=14, pady=(0, 12), sticky="ew")
+            photo_section = ctk.CTkFrame(content)
+            photo_section.grid(row=section_row, column=0, padx=6, pady=6, sticky="ew")
+            section_row += 1
+            photo_section.grid_columnconfigure(0, weight=1)
+            ctk.CTkLabel(
+                photo_section, text=t("Photos"), font=ctk.CTkFont(size=17, weight="bold")
+            ).grid(row=0, column=0, padx=14, pady=(12, 4), sticky="w")
+            ctk.CTkLabel(
+                photo_section,
+                text=t(
+                    "Photos are stored directly inside the {ext} file. Tag people by "
+                    "drawing a box around their face.",
+                    ext=LINEAGE_EXTENSION,
+                ),
+                wraplength=470,
+                justify="left",
+            ).grid(row=1, column=0, padx=14, pady=(0, 10), sticky="w")
+            ctk.CTkButton(
+                photo_section, text=t("Manage photos…"), command=self._open_photo_manager
+            ).grid(row=2, column=0, padx=14, pady=(0, 12), sticky="ew")
 
-        lineage_section = ctk.CTkFrame(content)
-        lineage_section.grid(row=5, column=0, padx=6, pady=6, sticky="ew")
-        lineage_section.grid_columnconfigure(0, weight=1)
-        ctk.CTkLabel(
-            lineage_section, text=t("Lineages"), font=ctk.CTkFont(size=17, weight="bold")
-        ).grid(row=0, column=0, padx=14, pady=(12, 4), sticky="w")
-        ctk.CTkLabel(
-            lineage_section,
-            text=t(
-                "Lineage names and colors (card stripe and connector color). "
-                "Lineages can be added or removed."
-            ),
-            wraplength=470,
-            justify="left",
-        ).grid(row=1, column=0, padx=14, pady=(0, 10), sticky="w")
-        ctk.CTkButton(
-            lineage_section,
-            text=t("Manage lineages…"),
-            command=self._open_lineage_manager,
-        ).grid(row=2, column=0, padx=14, pady=(0, 12), sticky="ew")
+            lineage_section = ctk.CTkFrame(content)
+            lineage_section.grid(row=section_row, column=0, padx=6, pady=6, sticky="ew")
+            section_row += 1
+            lineage_section.grid_columnconfigure(0, weight=1)
+            ctk.CTkLabel(
+                lineage_section, text=t("Lineages"), font=ctk.CTkFont(size=17, weight="bold")
+            ).grid(row=0, column=0, padx=14, pady=(12, 4), sticky="w")
+            ctk.CTkLabel(
+                lineage_section,
+                text=t(
+                    "Lineage names and colors (card stripe and connector color). "
+                    "Lineages can be added or removed."
+                ),
+                wraplength=470,
+                justify="left",
+            ).grid(row=1, column=0, padx=14, pady=(0, 10), sticky="w")
+            ctk.CTkButton(
+                lineage_section,
+                text=t("Manage lineages…"),
+                command=self._open_lineage_manager,
+            ).grid(row=2, column=0, padx=14, pady=(0, 12), sticky="ew")
 
         update_section = ctk.CTkFrame(content)
-        update_section.grid(row=6, column=0, padx=6, pady=6, sticky="ew")
+        update_section.grid(row=section_row, column=0, padx=6, pady=6, sticky="ew")
         update_section.grid_columnconfigure(0, weight=1)
         ctk.CTkLabel(
             update_section, text=t("Updates"), font=ctk.CTkFont(size=17, weight="bold")
@@ -6137,6 +6301,7 @@ class GenealogyApp(ctk.CTk):
             ),
         )
         check_updates_btn.grid(row=3, column=0, padx=14, pady=(0, 12), sticky="ew")
+        window.bind("<Escape>", lambda _event: window.destroy())
 
     def _start_update_check(
         self,
