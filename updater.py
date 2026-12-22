@@ -418,26 +418,25 @@ def build_windows_update_script(
         if reopen_file is not None
         else f"start \"\" {target}"
     )
+    ping_cmd = '"%SystemRoot%\\System32\\ping.exe" -n 2 127.0.0.1 >nul 2>&1'
     lines = [
         "@echo off",
         "chcp 65001 >nul",
         "setlocal",
-        "set /a WAIT_TRIES=0",
-        ":wait_exit",
-        f'tasklist /FI "PID eq {int(pid)}" 2>nul | find /I "{int(pid)}" >nul',
-        "if errorlevel 1 goto replace_exe",
-        "set /a WAIT_TRIES+=1",
-        "if %WAIT_TRIES% GEQ 45 goto replace_exe",
-        "ping -n 2 127.0.0.1 >nul",
-        "goto wait_exit",
-        ":replace_exe",
+        f"rem Replace running executable after PID {int(pid)} exits",
+        'set "PYINSTALLER_RESET_ENVIRONMENT=1"',
+        'set "_MEIPASS="',
+        'set "_MEIPASS2="',
+        'set "TCL_LIBRARY="',
+        'set "TK_LIBRARY="',
+        ping_cmd,
         "set /a MOVE_TRIES=0",
         ":try_move",
         f"move /Y {staged} {target} >nul 2>&1",
         "if not errorlevel 1 goto relaunch",
         "set /a MOVE_TRIES+=1",
-        "if %MOVE_TRIES% GEQ 20 goto cleanup",
-        "ping -n 2 127.0.0.1 >nul",
+        "if %MOVE_TRIES% GEQ 60 goto cleanup",
+        ping_cmd,
         "goto try_move",
         ":relaunch",
         launch_line,
@@ -456,7 +455,7 @@ def launch_windows_self_update(
     script_dir: Path | None = None,
     spawner: Callable[..., Any] = subprocess.Popen,
 ) -> Path:
-    """Spawn a detached helper script that replaces ``target_exe`` after this process exits."""
+    """Spawn a hidden helper script that replaces ``target_exe`` after this process exits."""
     current_exe = (target_exe or Path(sys.executable)).resolve()
     current_pid = os.getpid() if pid is None else pid
     directory = script_dir or Path(tempfile.gettempdir())
@@ -470,13 +469,32 @@ def launch_windows_self_update(
     )
     script_path.write_text(script_text, encoding="utf-8")
 
+    env = dict(os.environ)
+    for var in (
+        "_MEIPASS",
+        "_MEIPASS2",
+        "TCL_LIBRARY",
+        "TK_LIBRARY",
+        "PYTHONHOME",
+        "PYTHONPATH",
+    ):
+        env.pop(var, None)
+    env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
+
+    # Never combine CREATE_NO_WINDOW with DETACHED_PROCESS: on Windows
+    # DETACHED_PROCESS overrides CREATE_NO_WINDOW and makes child console tools
+    # allocate a visible terminal window and hang waiting on stdin.
     creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) | getattr(
-        subprocess, "DETACHED_PROCESS", 0x00000008
+        subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200
     )
     spawner(
         ["cmd.exe", "/c", str(script_path)],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
         close_fds=True,
         creationflags=creationflags,
+        env=env,
     )
     return script_path
 

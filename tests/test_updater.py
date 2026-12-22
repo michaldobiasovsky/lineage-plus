@@ -177,6 +177,9 @@ class UpdaterReleaseAndDownloadTests(unittest.TestCase):
                 )
 
     def test_windows_update_script_handles_czech_names_and_ampersand(self):
+        import subprocess
+        from unittest import mock
+
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             exe = root / "RodokmenPlus.exe"
@@ -191,21 +194,39 @@ class UpdaterReleaseAndDownloadTests(unittest.TestCase):
                 reopen_file=doc,
             )
             self.assertIn("chcp 65001", script)
-            self.assertIn("PID eq 4242", script)
+            self.assertIn("PID 4242", script)
+            self.assertNotIn("find /I", script)
+            self.assertNotIn("tasklist", script)
+            self.assertIn('set "PYINSTALLER_RESET_ENVIRONMENT=1"', script)
             self.assertIn(f'move /Y "{staged}" "{exe}"', script)
             self.assertIn(f'start "" "{exe}" "{doc}"', script)
 
             spawned: list[tuple[list[str], dict]] = []
-            script_path = launch_windows_self_update(
-                staged,
-                target_exe=exe,
-                reopen_file=doc,
-                pid=4242,
-                script_dir=root,
-                spawner=lambda cmd, **kwargs: spawned.append((cmd, kwargs)),
-            )
+            with mock.patch.dict(
+                "os.environ",
+                {"_MEIPASS": "C:\\Temp\\_MEI123", "TCL_LIBRARY": "C:\\Temp\\_MEI123\\tcl"},
+                clear=False,
+            ):
+                script_path = launch_windows_self_update(
+                    staged,
+                    target_exe=exe,
+                    reopen_file=doc,
+                    pid=4242,
+                    script_dir=root,
+                    spawner=lambda cmd, **kwargs: spawned.append((cmd, kwargs)),
+                )
             self.assertTrue(script_path.is_file())
-            self.assertEqual(spawned[0][0], ["cmd.exe", "/c", str(script_path)])
+            cmd, kwargs = spawned[0]
+            self.assertEqual(cmd, ["cmd.exe", "/c", str(script_path)])
+            self.assertEqual(kwargs["stdin"], subprocess.DEVNULL)
+            self.assertEqual(kwargs["stdout"], subprocess.DEVNULL)
+            self.assertEqual(kwargs["stderr"], subprocess.DEVNULL)
+            # DETACHED_PROCESS (0x00000008) must NOT be combined with CREATE_NO_WINDOW.
+            self.assertTrue(kwargs["creationflags"] & 0x08000000)
+            self.assertFalse(kwargs["creationflags"] & 0x00000008)
+            self.assertNotIn("_MEIPASS", kwargs["env"])
+            self.assertNotIn("TCL_LIBRARY", kwargs["env"])
+            self.assertEqual(kwargs["env"]["PYINSTALLER_RESET_ENVIRONMENT"], "1")
 
             cleanup_stale_update_files(exe)
             self.assertFalse(staged.exists())
