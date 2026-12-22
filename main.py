@@ -726,6 +726,20 @@ def _prepare_dialog_window(
             _safe_grab()
 
 
+def _set_linux_process_name(name: str) -> None:
+    """Set Linux /proc/self/comm so taskbars do not display 'python3'."""
+    if not sys.platform.startswith("linux"):
+        return
+    try:
+        import ctypes
+
+        libc = ctypes.CDLL("libc.so.6")
+        encoded = name.encode("utf-8")[:15]
+        libc.prctl(15, ctypes.c_char_p(encoded), 0, 0, 0)
+    except Exception:
+        pass
+
+
 def _disable_linux_scaling_minmax_lock() -> None:
     """Prevent CustomTkinter's Windows-only minsize==maxsize lock on Linux/KWin."""
     if sys.platform.startswith("win"):
@@ -1031,9 +1045,10 @@ class GenealogyApp(ctk.CTk):
         else:
             _disable_linux_scaling_minmax_lock()
         set_language(load_language_preference())
+        _set_linux_process_name(app_title())
         ctk.set_appearance_mode(load_appearance_mode(fallback_db=initial_file))
         ctk.set_default_color_theme("blue")
-        super().__init__()
+        super().__init__(baseName="lineage-plus", className="lineage-plus")
         self.store: GenealogyStore | None = None
         self.welcome_frame: ctk.CTkFrame | None = None
         self.header_frame: ctk.CTkFrame | None = None
@@ -1305,6 +1320,7 @@ class GenealogyApp(ctk.CTk):
         return default_user_dir()
 
     def _update_window_title(self) -> None:
+        _set_linux_process_name(app_title())
         if self.store is None:
             self.title(app_title())
             return

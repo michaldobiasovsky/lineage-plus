@@ -12,3 +12,4 @@ Terminal=false
 Categories=Utility;Office;Education;
 MimeType=application/x-lineage-plus;application/x-rodokmen;
 StartupNotify=true
+StartupWMClass=lineage-plus

@@ -82,6 +82,26 @@ class DatabasePathTests(unittest.TestCase):
         finally:
             ctk.CTkToplevel._windows_set_titlebar_icon = orig_hook
 
+    def test_fedora_desktop_entry_sets_startup_wm_class_and_linux_process_name(self):
+        import sys
+
+        repo_root = Path(main.__file__).resolve().parent
+        desktop = (
+            repo_root / "packaging" / "fedora" / "lineage-plus.desktop"
+        ).read_text(encoding="utf-8")
+        self.assertIn("StartupWMClass=lineage-plus", desktop)
+
+        if sys.platform.startswith("linux"):
+            orig_comm = Path("/proc/self/comm").read_text(encoding="utf-8").strip()
+            try:
+                main._set_linux_process_name("Lineage+")
+                self.assertEqual(
+                    Path("/proc/self/comm").read_text(encoding="utf-8").strip(),
+                    "Lineage+",
+                )
+            finally:
+                main._set_linux_process_name(orig_comm)
+
 
 if __name__ == "__main__":
     unittest.main()
