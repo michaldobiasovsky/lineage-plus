@@ -89,11 +89,6 @@ def get_locale_data(language: str | None = None) -> dict[str, Any]:
     return _LOCALES.get(code) or _LOCALES[DEFAULT_LANGUAGE]
 
 
-def get_translations(language: str) -> dict[str, str]:
-    """Return the string mapping for ``language``."""
-    return get_locale_data(language)["strings"]
-
-
 def _normalize_lang_code(raw: str | None) -> str | None:
     if not raw:
         return None

@@ -791,6 +791,29 @@ class UiScalingTests(unittest.TestCase):
         scheduled[-1][1]()
         self.assertEqual(rendered_flags, [True])
 
+    def test_make_ui_icon_renders_all_toolbar_and_action_icons(self):
+        from main import _make_ui_icon
+
+        names = (
+            "new_file",
+            "open_folder",
+            "save",
+            "check",
+            "settings",
+            "fit",
+            "center_root",
+            "edit",
+            "export_pdf",
+            "crop",
+            "trash",
+        )
+        for name in names:
+            for on_accent in (False, True):
+                icon = _make_ui_icon(name, size=18, on_accent=on_accent)
+                self.assertEqual(icon.cget("size"), (18, 18))
+        with self.assertRaises(ValueError):
+            _make_ui_icon("nonexistent_icon")
+
 
 if __name__ == "__main__":
     unittest.main()

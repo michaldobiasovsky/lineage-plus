@@ -69,9 +69,6 @@ def ensure_lineage_extension(
     return candidate.with_name(candidate.name + LINEAGE_EXTENSION)
 
 
-ensure_rodokmen_extension = ensure_lineage_extension
-
-
 def app_base_dir() -> Path:
     """Return the directory alongside the executable (frozen) or source files."""
     if getattr(sys, "frozen", False):

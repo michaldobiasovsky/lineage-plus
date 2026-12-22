@@ -178,9 +178,6 @@ def _database_path() -> Path:
     return default_database_path()
 
 
-DATABASE_PATH = _database_path()
-
-
 def _safe_filename(value: str, fallback: str = "family-tree") -> str:
     cleaned = "".join(
         "_" if character in '<>:"/\\|?*' else character for character in value
@@ -863,6 +860,121 @@ def _make_panel_toggle_icon(side: str, active: bool) -> ctk.CTkImage:
     )
 
 
+def _make_ui_icon(
+    name: str, *, size: int = 18, on_accent: bool = False
+) -> ctk.CTkImage:
+    """Render crisp 4x-supersampled vector-style UI icons for light and dark themes."""
+    from math import cos, pi, sin
+    from PIL import Image, ImageDraw
+
+    def render(color: str) -> Image.Image:
+        s = 64
+        img = Image.new("RGBA", (s, s), (0, 0, 0, 0))
+        d = ImageDraw.Draw(img)
+        w = 5
+
+        if name == "new_file":
+            d.polygon(
+                [(14, 8), (38, 8), (50, 20), (50, 56), (14, 56)],
+                outline=color,
+                width=w,
+            )
+            d.line([(36, 8), (36, 22), (50, 22)], fill=color, width=w, joint="curve")
+            d.line([(32, 30), (32, 46)], fill=color, width=w)
+            d.line([(24, 38), (40, 38)], fill=color, width=w)
+        elif name == "open_folder":
+            d.line(
+                [(8, 50), (8, 16), (26, 16), (32, 22), (50, 22), (50, 28)],
+                fill=color,
+                width=w,
+                joint="curve",
+            )
+            d.polygon(
+                [(8, 50), (16, 29), (56, 29), (48, 50)],
+                outline=color,
+                width=w,
+            )
+        elif name == "save":
+            d.polygon(
+                [(10, 10), (44, 10), (54, 20), (54, 54), (10, 54)],
+                outline=color,
+                width=w,
+            )
+            d.rectangle((20, 10, 40, 25), outline=color, width=4)
+            d.rectangle((18, 36, 46, 54), outline=color, width=4)
+        elif name == "check":
+            d.line([(12, 34), (26, 48), (52, 16)], fill=color, width=6, joint="curve")
+        elif name == "settings":
+            cx, cy = 32.0, 32.0
+            for i in range(8):
+                ang = i * pi / 4.0
+                x0 = cx + cos(ang) * 16.0
+                y0 = cy + sin(ang) * 16.0
+                x1 = cx + cos(ang) * 24.5
+                y1 = cy + sin(ang) * 24.5
+                d.line([(x0, y0), (x1, y1)], fill=color, width=7)
+            d.ellipse((15, 15, 49, 49), outline=color, width=6)
+            d.ellipse((24, 24, 40, 40), fill=(0, 0, 0, 0))
+            d.ellipse((25, 25, 39, 39), outline=color, width=4)
+        elif name == "fit":
+            m = 10
+            arm = 15
+            d.line([(m, m + arm), (m, m), (m + arm, m)], fill=color, width=w)
+            d.line([(s - m - arm, m), (s - m, m), (s - m, m + arm)], fill=color, width=w)
+            d.line([(m, s - m - arm), (m, s - m), (m + arm, s - m)], fill=color, width=w)
+            d.line(
+                [(s - m - arm, s - m), (s - m, s - m), (s - m, s - m - arm)],
+                fill=color,
+                width=w,
+            )
+            d.rectangle((24, 24, 40, 40), outline=color, width=4)
+        elif name == "center_root":
+            d.ellipse((15, 15, 49, 49), outline=color, width=w)
+            d.ellipse((27, 27, 37, 37), fill=color)
+            d.line([(32, 6), (32, 16)], fill=color, width=w)
+            d.line([(32, 48), (32, 58)], fill=color, width=w)
+            d.line([(6, 32), (16, 32)], fill=color, width=w)
+            d.line([(48, 32), (58, 32)], fill=color, width=w)
+        elif name == "edit":
+            d.polygon(
+                [(12, 52), (16, 37), (43, 10), (54, 21), (27, 48)],
+                outline=color,
+                width=w,
+            )
+            d.line([(36, 17), (47, 28)], fill=color, width=4)
+        elif name == "export_pdf":
+            d.line(
+                [(40, 10), (14, 10), (14, 54), (48, 54), (48, 36)],
+                fill=color,
+                width=w,
+                joint="curve",
+            )
+            d.line([(32, 32), (54, 10)], fill=color, width=w)
+            d.line([(39, 10), (54, 10), (54, 25)], fill=color, width=w, joint="curve")
+        elif name == "crop":
+            d.line([(18, 8), (18, 46), (56, 46)], fill=color, width=w)
+            d.line([(8, 18), (46, 18), (46, 56)], fill=color, width=w)
+        elif name == "trash":
+            d.line([(10, 18), (54, 18)], fill=color, width=w)
+            d.line([(23, 18), (23, 11), (41, 11), (41, 18)], fill=color, width=4)
+            d.polygon([(16, 18), (48, 18), (44, 54), (20, 54)], outline=color, width=w)
+            d.line([(27, 27), (28, 45)], fill=color, width=4)
+            d.line([(37, 27), (36, 45)], fill=color, width=4)
+        else:
+            raise ValueError(f"Unknown UI icon: {name}")
+
+        return img.resize((size, size), Image.Resampling.LANCZOS)
+
+    if on_accent:
+        white = render("#ffffff")
+        return ctk.CTkImage(light_image=white, dark_image=white, size=(size, size))
+    return ctk.CTkImage(
+        light_image=render("#2b3035"),
+        dark_image=render("#e6e9ed"),
+        size=(size, size),
+    )
+
+
 def _apply_windows_app_icon(window: Any, ico_path: Path | None) -> None:
     """Apply the Windows .ico to root and future CTkToplevel windows.
 
@@ -1138,7 +1250,6 @@ class GenealogyApp(ctk.CTk):
         self.person_fields: dict[str, ctk.CTkEntry] = {}
         self.parent_menus: dict[str, PersonPicker] = {}
         self.visible_person_ids: list[str] = []
-        self.parent_choice_values = [_no_person_label()]
         self.gender_menu: ctk.CTkOptionMenu | None = None
         self.notes_field: ctk.CTkTextbox | None = None
         self.person_heading: ctk.CTkLabel | None = None
@@ -1226,6 +1337,19 @@ class GenealogyApp(ctk.CTk):
             ("left", False): _make_panel_toggle_icon("left", False),
             ("right", True): _make_panel_toggle_icon("right", True),
             ("right", False): _make_panel_toggle_icon("right", False),
+        }
+        self._ui_icons = {
+            "new_file": _make_ui_icon("new_file", size=18),
+            "open_folder": _make_ui_icon("open_folder", size=18),
+            "save": _make_ui_icon("save", size=18),
+            "check": _make_ui_icon("check", size=18),
+            "settings": _make_ui_icon("settings", size=18),
+            "fit_white": _make_ui_icon("fit", size=17, on_accent=True),
+            "center_root_white": _make_ui_icon("center_root", size=17, on_accent=True),
+            "edit_white": _make_ui_icon("edit", size=16, on_accent=True),
+            "export_pdf_white": _make_ui_icon("export_pdf", size=16, on_accent=True),
+            "crop_white": _make_ui_icon("crop", size=16, on_accent=True),
+            "trash_white": _make_ui_icon("trash", size=16, on_accent=True),
         }
         self._button_tooltip_win: ctk.CTkToplevel | None = None
         self._button_tooltip_job: str | None = None
@@ -1553,17 +1677,18 @@ class GenealogyApp(ctk.CTk):
         top_bar = ctk.CTkFrame(container, fg_color="transparent")
         top_bar.grid(row=0, column=0, padx=20, pady=(14, 0), sticky="ew")
         top_bar.grid_columnconfigure(0, weight=1)
-        ctk.CTkButton(
+        welcome_settings_btn = ctk.CTkButton(
             top_bar,
-            text="⚙",
-            width=40,
-            height=36,
-            font=ctk.CTkFont(size=19),
+            text="",
+            image=self._ui_icons["settings"],
+            width=38,
+            height=34,
             fg_color="transparent",
             border_width=1,
-            text_color=("gray10", "gray90"),
             command=self._open_settings,
-        ).grid(row=0, column=1, sticky="e")
+        )
+        welcome_settings_btn.grid(row=0, column=1, sticky="e")
+        self._attach_button_tooltip(welcome_settings_btn, lambda: t("Settings"))
 
         card = ctk.CTkFrame(container, corner_radius=16, width=640)
         card.grid(row=1, column=0, padx=24, pady=(8, 24))
@@ -1877,29 +2002,80 @@ class GenealogyApp(ctk.CTk):
                 else t("Show people panel (Ctrl+B)")
             ),
         )
-        ctk.CTkButton(
-            header, text=t("New"), width=74, command=self._new_file
-        ).grid(row=0, column=1, padx=(4, 4), pady=(12, 4))
-        ctk.CTkButton(
-            header, text=t("Open"), width=82, command=self._open_file_dialog
-        ).grid(row=0, column=2, padx=4, pady=(12, 4))
-        ctk.CTkButton(
-            header, text=t("Save as"), width=96, command=self._save_file_as
-        ).grid(row=0, column=3, padx=(4, 12), pady=(12, 4))
+        new_btn = ctk.CTkButton(
+            header,
+            text="",
+            image=self._ui_icons["new_file"],
+            width=36,
+            height=30,
+            fg_color="transparent",
+            border_width=1,
+            command=self._new_file,
+        )
+        new_btn.grid(row=0, column=1, padx=(2, 4), pady=(12, 4))
+        self._attach_button_tooltip(new_btn, lambda: t("New"))
+
+        open_btn = ctk.CTkButton(
+            header,
+            text="",
+            image=self._ui_icons["open_folder"],
+            width=36,
+            height=30,
+            fg_color="transparent",
+            border_width=1,
+            command=self._open_file_dialog,
+        )
+        open_btn.grid(row=0, column=2, padx=4, pady=(12, 4))
+        self._attach_button_tooltip(open_btn, lambda: t("Open"))
+
+        save_as_btn = ctk.CTkButton(
+            header,
+            text="",
+            image=self._ui_icons["save"],
+            width=36,
+            height=30,
+            fg_color="transparent",
+            border_width=1,
+            command=self._save_file_as,
+        )
+        save_as_btn.grid(row=0, column=3, padx=(4, 10), pady=(12, 4))
+        self._attach_button_tooltip(save_as_btn, lambda: t("Save as"))
+
         self.title_entry = ctk.CTkEntry(
             header,
             placeholder_text=t("Family tree title"),
             font=ctk.CTkFont(size=20, weight="bold"),
         )
         self.title_entry.insert(0, self.store.title if self.store else "")
-        self.title_entry.grid(row=0, column=4, padx=(4, 8), pady=(12, 4), sticky="ew")
+        self.title_entry.grid(row=0, column=4, padx=(4, 6), pady=(12, 4), sticky="ew")
         self.title_entry.bind("<FocusOut>", self._save_title)
-        ctk.CTkButton(header, text=t("Save title"), width=108, command=self._save_title).grid(
-            row=0, column=5, padx=6, pady=(12, 4)
+        self.title_entry.bind("<Return>", self._save_title)
+
+        save_title_btn = ctk.CTkButton(
+            header,
+            text="",
+            image=self._ui_icons["check"],
+            width=36,
+            height=30,
+            fg_color="transparent",
+            border_width=1,
+            command=self._save_title,
         )
-        ctk.CTkButton(header, text=t("Settings"), width=104, command=self._open_settings).grid(
-            row=0, column=6, padx=(6, 6), pady=(12, 4)
+        save_title_btn.grid(row=0, column=5, padx=4, pady=(12, 4))
+        self._attach_button_tooltip(save_title_btn, lambda: t("Save title"))
+
+        settings_btn = ctk.CTkButton(
+            header,
+            text="",
+            image=self._ui_icons["settings"],
+            width=36,
+            height=30,
+            fg_color="transparent",
+            border_width=1,
+            command=self._open_settings,
         )
+        settings_btn.grid(row=0, column=6, padx=(4, 4), pady=(12, 4))
+        self._attach_button_tooltip(settings_btn, lambda: t("Settings"))
         self.toggle_detail_button = ctk.CTkButton(
             header,
             text="",
@@ -2078,29 +2254,36 @@ class GenealogyApp(ctk.CTk):
         self._graph_toolbar_layout = None
 
         zoom_out = ctk.CTkButton(
-            flow, text="−", width=38, command=lambda: self._zoom_graph(0.82)
+            flow, text="−", width=36, command=lambda: self._zoom_graph(0.82)
         )
         zoom_in = ctk.CTkButton(
-            flow, text="+", width=38, command=lambda: self._zoom_graph(1.22)
+            flow, text="+", width=36, command=lambda: self._zoom_graph(1.22)
         )
         fit_btn = ctk.CTkButton(
-            flow, text=t("Fit"), width=102, command=self._fit_graph
-        )
-        root_btn = ctk.CTkButton(
-            flow, text=t("Root"), width=72, command=self._center_graph_root
-        )
-        edit_btn = ctk.CTkButton(
             flow,
-            text=t("Edit selected person"),
-            width=162,
-            command=self._focus_person_editor,
+            text="",
+            image=self._ui_icons["fit_white"],
+            width=36,
+            command=self._fit_graph,
         )
+        self._attach_button_tooltip(fit_btn, lambda: t("Fit"))
+        root_btn = ctk.CTkButton(
+            flow,
+            text="",
+            image=self._ui_icons["center_root_white"],
+            width=36,
+            command=self._center_graph_root,
+        )
+        self._attach_button_tooltip(root_btn, lambda: t("Root"))
         pdf_btn = ctk.CTkButton(
             flow,
-            text=t("Export PDF"),
-            width=96,
+            text="PDF",
+            image=self._ui_icons["export_pdf_white"],
+            compound="left",
+            width=68,
             command=self._export_graph_pdf,
         )
+        self._attach_button_tooltip(pdf_btn, lambda: t("Export PDF"))
         self.depth_menu = ctk.CTkOptionMenu(
             flow,
             values=[t("Depth: All")],
@@ -2126,12 +2309,11 @@ class GenealogyApp(ctk.CTk):
             command=self._open_lineage_filter_dialog,
         )
         self.graph_toolbar_items = [
-            (zoom_out, 38),
-            (zoom_in, 38),
-            (fit_btn, 102),
-            (root_btn, 72),
-            (edit_btn, 162),
-            (pdf_btn, 96),
+            (zoom_out, 36),
+            (zoom_in, 36),
+            (fit_btn, 36),
+            (root_btn, 36),
+            (pdf_btn, 68),
             (self.depth_menu, 142),
             (self.siblings_button, 150),
             (self.side_branches_button, 156),
@@ -4772,9 +4954,6 @@ class GenealogyApp(ctk.CTk):
         parents_frame.grid_columnconfigure(0, weight=1, uniform="parents")
         parents_frame.grid_columnconfigure(1, weight=1, uniform="parents")
         people = self.store.list_people()
-        self.parent_choice_values = [_no_person_label()] + [
-            f'{item["id"]} | {self._display_name(item)}' for item in people
-        ]
         for column, (field, label) in enumerate(
             (("fatherId", t("Father")), ("motherId", t("Mother")))
         ):
@@ -4827,7 +5006,7 @@ class GenealogyApp(ctk.CTk):
         self.person_photos_container = ctk.CTkScrollableFrame(
             photos_section,
             orientation="horizontal",
-            height=212,
+            height=184,
         )
         self.person_photos_container.grid(row=1, column=0, sticky="ew")
         self._refresh_person_photos(person["id"])
@@ -4866,19 +5045,21 @@ class GenealogyApp(ctk.CTk):
         )
         delete_btn = ctk.CTkButton(
             actions,
-            text=t("Delete person"),
-            width=116,
+            text="",
+            image=self._ui_icons["trash_white"],
+            width=38,
             fg_color="#a64242",
             hover_color="#873737",
             command=self._delete_selected_person,
         )
+        self._attach_button_tooltip(delete_btn, lambda: t("Delete person"))
         self.detail_action_items = [
             (father_btn, 84),
             (mother_btn, 88),
             (partner_btn, 96),
             (sibling_btn, 116),
             (child_btn, 102),
-            (delete_btn, 116),
+            (delete_btn, 38),
         ]
         self.after_idle(self._on_detail_canvas_configure)
 
@@ -4975,24 +5156,34 @@ class GenealogyApp(ctk.CTk):
                 justify="center",
                 height=34,
             ).grid(row=1, column=0, padx=4, pady=(0, 5), sticky="ew")
-            ctk.CTkButton(
-                card,
-                text=t("Edit crop"),
-                height=25,
+            photo_actions = ctk.CTkFrame(card, fg_color="transparent")
+            photo_actions.grid(row=2, column=0, padx=5, pady=(0, 5), sticky="ew")
+            photo_actions.grid_columnconfigure(0, weight=1)
+            photo_actions.grid_columnconfigure(1, weight=1)
+            crop_btn = ctk.CTkButton(
+                photo_actions,
+                text="",
+                image=self._ui_icons["crop_white"],
+                height=26,
                 command=lambda photo_id=photo_info["id"], pid=person_id: self._edit_person_photo(
                     photo_id, pid
                 ),
-            ).grid(row=2, column=0, padx=5, pady=(0, 4), sticky="ew")
-            ctk.CTkButton(
-                card,
-                text=t("Remove"),
-                height=25,
+            )
+            crop_btn.grid(row=0, column=0, padx=(0, 3), sticky="ew")
+            self._attach_button_tooltip(crop_btn, lambda: t("Edit crop"))
+            remove_btn = ctk.CTkButton(
+                photo_actions,
+                text="",
+                image=self._ui_icons["trash_white"],
+                height=26,
                 fg_color="#a64242",
                 hover_color="#873737",
                 command=lambda photo_id=photo_info["id"], pid=person_id: self._remove_person_photo(
                     photo_id, pid
                 ),
-            ).grid(row=3, column=0, padx=5, pady=(0, 5), sticky="ew")
+            )
+            remove_btn.grid(row=0, column=1, padx=(3, 0), sticky="ew")
+            self._attach_button_tooltip(remove_btn, lambda: t("Remove"))
 
     def _remove_person_photo(self, photo_id: str, person_id: str) -> None:
         if self.store is None:
@@ -5284,13 +5475,18 @@ class GenealogyApp(ctk.CTk):
                 self.family_link_labels.append(children_label)
                 children_label.bind("<Button-1>", open_dialog)
 
-            ctk.CTkButton(
+            edit_union_btn = ctk.CTkButton(
                 card,
-                text=t("Edit"),
-                width=66,
-                height=26,
+                text="",
+                image=self._ui_icons["edit_white"],
+                width=34,
+                height=28,
                 command=lambda fid=family_id: self._edit_family_dialog(fid),
-            ).grid(row=0, column=1, rowspan=2 if child_names else 1, padx=(4, 8), pady=6)
+            )
+            edit_union_btn.grid(
+                row=0, column=1, rowspan=2 if child_names else 1, padx=(4, 8), pady=6
+            )
+            self._attach_button_tooltip(edit_union_btn, lambda: t("Edit"))
 
     def _edit_family_dialog(self, family_id: str) -> None:
         if self.store is None:
@@ -5904,14 +6100,10 @@ class GenealogyApp(ctk.CTk):
         choices = [_no_person_label()]
         for person in self.store.list_people():
             choices.append(f'{person["id"]} | {self._display_name(person)}')
-        self.parent_choice_values = choices
         return choices
 
     def _sync_parent_choices(self) -> None:
         people = self.store.list_people()
-        self.parent_choice_values = [_no_person_label()] + [
-            f'{person["id"]} | {self._display_name(person)}' for person in people
-        ]
         for key, picker in list(self.parent_menus.items()):
             if picker.winfo_exists():
                 picker.set_people(people)
