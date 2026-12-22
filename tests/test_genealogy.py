@@ -573,6 +573,176 @@ class GraphRoutingTests(unittest.TestCase):
                         f"Connectors intersect: {first} and {second}",
                     )
 
+    def test_multiple_partners_split_above_and_below_without_wrapping_cards(self):
+        people = [
+            {"id": pid}
+            for pid in (
+                "petr",
+                "mother",
+                "michal",
+                "katerina",
+                "veronika",
+                "child_k",
+                "child_v",
+            )
+        ]
+        families = [
+            {
+                "id": "f_parents",
+                "partner1Id": "petr",
+                "partner2Id": "mother",
+                "children": [{"childId": "michal"}],
+            },
+            {
+                "id": "f_kat",
+                "partner1Id": "michal",
+                "partner2Id": "katerina",
+                "children": [{"childId": "child_k"}],
+            },
+            {
+                "id": "f_ver",
+                "partner1Id": "michal",
+                "partner2Id": "veronika",
+                "children": [{"childId": "child_v"}],
+            },
+        ]
+        for root_id in ("michal", "petr"):
+            layout = build_graph_layout(people, root_id, families)
+            # One partner is placed above Michal and one below, with their children matching vertically.
+            self.assertLess(layout["veronika"][1], layout["michal"][1])
+            self.assertGreater(layout["katerina"][1], layout["michal"][1])
+            self.assertLess(layout["child_v"][1], layout["child_k"][1])
+
+            column_step, card_height, row_step = graph_routing_dimensions(layout, families)
+            max_generation = max(generation for generation, _row in layout.values())
+            positions = {
+                person_id: (
+                    48 + (max_generation - generation) * column_step + 135,
+                    48 + row * row_step + card_height / 2,
+                )
+                for person_id, (generation, row) in layout.items()
+            }
+            routes = route_family_connectors(
+                layout,
+                families,
+                positions,
+                card_width=270,
+                card_height=card_height,
+                column_step=column_step,
+                grid_step=8,
+                clearance=10,
+            )
+            self.assertEqual(
+                sum(len(spoke.bridges) for route in routes for spoke in route.spokes),
+                0,
+            )
+            for route in routes:
+                for spoke in route.spokes:
+                    self.assertLessEqual(
+                        len(spoke.points) - 2,
+                        1,
+                        f"Unexpected extra bend for {spoke.person_id} ({root_id}): {spoke.points}",
+                    )
+
+    def test_asymmetric_ancestor_tree_keeps_parents_compact_and_avoids_bridges(self):
+        # Father has deep multi-generation ancestors; mother has none; root has
+        # two partners who each have their own father (exact scenario that used
+        # to trap partner2's father between father and mother and force a bridge).
+        people = [
+            {"id": pid}
+            for pid in (
+                "root",
+                "father",
+                "mother",
+                "p1",
+                "p1_dad",
+                "p2",
+                "p2_dad",
+            )
+        ]
+        families = [
+            {
+                "id": "f_root_parents",
+                "partner1Id": "father",
+                "partner2Id": "mother",
+                "children": [{"childId": "root"}],
+            },
+            {
+                "id": "f_p1",
+                "partner1Id": "root",
+                "partner2Id": "p1",
+                "children": [],
+            },
+            {
+                "id": "f_p2",
+                "partner1Id": "root",
+                "partner2Id": "p2",
+                "children": [],
+            },
+            {
+                "id": "f_p1_dad",
+                "partner1Id": "p1_dad",
+                "partner2Id": None,
+                "children": [{"childId": "p1"}],
+            },
+            {
+                "id": "f_p2_dad",
+                "partner1Id": "p2_dad",
+                "partner2Id": None,
+                "children": [{"childId": "p2"}],
+            },
+        ]
+        # Build a 4-generation binary ancestor tree behind father (14 ancestors).
+        frontier = ["father"]
+        for gen in range(3):
+            next_frontier = []
+            for idx, child_id in enumerate(frontier):
+                dad = f"anc_{gen}_{idx}_m"
+                mom = f"anc_{gen}_{idx}_f"
+                people.extend([{"id": dad}, {"id": mom}])
+                families.append(
+                    {
+                        "id": f"fam_{gen}_{idx}",
+                        "partner1Id": dad,
+                        "partner2Id": mom,
+                        "children": [{"childId": child_id}],
+                    }
+                )
+                next_frontier.extend([dad, mom])
+            frontier = next_frontier
+
+        layout = build_graph_layout(people, "root", families)
+        # Mother stays right next to father in Gen 1 instead of being pushed below
+        # father's entire Gen 2-4 ancestor tree.
+        self.assertAlmostEqual(layout["mother"][1] - layout["father"][1], 1.2, places=3)
+        # Neither partner's father is trapped between father and mother.
+        self.assertLess(layout["p2_dad"][1], layout["father"][1])
+        self.assertGreater(layout["p1_dad"][1], layout["mother"][1])
+
+        column_step, card_height, row_step = graph_routing_dimensions(layout, families)
+        max_generation = max(generation for generation, _row in layout.values())
+        positions = {
+            person_id: (
+                48 + (max_generation - generation) * column_step + 135,
+                48 + row * row_step + card_height / 2,
+            )
+            for person_id, (generation, row) in layout.items()
+        }
+        routes = route_family_connectors(
+            layout,
+            families,
+            positions,
+            card_width=270,
+            card_height=card_height,
+            column_step=column_step,
+            grid_step=8,
+            clearance=10,
+        )
+        self.assertEqual(
+            sum(len(spoke.bridges) for route in routes for spoke in route.spokes),
+            0,
+        )
+
 
 def _segments_intersect(
     first_start: tuple[float, float],
@@ -640,6 +810,46 @@ class GenealogyStoreTests(unittest.TestCase):
             ValueError, re.escape(t("Cannot create a cycle in the family tree."))
         ):
             self.store.save_person(father_id, {"fatherId": child_id})
+
+    def test_add_partner_creates_new_or_links_existing_with_union_type(self):
+        jan_id = self.store.add_person(
+            {"firstName": "Jan", "lastName": "Novák", "gender": "male", "lineage": "other"}
+        )
+
+        # Create a brand new partner with explicit union type.
+        marie_id, family_id = self.store.add_partner(
+            jan_id,
+            union_type="marriage",
+            partner_values={"firstName": "Marie", "lastName": "Nováková", "gender": "female"},
+        )
+        marie = self.store.get_person(marie_id)
+        self.assertIsNotNone(marie)
+        self.assertEqual(marie["firstName"], "Marie")
+        self.assertEqual(marie["gender"], "female")
+        families = self.store.list_families(jan_id)
+        created = next(f for f in families if f["id"] == family_id)
+        self.assertEqual(created["unionType"], "marriage")
+        self.assertEqual(created["partner1Role"], "father")
+        self.assertEqual(created["partner2Role"], "mother")
+
+        # Link an existing person of the same gender -> roles normalize cleanly to 'parent'.
+        petr_id = self.store.add_person({"firstName": "Petr", "gender": "male"})
+        linked_id, fam2_id = self.store.add_partner(
+            jan_id, union_type="partnership", partner_id=petr_id
+        )
+        self.assertEqual(linked_id, petr_id)
+        fam2 = next(f for f in self.store.list_families(jan_id) if f["id"] == fam2_id)
+        self.assertEqual(fam2["unionType"], "partnership")
+        self.assertEqual(fam2["partner1Role"], "parent")
+        self.assertEqual(fam2["partner2Role"], "parent")
+
+        # Empty partner values fall back to localized placeholder name.
+        anon_id, _ = self.store.add_partner(jan_id, union_type="unmarried")
+        self.assertEqual(self.store.get_person(anon_id)["firstName"], t("New partner"))
+
+        # Self-partnership is rejected.
+        with self.assertRaises(ValueError):
+            self.store.add_partner(jan_id, partner_id=jan_id)
 
     def test_lineages_are_stored_in_database_and_survive_backup(self):
         keys = [item["key"] for item in self.store.list_lineages()]

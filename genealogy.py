@@ -159,16 +159,18 @@ class _RowNode:
         self.person_id = person_id
         self.ancestors: list[_RowNode] = []
         self.descendants: list[_RowNode] = []
-        self.companions: list[_RowNode] = []
-        self.ancestor_breadth = 0.0
-        self.descendant_breadth = 0.0
-        self.primary_breadth = 1.0
-        self.family_breadth = 1.0
-        self.breadth = 1.0
-        self.row = 0.0
+        self.above_companions: list[_RowNode] = []
+        self.below_companions: list[_RowNode] = []
+        self.rel_rows: dict[str, float] = {}
+        self.bounds: dict[int, tuple[float, float]] = {}
 
     def children(self) -> list[_RowNode]:
-        return [*self.ancestors, *self.descendants, *self.companions]
+        return [
+            *self.ancestors,
+            *self.descendants,
+            *self.above_companions,
+            *self.below_companions,
+        ]
 
 
 def _spread_rows(
@@ -181,7 +183,8 @@ def _spread_rows(
     subtrees get their own space, so cards in one generation never overlap."""
     parents_of: dict[str, list[str]] = defaultdict(list)
     children_of: dict[str, list[str]] = defaultdict(list)
-    companions_of: dict[str, list[str]] = defaultdict(list)
+    partners_of: dict[str, list[str]] = defaultdict(list)
+    siblings_of: dict[str, list[str]] = defaultdict(list)
 
     def remember(mapping: dict[str, list[str]], key: str, value: str) -> None:
         if value != key and value not in mapping[key]:
@@ -202,13 +205,13 @@ def _spread_rows(
         ]
         for partner_id in partner_ids:
             for other_id in partner_ids:
-                remember(companions_of, partner_id, other_id)
+                remember(partners_of, partner_id, other_id)
             for child_id in child_ids:
                 remember(children_of, partner_id, child_id)
                 remember(parents_of, child_id, partner_id)
         for child_id in child_ids:
             for sibling_id in child_ids:
-                remember(companions_of, child_id, sibling_id)
+                remember(siblings_of, child_id, sibling_id)
 
     visited: set[str] = set()
 
@@ -217,61 +220,149 @@ def _spread_rows(
         node = _RowNode(person_id)
         generation = generations[person_id]
 
-        def collect(candidates: list[str], expected: int) -> list[_RowNode]:
-            # Reserve the whole group first so its members stay peers of each
-            # other instead of becoming one another's companions.
+        def reserve(candidates: list[str], expected: int) -> list[str]:
+            # Reserve all immediate family groups before recursing so partners
+            # are not stolen by a shared child's ancestors and vice versa.
             chosen = [
                 candidate
                 for candidate in candidates
                 if candidate not in visited and generations[candidate] == expected
             ]
             visited.update(chosen)
-            return [build(candidate) for candidate in chosen]
+            return chosen
 
-        node.ancestors = collect(parents_of[person_id], generation + 1)
-        node.descendants = collect(children_of[person_id], generation - 1)
-        node.companions = collect(companions_of[person_id], generation)
+        ancestor_ids = reserve(parents_of[person_id], generation + 1)
+        descendant_ids = reserve(children_of[person_id], generation - 1)
+        partner_ids = reserve(partners_of[person_id], generation)
+        sibling_ids = reserve(siblings_of[person_id], generation)
+
+        node.ancestors = [build(candidate) for candidate in ancestor_ids]
+        node.descendants = [build(candidate) for candidate in descendant_ids]
+        partner_nodes = [build(candidate) for candidate in partner_ids]
+        sibling_nodes = [build(candidate) for candidate in sibling_ids]
+        if len(partner_nodes) >= 2:
+            above_count = len(partner_nodes) // 2
+            split_index = len(partner_nodes) - above_count
+            node.above_companions = partner_nodes[split_index:]
+            node.below_companions = [*partner_nodes[:split_index], *sibling_nodes]
+            above_ids = {item.person_id for item in node.above_companions}
+            below_ids = {item.person_id for item in partner_nodes[:split_index]}
+
+            def descendant_band(desc: _RowNode) -> int:
+                other_parents = set(parents_of[desc.person_id]) - {person_id}
+                if other_parents & above_ids:
+                    return 0
+                if other_parents & below_ids:
+                    return 2
+                return 1
+
+            node.descendants.sort(key=descendant_band)
+        else:
+            node.below_companions = [*partner_nodes, *sibling_nodes]
         return node
 
-    def total(nodes: list[_RowNode]) -> float:
-        return sum(item.breadth for item in nodes) + _ROW_GAP * max(0, len(nodes) - 1)
+    def merge_bounds(
+        target: dict[int, tuple[float, float]],
+        source: dict[int, tuple[float, float]],
+        shift: float,
+    ) -> None:
+        for gen, (lo, hi) in source.items():
+            s_lo = lo + shift
+            s_hi = hi + shift
+            if gen in target:
+                t_lo, t_hi = target[gen]
+                target[gen] = (min(t_lo, s_lo), max(t_hi, s_hi))
+            else:
+                target[gen] = (s_lo, s_hi)
 
-    def measure(node: _RowNode) -> None:
+    def stack_down(
+        nodes: list[_RowNode],
+    ) -> tuple[dict[str, float], dict[int, tuple[float, float]]]:
+        """Pack peer subtrees top-to-bottom using per-generation contours."""
+        combined_rows: dict[str, float] = {}
+        combined_bounds: dict[int, tuple[float, float]] = {}
+        for item in nodes:
+            if not combined_bounds:
+                shift = 0.0
+            else:
+                shared = [g for g in item.bounds if g in combined_bounds]
+                if shared:
+                    shift = max(
+                        combined_bounds[g][1] + _ROW_GAP - item.bounds[g][0]
+                        for g in shared
+                    )
+                else:
+                    max_hi = max(hi for _lo, hi in combined_bounds.values())
+                    min_lo = min(lo for lo, _hi in item.bounds.values())
+                    shift = max_hi + _ROW_GAP - min_lo
+            for pid, row in item.rel_rows.items():
+                combined_rows[pid] = row + shift
+            merge_bounds(combined_bounds, item.bounds, shift)
+        return combined_rows, combined_bounds
+
+    def layout_subtree(node: _RowNode) -> None:
         for child in node.children():
-            measure(child)
-        node.ancestor_breadth = total(node.ancestors)
-        node.descendant_breadth = total(node.descendants)
-        node.primary_breadth = max(1.0, node.descendant_breadth)
-        node.family_breadth = node.primary_breadth + sum(
-            _ROW_GAP + item.breadth for item in node.companions
-        )
-        node.breadth = max(node.ancestor_breadth, node.family_breadth)
+            layout_subtree(child)
 
-    def place(node: _RowNode, start: float) -> None:
-        family_start = start + (node.breadth - node.family_breadth) / 2
-        node.row = family_start + (node.primary_breadth - 1) / 2
-        cursor = family_start + (node.primary_breadth - node.descendant_breadth) / 2
-        for child in node.descendants:
-            place(child, cursor)
-            cursor += child.breadth + _ROW_GAP
-        cursor = family_start + node.primary_breadth + _ROW_GAP
-        for child in node.companions:
-            place(child, cursor)
-            cursor += child.breadth + _ROW_GAP
+        g_self = generations[node.person_id]
+        rel_rows: dict[str, float] = {}
+        core_bounds: dict[int, tuple[float, float]] = {}
+
         if node.ancestors:
-            ancestor_start = node.row + 0.5 - node.ancestor_breadth / 2
-            ancestor_start = max(
-                start, min(start + node.breadth - node.ancestor_breadth, ancestor_start)
-            )
-            cursor = ancestor_start
-            for child in node.ancestors:
-                place(child, cursor)
-                cursor += child.breadth + _ROW_GAP
+            anc_rows, anc_bounds = stack_down(node.ancestors)
+            parent_rows = [anc_rows[child.person_id] for child in node.ancestors]
+            node_row = (min(parent_rows) + max(parent_rows)) / 2
+            rel_rows.update(anc_rows)
+            merge_bounds(core_bounds, anc_bounds, 0.0)
+        else:
+            node_row = 0.0
 
-    def flatten(node: _RowNode, rows: dict[str, float]) -> None:
-        rows[node.person_id] = node.row
-        for child in node.children():
-            flatten(child, rows)
+        rel_rows[node.person_id] = node_row
+        merge_bounds(core_bounds, {g_self: (node_row, node_row + 1.0)}, 0.0)
+
+        if node.descendants:
+            desc_rows, desc_bounds = stack_down(node.descendants)
+            child_rows = [desc_rows[child.person_id] for child in node.descendants]
+            desc_center = (min(child_rows) + max(child_rows)) / 2
+            desc_shift = node_row - desc_center
+            for pid, row in desc_rows.items():
+                rel_rows[pid] = row + desc_shift
+            merge_bounds(core_bounds, desc_bounds, desc_shift)
+
+        if node.above_companions:
+            above_rows, above_bounds = stack_down(node.above_companions)
+            shared = [g for g in above_bounds if g in core_bounds]
+            if shared:
+                above_shift = min(
+                    core_bounds[g][0] - _ROW_GAP - above_bounds[g][1]
+                    for g in shared
+                )
+            else:
+                above_shift = node_row - _ROW_GAP - max(
+                    hi for _lo, hi in above_bounds.values()
+                )
+            for pid, row in above_rows.items():
+                rel_rows[pid] = row + above_shift
+            merge_bounds(core_bounds, above_bounds, above_shift)
+
+        if node.below_companions:
+            below_rows, below_bounds = stack_down(node.below_companions)
+            shared = [g for g in below_bounds if g in core_bounds]
+            if shared:
+                below_shift = max(
+                    core_bounds[g][1] + _ROW_GAP - below_bounds[g][0]
+                    for g in shared
+                )
+            else:
+                below_shift = node_row + 1.0 + _ROW_GAP - min(
+                    lo for lo, _hi in below_bounds.values()
+                )
+            for pid, row in below_rows.items():
+                rel_rows[pid] = row + below_shift
+            merge_bounds(core_bounds, below_bounds, below_shift)
+
+        node.rel_rows = rel_rows
+        node.bounds = core_bounds
 
     rows: dict[str, float] = {}
     offset = 0.0
@@ -281,10 +372,13 @@ def _spread_rows(
         if start in visited:
             continue
         tree = build(start)
-        measure(tree)
-        place(tree, offset)
-        flatten(tree, rows)
-        offset += tree.breadth + 2 * _ROW_GAP
+        layout_subtree(tree)
+        min_tree_row = min(tree.rel_rows.values(), default=0.0)
+        max_tree_row = max(tree.rel_rows.values(), default=0.0)
+        shift = offset - min_tree_row
+        for pid, row in tree.rel_rows.items():
+            rows[pid] = row + shift
+        offset += (max_tree_row - min_tree_row + 1.0) + 2 * _ROW_GAP
 
     # Cards from different subtrees may still meet in one column.
     by_generation: dict[int, list[str]] = defaultdict(list)
@@ -1742,6 +1836,86 @@ class GenealogyStore:
                     self._insert_family_child(family_id, person_id, "unknown", False)
                     self._insert_family_child(family_id, new_id, "unknown", False)
         return new_id
+
+    def add_partner(
+        self,
+        person_id: str,
+        *,
+        union_type: str = "marriage",
+        partner_id: str | None = None,
+        partner_values: dict[str, Any] | None = None,
+        person_role: str | None = None,
+        partner_role: str | None = None,
+    ) -> tuple[str, str]:
+        """Link ``person_id`` with a new or existing partner in a union.
+
+        Returns ``(partner_person_id, family_id)``.
+        """
+        anchor = self.get_person(person_id)
+        if anchor is None:
+            raise ValueError(t("Selected person is no longer in the family tree."))
+        if union_type not in UNION_TYPES:
+            raise ValueError(t("Unknown union type."))
+
+        new_person_values: dict[str, Any] | None = None
+        if partner_id is not None:
+            if partner_id == person_id:
+                raise ValueError(t("A person cannot be their own partner."))
+            existing_partner = self.get_person(partner_id)
+            if existing_partner is None:
+                raise ValueError(
+                    t("Selected partner does not exist in the family tree.")
+                )
+            resolved_partner_id = partner_id
+            partner_gender = existing_partner.get("gender") or ""
+        else:
+            cleaned = self._clean_person(partner_values or {})
+            if not cleaned["firstName"] and not cleaned["lastName"]:
+                cleaned["firstName"] = t("New partner")
+            if not cleaned["lineage"] or cleaned["lineage"] == "other":
+                cleaned["lineage"] = (
+                    (partner_values or {}).get("lineage")
+                    or anchor.get("lineage")
+                    or "other"
+                )
+            resolved_partner_id = str(uuid.uuid4())
+            partner_gender = cleaned["gender"]
+            new_person_values = cleaned
+
+        def role_for_gender(gender: str) -> str:
+            if gender == "male":
+                return "father"
+            if gender == "female":
+                return "mother"
+            return "parent"
+
+        p1_role = person_role if person_role is not None else role_for_gender(anchor.get("gender") or "")
+        p2_role = partner_role if partner_role is not None else role_for_gender(partner_gender)
+        if p1_role not in PARENT_ROLES or p2_role not in PARENT_ROLES:
+            raise ValueError(t("Unknown parent role."))
+        if p1_role == p2_role and p1_role != "parent":
+            p1_role = "parent"
+            p2_role = "parent"
+
+        with self.connection:
+            if new_person_values is not None:
+                self._insert_person(resolved_partner_id, new_person_values)
+                if (
+                    new_person_values["birth"]
+                    or new_person_values["death"]
+                    or new_person_values["place"]
+                    or new_person_values["occupation"]
+                ):
+                    self._apply_legacy_events(resolved_partner_id, new_person_values)
+            family_id = self._create_family_row(
+                person_id,
+                resolved_partner_id,
+                union_type,
+                p1_role,
+                p2_role,
+                "union",
+            )
+        return resolved_partner_id, family_id
 
     def _apply_legacy_events(self, person_id: str, values: dict[str, Any]) -> None:
         for field, event_type in (("birth", "birth"), ("death", "death")):

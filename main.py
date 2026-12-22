@@ -2,24 +2,27 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 import json
 from io import BytesIO
 from math import ceil
+import os
 from pathlib import Path
 import re
 import sqlite3
+import subprocess
 import sys
 import tempfile
 import threading
 import tkinter as tk
-from tkinter import filedialog, messagebox
+from tkinter import filedialog, font as tkfont, messagebox
 from typing import Any
 import webbrowser
 
 import customtkinter as ctk
 
 from file_support import (
+    UI_SCALE_PREFERENCES,
     default_database_path,
     default_user_dir,
     discover_startup_files,
@@ -28,7 +31,9 @@ from file_support import (
     load_appearance_mode,
     load_auto_check_updates,
     load_language_preference,
+    load_show_people_panel,
     load_skipped_update_version,
+    load_ui_scale_preference,
     open_filetypes,
     record_recent_file,
     register_windows_file_association,
@@ -37,7 +42,9 @@ from file_support import (
     save_auto_check_updates,
     save_filetypes,
     save_language_preference,
+    save_show_people_panel,
     save_skipped_update_version,
+    save_ui_scale_preference,
     supports_windows_file_association,
     unregister_windows_file_association,
 )
@@ -172,6 +179,292 @@ MINIMAP_WIDTH = 220
 MINIMAP_HEIGHT = 140
 MINIMAP_PADDING = 8.0
 MINIMAP_MARGIN = 12.0
+
+
+def _parse_xft_dpi(xrdb_output: str) -> float | None:
+    """Extract numeric ``Xft.dpi`` value from ``xrdb -query`` output."""
+    match = re.search(r"^\s*Xft\.dpi\s*:\s*([0-9]+(?:\.[0-9]+)?)", xrdb_output, re.M)
+    if not match:
+        return None
+    try:
+        dpi = float(match.group(1))
+    except ValueError:
+        return None
+    return dpi if 48.0 <= dpi <= 600.0 else None
+
+
+def _query_xft_dpi() -> float | None:
+    if not sys.platform.startswith("linux"):
+        return None
+    try:
+        result = subprocess.run(
+            ["xrdb", "-query"],
+            capture_output=True,
+            text=True,
+            timeout=1.5,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if result.returncode != 0:
+        return None
+    return _parse_xft_dpi(result.stdout or "")
+
+
+def _snap_ui_scale(raw: float) -> float:
+    clamped = max(1.0, min(2.5, float(raw)))
+    return round(clamped * 4.0) / 4.0
+
+
+def _detect_auto_ui_scale(
+    *,
+    platform: str | None = None,
+    env: Mapping[str, str] | None = None,
+    xft_dpi: float | None = None,
+    tk_dpi: float | None = None,
+    screen_width: int = 0,
+    screen_height: int = 0,
+    screen_mm_width: int = 0,
+) -> float:
+    """Determine automatic CustomTkinter widget/window scaling for HiDPI / 4K monitors."""
+    active_platform = sys.platform if platform is None else platform
+    active_env = os.environ if env is None else env
+
+    override = str(active_env.get("LINEAGE_SCALE") or "").strip()
+    if override:
+        try:
+            parsed = float(override)
+            if 0.75 <= parsed <= 3.0:
+                return round(parsed, 2)
+        except ValueError:
+            pass
+
+    # Windows and macOS already receive OS-level DPI scaling inside CustomTkinter/Tk.
+    if not active_platform.startswith("linux"):
+        return 1.0
+
+    for var in ("QT_SCALE_FACTOR", "GDK_SCALE"):
+        raw_val = str(active_env.get(var) or "").strip()
+        if not raw_val:
+            continue
+        try:
+            factor = float(raw_val)
+            if factor > 1.05:
+                return _snap_ui_scale(factor)
+        except ValueError:
+            pass
+
+    qt_screen_scales = str(active_env.get("QT_SCREEN_SCALE_FACTORS") or "").strip()
+    if qt_screen_scales:
+        match = re.search(r"([0-9]+(?:\.[0-9]+)?)", qt_screen_scales)
+        if match:
+            try:
+                factor = float(match.group(1))
+                if factor > 1.05:
+                    return _snap_ui_scale(factor)
+            except ValueError:
+                pass
+
+    if xft_dpi is not None and xft_dpi > 102.0:
+        return _snap_ui_scale(xft_dpi / 96.0)
+
+    if tk_dpi is not None and tk_dpi > 106.0:
+        return _snap_ui_scale(tk_dpi / 96.0)
+
+    if screen_width >= 2560 and screen_mm_width > 0:
+        physical_dpi = screen_width / (screen_mm_width / 25.4)
+        if physical_dpi >= 120.0:
+            return _snap_ui_scale(physical_dpi / 96.0)
+
+    if screen_width >= 3200 and screen_height >= 1800:
+        return 1.5
+
+    return 1.0
+
+
+def _resolve_ui_scale(preference: str, auto_scale: float) -> float:
+    if preference == "auto":
+        return auto_scale
+    try:
+        parsed = float(preference)
+        if 0.75 <= parsed <= 2.5:
+            return parsed
+    except (TypeError, ValueError):
+        pass
+    return auto_scale
+
+
+def _prune_dead_scaling_callbacks() -> None:
+    """Drop CustomTkinter scaling callbacks bound to already-destroyed widgets."""
+    widgets_dict = getattr(ctk.ScalingTracker, "window_widgets_dict", None)
+    dpi_dict = getattr(ctk.ScalingTracker, "window_dpi_scaling_dict", None)
+    if not isinstance(widgets_dict, dict):
+        return
+    for window in list(widgets_dict.keys()):
+        try:
+            window_alive = bool(window.winfo_exists())
+        except Exception:
+            window_alive = False
+        if not window_alive:
+            widgets_dict.pop(window, None)
+            if isinstance(dpi_dict, dict):
+                dpi_dict.pop(window, None)
+            continue
+        alive_callbacks = []
+        for callback in list(widgets_dict.get(window, ())):
+            owner = getattr(callback, "__self__", None)
+            if owner is not None and hasattr(owner, "winfo_exists"):
+                try:
+                    if not owner.winfo_exists():
+                        continue
+                except Exception:
+                    continue
+            alive_callbacks.append(callback)
+        widgets_dict[window] = alive_callbacks
+
+
+def _resolve_canvas_font_family(
+    tk_default_family: str | None = None,
+    theme_family: str | None = None,
+) -> str:
+    """Return a concrete scalable font family name (never a Tk named-font alias)."""
+    for candidate in (tk_default_family, theme_family, "DejaVu Sans", "Helvetica"):
+        cleaned = str(candidate or "").strip()
+        if cleaned and not cleaned.startswith("Tk"):
+            return cleaned
+    return "Helvetica"
+
+
+def _graph_font_sizes(
+    render_scale: float, display_scale: float = 1.0
+) -> dict[str, int]:
+    """Return pixel font sizes for all text elements drawn on the graph canvas."""
+    rs = max(0.3, float(render_scale))
+    ds = max(0.75, float(display_scale))
+    return {
+        "empty": max(14, round(20 * ds)),
+        "hub": max(7, round(12 * rs)),
+        "generation": max(8, round(18 * rs)),
+        "card": max(7, round(22 * rs)),
+        "initials": max(7, round(18 * rs)),
+        "branch": max(8, round(17 * rs)),
+        "photo_label": max(11, round(15 * ds)),
+    }
+
+
+def _graph_line_width(render_scale: float) -> int:
+    """Return stroke width in pixels for connector lines between graph cards."""
+    rs = max(0.3, float(render_scale))
+    return max(2, round(2.6 * rs))
+
+
+def _bridge_radius(render_scale: float) -> float:
+    """Return half-width in pixels for connector crossing arches (bridges)."""
+    rs = max(0.3, float(render_scale))
+    return max(5.5, 7.0 * rs)
+
+
+def _split_spoke_for_bridges(
+    points: Sequence[tuple[float, float]],
+    bridges: Sequence[Any],
+    radius: float,
+) -> tuple[list[tuple[tuple[float, float], ...]], list[tuple[float, float, str, float]]]:
+    """Split an orthogonal spoke polyline around its bridge crossings.
+
+    Returns ``(polylines, arches)`` where each polyline stops cleanly before
+    every bridge so the crossed line stays unbroken underneath, and each arch
+    is ``(bx, by, orientation, effective_radius)``.
+    """
+    if not bridges or len(points) < 2:
+        return ([tuple(points)] if len(points) >= 2 else [], [])
+
+    polylines: list[tuple[tuple[float, float], ...]] = []
+    arches: list[tuple[float, float, str, float]] = []
+    current: list[tuple[float, float]] = [points[0]]
+
+    for (x1, y1), (x2, y2) in zip(points, points[1:]):
+        if abs(y1 - y2) < 1e-3:
+            lo, hi = (x1, x2) if x1 < x2 else (x2, x1)
+            seg_bridges = [
+                b for b in bridges
+                if b.orientation == "horizontal"
+                and abs(b.point[1] - y1) < 1e-3
+                and lo < b.point[0] < hi
+            ]
+            seg_bridges.sort(key=lambda b: b.point[0], reverse=(x2 < x1))
+            direction = 1.0 if x2 > x1 else -1.0
+            for b in seg_bridges:
+                bx, by = b.point
+                max_r = min(abs(bx - current[-1][0]), abs(x2 - bx)) * 0.9
+                r = min(radius, max_r)
+                if r < 1.5:
+                    continue
+                current.append((bx - direction * r, by))
+                if len(current) >= 2:
+                    polylines.append(tuple(current))
+                arches.append((bx, by, "horizontal", r))
+                current = [(bx + direction * r, by)]
+            current.append((x2, y2))
+        elif abs(x1 - x2) < 1e-3:
+            lo, hi = (y1, y2) if y1 < y2 else (y2, y1)
+            seg_bridges = [
+                b for b in bridges
+                if b.orientation == "vertical"
+                and abs(b.point[0] - x1) < 1e-3
+                and lo < b.point[1] < hi
+            ]
+            seg_bridges.sort(key=lambda b: b.point[1], reverse=(y2 < y1))
+            direction = 1.0 if y2 > y1 else -1.0
+            for b in seg_bridges:
+                bx, by = b.point
+                max_r = min(abs(by - current[-1][1]), abs(y2 - by)) * 0.9
+                r = min(radius, max_r)
+                if r < 1.5:
+                    continue
+                current.append((bx, by - direction * r))
+                if len(current) >= 2:
+                    polylines.append(tuple(current))
+                arches.append((bx, by, "vertical", r))
+                current = [(bx, by + direction * r)]
+            current.append((x2, y2))
+        else:
+            current.append((x2, y2))
+
+    if len(current) >= 2:
+        polylines.append(tuple(current))
+    return polylines, arches
+
+
+def _bridge_arch_points(
+    bx: float, by: float, orientation: str, radius: float
+) -> tuple[float, ...]:
+    """Return smooth control points for a bold semicircular crossing arch."""
+    height = radius * 1.1
+    if orientation == "horizontal":
+        return (
+            bx - radius,
+            by,
+            bx - radius * 0.72,
+            by - height * 0.88,
+            bx,
+            by - height,
+            bx + radius * 0.72,
+            by - height * 0.88,
+            bx + radius,
+            by,
+        )
+    return (
+        bx,
+        by - radius,
+        bx + height * 0.88,
+        by - radius * 0.72,
+        bx + height,
+        by,
+        bx + height * 0.88,
+        by + radius * 0.72,
+        bx,
+        by + radius,
+    )
 
 
 def _hex_to_rgb(color: str) -> tuple[int, int, int]:
@@ -489,10 +782,12 @@ class PersonPicker(ctk.CTkFrame):
             activestyle="none",
             borderwidth=0,
             highlightthickness=0,
+            exportselection=False,
             background="#24272b" if dark else "#ffffff",
             foreground="#f2f2f2" if dark else "#20252a",
             selectbackground="#435e76" if dark else "#c9d8e5",
             selectforeground="#ffffff",
+            font=self.app._listbox_font(),
         )
         people_list.grid(row=0, column=0, sticky="nsew")
         scrollbar = ctk.CTkScrollbar(
@@ -584,6 +879,10 @@ class GenealogyApp(ctk.CTk):
         self.welcome_frame: ctk.CTkFrame | None = None
         self.header_frame: ctk.CTkFrame | None = None
         self.workspace_frame: ctk.CTkFrame | None = None
+        self.people_panel: ctk.CTkFrame | None = None
+        self.graph_panel: ctk.CTkFrame | None = None
+        self.people_panel_visible = load_show_people_panel()
+        self.toggle_people_button: ctk.CTkButton | None = None
         self.workspace_built = False
         self.file_path_label: ctk.CTkLabel | None = None
         self.settings_window: ctk.CTkToplevel | None = None
@@ -651,6 +950,9 @@ class GenealogyApp(ctk.CTk):
         self._minimap_state: dict[str, Any] | None = None
         self._minimap_hovered = False
         self._minimap_dragging = False
+        self._canvas_fonts: dict[tuple[int, str], tkfont.Font] = {}
+        self._resolved_canvas_font_family: str | None = None
+        self._detail_scroll_bound = False
         self.lineage_menu: ctk.CTkOptionMenu | None = None
 
         self.title(app_title())
@@ -669,8 +971,24 @@ class GenealogyApp(ctk.CTk):
                 size=(72, 72),
             )
         self.iconphoto(True, self._app_icon)
-        self.geometry("1400x850")
-        self.minsize(1200, 650)
+        try:
+            tk_dpi = float(self.winfo_fpixels("1i"))
+        except tk.TclError:
+            tk_dpi = None
+        self._auto_ui_scale = _detect_auto_ui_scale(
+            xft_dpi=_query_xft_dpi(),
+            tk_dpi=tk_dpi,
+            screen_width=self.winfo_screenwidth(),
+            screen_height=self.winfo_screenheight(),
+            screen_mm_width=self.winfo_screenmmwidth(),
+        )
+        self.ui_scale = _resolve_ui_scale(
+            load_ui_scale_preference(), self._auto_ui_scale
+        )
+        ctk.set_widget_scaling(self.ui_scale)
+        ctk.set_window_scaling(self.ui_scale)
+        self.graph_scale = 0.68
+        self._apply_window_geometry_for_scale()
         self.protocol("WM_DELETE_WINDOW", self._close)
         self.grid_columnconfigure(0, weight=1)
         self.grid_rowconfigure(1, weight=1)
@@ -680,6 +998,8 @@ class GenealogyApp(ctk.CTk):
         self.bind("<Control-O>", self._open_file_dialog)
         self.bind("<Control-Shift-S>", self._save_file_as)
         self.bind("<Control-Shift-s>", self._save_file_as)
+        self.bind("<Control-b>", self._toggle_people_panel)
+        self.bind("<Control-B>", self._toggle_people_panel)
 
         if initial_file is not None:
             if not self._open_database(initial_file, show_errors=True):
@@ -692,6 +1012,97 @@ class GenealogyApp(ctk.CTk):
             self._update_check_job = self.after(
                 1800, lambda: self._start_update_check(manual=False)
             )
+
+    def _apply_window_geometry_for_scale(self) -> None:
+        scale = max(0.75, float(getattr(self, "ui_scale", 1.0)))
+        screen_w = max(800, self.winfo_screenwidth())
+        screen_h = max(600, self.winfo_screenheight())
+        avail_w = max(760, int(screen_w / scale) - 40)
+        avail_h = max(540, int(screen_h / scale) - 80)
+        win_w = min(1400, avail_w)
+        win_h = min(850, avail_h)
+        min_w = min(1100, avail_w)
+        min_h = min(620, avail_h)
+        self.minsize(min_w, min_h)
+        self.geometry(f"{win_w}x{win_h}")
+
+    def _effective_display_scale(self) -> float:
+        try:
+            detected = float(ctk.ScalingTracker.get_widget_scaling(self))
+            if detected > 0:
+                return detected
+        except Exception:
+            pass
+        return max(0.75, float(getattr(self, "ui_scale", 1.0)))
+
+    def _canvas_font_family(self) -> str:
+        cached = getattr(self, "_resolved_canvas_font_family", None)
+        if cached:
+            return cached
+        tk_family: str | None = None
+        try:
+            tk_family = str(tkfont.nametofont("TkDefaultFont").actual("family") or "")
+        except Exception:
+            tk_family = None
+        theme_family: str | None = None
+        try:
+            theme_family = str(ctk.ThemeManager.theme["CTkFont"].get("family") or "")
+        except Exception:
+            theme_family = None
+        family = _resolve_canvas_font_family(tk_family, theme_family)
+        self._resolved_canvas_font_family = family
+        return family
+
+    def _canvas_font(self, size_px: int, weight: str = "normal") -> tkfont.Font:
+        pixel_size = max(1, int(size_px))
+        norm_weight = "bold" if weight == "bold" else "normal"
+        key = (pixel_size, norm_weight)
+        cached = self._canvas_fonts.get(key)
+        if cached is not None:
+            return cached
+        font_obj = tkfont.Font(
+            root=self,
+            family=self._canvas_font_family(),
+            size=-pixel_size,
+            weight=norm_weight,
+        )
+        self._canvas_fonts[key] = font_obj
+        return font_obj
+
+    def _listbox_font(self) -> tkfont.Font:
+        size_px = max(11, round(14 * self._effective_display_scale()))
+        return self._canvas_font(size_px)
+
+    def _minimap_box_size(self) -> tuple[int, int]:
+        scale = self._effective_display_scale()
+        return (round(MINIMAP_WIDTH * scale), round(MINIMAP_HEIGHT * scale))
+
+    def _ui_scale_option_labels(self) -> dict[str, str]:
+        auto_pct = round(self._auto_ui_scale * 100)
+        options = {t("Auto ({percent} %)", percent=auto_pct): "auto"}
+        for pref in UI_SCALE_PREFERENCES:
+            if pref == "auto":
+                continue
+            pct = round(float(pref) * 100)
+            options[f"{pct} %"] = pref
+        return options
+
+    def _on_ui_scale_selected(
+        self, label: str, *, reopen_settings: bool = True
+    ) -> None:
+        preference = self._ui_scale_option_labels().get(label, "auto")
+        save_ui_scale_preference(preference)
+        new_scale = _resolve_ui_scale(preference, self._auto_ui_scale)
+        if abs(new_scale - self.ui_scale) < 1e-4:
+            return
+        # Defer until the dropdown finishes its own callback before tearing down settings_window.
+        self.after(
+            10,
+            lambda: self._rebuild_ui_for_language(
+                reopen_settings=reopen_settings,
+                new_ui_scale=new_scale,
+            ),
+        )
 
     def _dialog_initial_dir(self) -> Path:
         if self.store is not None:
@@ -718,11 +1129,28 @@ class GenealogyApp(ctk.CTk):
         new_lang = set_language(preference)
         if new_lang == previous_lang:
             return
-        self._rebuild_ui_for_language(reopen_settings=reopen_settings)
+        self.after(
+            10,
+            lambda: self._rebuild_ui_for_language(reopen_settings=reopen_settings),
+        )
 
-    def _rebuild_ui_for_language(self, *, reopen_settings: bool = False) -> None:
+    def _rebuild_ui_for_language(
+        self,
+        *,
+        reopen_settings: bool = False,
+        new_ui_scale: float | None = None,
+    ) -> None:
         if self.store is None:
             self._close_auxiliary_windows(include_update=True)
+            if self.welcome_frame is not None and self.welcome_frame.winfo_exists():
+                self.welcome_frame.destroy()
+            self.welcome_frame = None
+            if new_ui_scale is not None:
+                self.ui_scale = new_ui_scale
+                _prune_dead_scaling_callbacks()
+                ctk.set_widget_scaling(self.ui_scale)
+                ctk.set_window_scaling(self.ui_scale)
+                self._apply_window_geometry_for_scale()
             self._update_window_title()
             self._show_welcome_screen()
             return
@@ -730,6 +1158,11 @@ class GenealogyApp(ctk.CTk):
         self._flush_person_autosave()
         self._save_title()
         self._cancel_person_autosave()
+        self._graph_job += 1
+        if self._busy_show_job is not None:
+            self.after_cancel(self._busy_show_job)
+            self._busy_show_job = None
+        self._busy_count = 0
         if self.search_filter_job is not None:
             self.after_cancel(self.search_filter_job)
             self.search_filter_job = None
@@ -737,11 +1170,19 @@ class GenealogyApp(ctk.CTk):
         self._close_auxiliary_windows(include_update=True)
 
         saved_selected_id = self.selected_id
-        saved_search = self.search_entry.get() if hasattr(self, "search_entry") else ""
+        saved_search = (
+            self.search_entry.get()
+            if hasattr(self, "search_entry") and self.search_entry.winfo_exists()
+            else ""
+        )
         saved_depth = self.graph_depth
         saved_siblings = self.graph_show_siblings
         saved_side_branches = self.graph_show_side_branches
         saved_scale = self.graph_scale
+
+        # Clear detail widget references BEFORE destroying workspace_frame so
+        # stale destroyed entries/pickers are never touched during rebuild.
+        self._clear_detail()
 
         if hasattr(self, "graph_tooltip") and self.graph_tooltip.winfo_exists():
             self.graph_tooltip.destroy()
@@ -750,7 +1191,17 @@ class GenealogyApp(ctk.CTk):
                 frame.destroy()
         self.header_frame = None
         self.workspace_frame = None
+        self.people_panel = None
+        self.graph_panel = None
+        self.toggle_people_button = None
+        self.file_path_label = None
         self.busy_overlay = None
+        self.graph_toolbar = None
+        self.graph_toolbar_flow = None
+        self.graph_toolbar_items.clear()
+        self._graph_toolbar_layout = None
+        self.graph_positions.clear()
+        self.graph_avatar_photos.clear()
         self._minimap_image_id = None
         self._minimap_viewport_rect_id = None
         self._minimap_photos.clear()
@@ -758,6 +1209,13 @@ class GenealogyApp(ctk.CTk):
         self._minimap_hovered = False
         self._minimap_dragging = False
         self.workspace_built = False
+
+        if new_ui_scale is not None:
+            self.ui_scale = new_ui_scale
+            _prune_dead_scaling_callbacks()
+            ctk.set_widget_scaling(self.ui_scale)
+            ctk.set_window_scaling(self.ui_scale)
+            self._apply_window_geometry_for_scale()
 
         self._build_layout()
         self.workspace_built = True
@@ -1031,7 +1489,7 @@ class GenealogyApp(ctk.CTk):
         self._reset_branch_overrides()
         self.siblings_button.configure(text=t("Show siblings"))
         self.side_branches_button.configure(text=t("Show side branches"))
-        self.graph_scale = 0.62
+        self.graph_scale = 0.68
         self.search_entry.delete(0, "end")
         self.title_entry.delete(0, "end")
         self.title_entry.insert(0, self.store.title)
@@ -1154,9 +1612,45 @@ class GenealogyApp(ctk.CTk):
         graph_panel.grid(row=0, column=1, padx=8, sticky="nsew")
         detail_panel = ctk.CTkFrame(workspace, fg_color="transparent")
         detail_panel.grid(row=0, column=2, padx=(8, 0), sticky="nsew")
+        self.people_panel = people_panel
+        self.graph_panel = graph_panel
         self._build_people_tab(people_panel)
         self._build_graph_tab(graph_panel)
         self._build_detail_panel(detail_panel)
+        self._apply_people_panel_visibility()
+
+    def _toggle_people_panel(self, _event: tk.Event | None = None) -> None:
+        if not self.workspace_built:
+            return
+        self.people_panel_visible = not self.people_panel_visible
+        save_show_people_panel(self.people_panel_visible)
+        self._apply_people_panel_visibility()
+
+    def _apply_people_panel_visibility(self) -> None:
+        if (
+            self.workspace_frame is None
+            or self.people_panel is None
+            or self.graph_panel is None
+            or not self.workspace_frame.winfo_exists()
+        ):
+            return
+        if self.people_panel_visible:
+            self.workspace_frame.grid_columnconfigure(0, weight=2, minsize=220)
+            self.people_panel.grid()
+            self.graph_panel.grid_configure(padx=8)
+            label = t("‹ People")
+        else:
+            self.people_panel.grid_remove()
+            self.workspace_frame.grid_columnconfigure(0, weight=0, minsize=0)
+            self.graph_panel.grid_configure(padx=(0, 8))
+            label = t("› People")
+        if (
+            self.toggle_people_button is not None
+            and self.toggle_people_button.winfo_exists()
+        ):
+            self.toggle_people_button.configure(text=label)
+        self.after_idle(self._reflow_graph_toolbar)
+        self.after_idle(self._update_graph_minimap_viewport)
 
     def _build_graph_tab(self, tab: ctk.CTkFrame) -> None:
         tab.grid_columnconfigure(0, weight=1)
@@ -1171,6 +1665,15 @@ class GenealogyApp(ctk.CTk):
         self.graph_toolbar_flow = flow
         self._graph_toolbar_layout = None
 
+        self.toggle_people_button = ctk.CTkButton(
+            flow,
+            text=t("‹ People") if self.people_panel_visible else t("› People"),
+            width=92,
+            fg_color="transparent",
+            border_width=1,
+            text_color=("gray10", "gray90"),
+            command=self._toggle_people_panel,
+        )
         zoom_out = ctk.CTkButton(
             flow, text="−", width=38, command=lambda: self._zoom_graph(0.82)
         )
@@ -1214,6 +1717,7 @@ class GenealogyApp(ctk.CTk):
             command=self._toggle_graph_side_branches,
         )
         self.graph_toolbar_items = [
+            (self.toggle_people_button, 92),
             (zoom_out, 38),
             (zoom_in, 38),
             (fit_btn, 102),
@@ -1311,7 +1815,7 @@ class GenealogyApp(ctk.CTk):
             self.graph_tooltip_frame,
             text="",
             width=300,
-            wraplength=300,
+            wraplength=round(300 * self._effective_display_scale()),
             justify="left",
             anchor="nw",
         )
@@ -1343,13 +1847,14 @@ class GenealogyApp(ctk.CTk):
             activestyle="none",
             borderwidth=0,
             highlightthickness=0,
+            exportselection=False,
             selectmode="browse",
             relief="flat",
             background=_theme_color("CTkFrame", "fg_color", dark),
             foreground=_theme_color("CTkLabel", "text_color", dark),
             selectbackground=_theme_color("CTkButton", "fg_color", dark),
             selectforeground=_theme_color("CTkButton", "text_color", dark),
-            font=("TkDefaultFont", 11),
+            font=self._listbox_font(),
         )
         self.people_list.grid(row=0, column=0, padx=(8, 0), pady=8, sticky="nsew")
         list_scrollbar = ctk.CTkScrollbar(
@@ -1385,12 +1890,14 @@ class GenealogyApp(ctk.CTk):
         self.detail_frame._parent_canvas.bind(
             "<Configure>", self._on_detail_canvas_configure, add="+"
         )
-        for sequence in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
-            self.bind_all(sequence, self._detail_scroll_wheel, add="+")
-        try:
-            self.bind_all("<TouchpadScroll>", self._detail_touchpad_scroll, add="+")
-        except tk.TclError:
-            pass
+        if not self._detail_scroll_bound:
+            self._detail_scroll_bound = True
+            for sequence in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+                self.bind_all(sequence, self._detail_scroll_wheel, add="+")
+            try:
+                self.bind_all("<TouchpadScroll>", self._detail_touchpad_scroll, add="+")
+            except tk.TclError:
+                pass
 
     def _detail_viewport_width(self, physical_width: int | None = None) -> int:
         if not hasattr(self, "detail_frame") or not self.detail_frame.winfo_exists():
@@ -1689,7 +2196,7 @@ class GenealogyApp(ctk.CTk):
 
     def _ensure_busy_overlay(self) -> None:
         # Built outside background work: widget creation starves while a worker holds the GIL.
-        if self.busy_overlay is not None:
+        if self.busy_overlay is not None and self.busy_overlay.winfo_exists():
             return
         overlay = ctk.CTkFrame(self, corner_radius=0)
         box = ctk.CTkFrame(overlay, corner_radius=12)
@@ -1728,7 +2235,7 @@ class GenealogyApp(ctk.CTk):
         if self._busy_show_job is not None:
             self.after_cancel(self._busy_show_job)
             self._busy_show_job = None
-        if self.busy_overlay is not None:
+        if self.busy_overlay is not None and self.busy_overlay.winfo_exists():
             self.busy_bar.stop()
             self.busy_overlay.place_forget()
 
@@ -1755,7 +2262,8 @@ class GenealogyApp(ctk.CTk):
         expanded_descendants = set(self.expanded_descendants)
         collapsed_siblings = set(self.collapsed_siblings)
         expanded_siblings = set(self.expanded_siblings)
-        scale = self.graph_scale
+        display_scale = self._effective_display_scale()
+        scale = self.graph_scale * display_scale
         self._graph_job += 1
         job = self._graph_job
 
@@ -1923,6 +2431,8 @@ class GenealogyApp(ctk.CTk):
         scale = data["scale"]
         routes = data["routes"]
         all_people_count = data["all_people_count"]
+        display_scale = self._effective_display_scale()
+        font_sizes = _graph_font_sizes(scale, display_scale)
         self._update_depth_menu(data["full_max_generation"])
         if not people:
             dark = ctk.get_appearance_mode() == "Dark"
@@ -1931,12 +2441,12 @@ class GenealogyApp(ctk.CTk):
             self.graph_gender_by_id = gender_by_id
             self.graph_positions.clear()
             canvas.create_text(
-                40,
-                40,
+                40 * display_scale,
+                40 * display_scale,
                 anchor="nw",
                 text=t("The family tree is empty. Add a person using the + Add person button."),
                 fill="#d8dce0" if dark else "#333333",
-                font=("TkDefaultFont", 14),
+                font=self._canvas_font(font_sizes["empty"]),
             )
             canvas.configure(scrollregion=(0, 0, 500, 300))
             self.graph_hint.configure(text=_people_count_text(0))
@@ -1985,41 +2495,60 @@ class GenealogyApp(ctk.CTk):
             "biological": t("BIO"),
             "unknown": "?",
         }
+        link_width = _graph_line_width(scale)
+        bridge_r = _bridge_radius(scale)
+        bridge_arches: list[tuple[tuple[float, ...], str]] = []
         for route in routes:
             tags = ("family-link", f"family:{route.family_id}")
             union_type = route.union_type
             dash = {
-                "partnership": (max(1, round(6 * scale)), max(1, round(3 * scale))),
-                "unmarried": (max(1, round(3 * scale)), max(1, round(3 * scale))),
-                "unknown": (max(1, round(2 * scale)), max(1, round(3 * scale))),
+                "partnership": (max(4, round(8 * scale)), max(3, round(4 * scale))),
+                "unmarried": (max(3, round(4.5 * scale)), max(3, round(4 * scale))),
+                "unknown": (max(2, round(3 * scale)), max(3, round(4 * scale))),
             }.get(union_type)
             union_color = "#56616a" if not dark else "#b9c1c9"
             for spoke in route.spokes:
-                coordinates = tuple(
-                    coordinate for point in spoke.points for coordinate in point
+                spoke_color = lineage_colors.get(
+                    people_by_id[spoke.person_id].get("lineage"),
+                    union_color if spoke.role == "partner" else line_color,
                 )
-                options: dict[str, Any] = {
-                    "fill": lineage_colors.get(
-                        people_by_id[spoke.person_id].get("lineage"),
-                        union_color if spoke.role == "partner" else line_color,
-                    ),
-                    "width": max(1, round(1.5 * scale)),
-                    "tags": tags,
-                }
-                if spoke.role == "partner" and dash:
-                    options["dash"] = dash
-                canvas.create_line(*coordinates, **options)
+                polylines, arches = _split_spoke_for_bridges(
+                    spoke.points, spoke.bridges, bridge_r
+                )
+                for poly in polylines:
+                    coordinates = tuple(
+                        coordinate for point in poly for coordinate in point
+                    )
+                    options: dict[str, Any] = {
+                        "fill": spoke_color,
+                        "width": link_width,
+                        "joinstyle": tk.ROUND,
+                        "capstyle": tk.ROUND,
+                        "tags": tags,
+                    }
+                    if spoke.role == "partner" and dash:
+                        options["dash"] = dash
+                    canvas.create_line(*coordinates, **options)
+                for bx, by, orientation, eff_r in arches:
+                    bridge_arches.append(
+                        (_bridge_arch_points(bx, by, orientation, eff_r), spoke_color)
+                    )
 
             hub_x, hub_y = route.hub
             hub_radius = route.hub_radius
+            hub_half_w = max(
+                hub_radius,
+                min(hub_radius * 1.25, font_sizes["hub"] * 1.45),
+            )
+            hub_half_h = max(hub_radius, font_sizes["hub"] * 0.9)
             canvas.create_rectangle(
-                hub_x - hub_radius,
-                hub_y - hub_radius,
-                hub_x + hub_radius,
-                hub_y + hub_radius,
+                hub_x - hub_half_w,
+                hub_y - hub_half_h,
+                hub_x + hub_half_w,
+                hub_y + hub_half_h,
                 fill=canvas.cget("background"),
                 outline=union_color,
-                width=max(1, round(1.5 * scale)),
+                width=link_width,
                 tags=tags,
             )
             canvas.create_text(
@@ -2027,57 +2556,30 @@ class GenealogyApp(ctk.CTk):
                 hub_y,
                 text=union_labels.get(union_type, "?"),
                 fill=muted_color,
-                font=("TkDefaultFont", max(6, int(8 * scale))),
+                font=self._canvas_font(font_sizes["hub"]),
                 tags=tags,
             )
 
-        for route in routes:
-            for spoke in route.spokes:
-                color = lineage_colors.get(
-                    people_by_id[spoke.person_id].get("lineage"),
-                    union_color if spoke.role == "partner" else line_color,
-                )
-                for bridge in spoke.bridges:
-                    bridge_x, bridge_y = bridge.point
-                    radius = max(1.5, 2.4 * scale)
-                    canvas.create_oval(
-                        bridge_x - radius,
-                        bridge_y - radius,
-                        bridge_x + radius,
-                        bridge_y + radius,
-                        fill=canvas.cget("background"),
-                        outline=canvas.cget("background"),
-                        tags=("family-link", "bridge"),
-                    )
-                    if bridge.orientation == "horizontal":
-                        points = (
-                            bridge_x - radius,
-                            bridge_y,
-                            bridge_x - radius / 2,
-                            bridge_y - 2 * radius,
-                            bridge_x + radius / 2,
-                            bridge_y - 2 * radius,
-                            bridge_x + radius,
-                            bridge_y,
-                        )
-                    else:
-                        points = (
-                            bridge_x,
-                            bridge_y - radius,
-                            bridge_x + 2 * radius,
-                            bridge_y - radius / 2,
-                            bridge_x + 2 * radius,
-                            bridge_y + radius / 2,
-                            bridge_x,
-                            bridge_y + radius,
-                        )
-                    canvas.create_line(
-                        *points,
-                        fill=color,
-                        width=max(1, round(1.5 * scale)),
-                        smooth=True,
-                        tags=("family-link", "bridge"),
-                    )
+        bg_color = canvas.cget("background")
+        halo_width = link_width + max(4, round(4 * scale))
+        arch_width = link_width + max(0, round(0.5 * scale))
+        for arch_points, color in bridge_arches:
+            canvas.create_line(
+                *arch_points,
+                fill=bg_color,
+                width=halo_width,
+                capstyle=tk.ROUND,
+                smooth=True,
+                tags=("family-link", "bridge"),
+            )
+            canvas.create_line(
+                *arch_points,
+                fill=color,
+                width=arch_width,
+                capstyle=tk.ROUND,
+                smooth=True,
+                tags=("family-link", "bridge"),
+            )
 
         generation_names = {
             0: t("Gen 0 · Root / other branches"),
@@ -2090,12 +2592,12 @@ class GenealogyApp(ctk.CTk):
             x = margin + (max_generation - generation) * column_step + card_width / 2
             canvas.create_text(
                 x,
-                18 * scale,
+                22 * scale,
                 text=generation_names.get(
                     generation, t("Generation {generation}", generation=generation)
                 ),
                 fill=muted_color,
-                font=("TkDefaultFont", max(8, int(11 * scale)), "bold"),
+                font=self._canvas_font(font_sizes["generation"], "bold"),
                 tags=("generation-label",),
             )
             for person_id in ids:
@@ -2142,7 +2644,7 @@ class GenealogyApp(ctk.CTk):
                 card_text = "\n".join(
                     part for part in (name, maiden_name_line(person), dates) if part
                 )
-                diameter = max(18, 44 * scale)
+                diameter = max(12, 44 * scale)
                 avatar_x = left + 14 * scale + diameter / 2
                 avatar_box = (
                     avatar_x - diameter / 2,
@@ -2179,7 +2681,7 @@ class GenealogyApp(ctk.CTk):
                         center_y,
                         text=person_initials(person),
                         fill=muted_color,
-                        font=("TkDefaultFont", -max(6, round(diameter * 0.36)), "bold"),
+                        font=self._canvas_font(font_sizes["initials"], "bold"),
                         tags=(person_tag,),
                     )
                 text_x = avatar_box[2] + 8 * scale
@@ -2191,7 +2693,7 @@ class GenealogyApp(ctk.CTk):
                     width=max(30, right - text_x - 6 * scale),
                     fill=text_color,
                     justify="left",
-                    font=("TkDefaultFont", -max(6, round(14 * scale))),
+                    font=self._canvas_font(font_sizes["card"]),
                     tags=(person_tag,),
                 )
 
@@ -2199,7 +2701,7 @@ class GenealogyApp(ctk.CTk):
         btn_fill = "#292d32" if dark else "#fffefa"
         btn_outline = "#c8a878" if dark else "#9a7b4f"
         btn_fg = "#e3c89e" if dark else "#8a6a3e"
-        btn_font = ("TkDefaultFont", -max(9, round(13 * scale)), "bold")
+        btn_font = self._canvas_font(font_sizes["branch"], "bold")
         for person_id, controls in self.graph_branch_controls.items():
             if person_id not in self.graph_positions:
                 continue
@@ -2276,8 +2778,8 @@ class GenealogyApp(ctk.CTk):
         from PIL import Image, ImageDraw, ImageTk
 
         dark = ctk.get_appearance_mode() == "Dark"
-        width = int(MINIMAP_WIDTH)
-        height = int(MINIMAP_HEIGHT)
+        width = int(state["map_width"])
+        height = int(state["map_height"])
         image = Image.new("RGBA", (width, height), (0, 0, 0, 0))
         draw = ImageDraw.Draw(image)
 
@@ -2387,8 +2889,10 @@ class GenealogyApp(ctk.CTk):
             "female": "#5d3843" if dark else "#f3d5dc",
         }
 
+        map_w, map_h = self._minimap_box_size()
+        display_scale = self._effective_display_scale()
         m_scale, off_x, off_y = _minimap_transform(
-            graph_width, graph_height, MINIMAP_WIDTH, MINIMAP_HEIGHT, MINIMAP_PADDING
+            graph_width, graph_height, map_w, map_h, MINIMAP_PADDING * display_scale
         )
 
         def to_mini(px: float, py: float) -> tuple[float, float]:
@@ -2419,6 +2923,8 @@ class GenealogyApp(ctk.CTk):
         self._minimap_state = {
             "graph_width": graph_width,
             "graph_height": graph_height,
+            "map_width": map_w,
+            "map_height": map_h,
             "scale": m_scale,
             "offset_x": off_x,
             "offset_y": off_y,
@@ -2466,8 +2972,9 @@ class GenealogyApp(ctk.CTk):
         view_h = canvas.winfo_height()
         if view_w <= 1 or view_h <= 1:
             return
-        origin_x = canvas.canvasx(MINIMAP_MARGIN)
-        origin_y = canvas.canvasy(view_h - MINIMAP_MARGIN) - MINIMAP_HEIGHT
+        margin = MINIMAP_MARGIN * self._effective_display_scale()
+        origin_x = canvas.canvasx(margin)
+        origin_y = canvas.canvasy(view_h - margin) - state["map_height"]
         canvas.coords(img_id, origin_x, origin_y)
 
         rx0, ry0, rx1, ry1 = _minimap_viewport_rect(
@@ -2512,10 +3019,16 @@ class GenealogyApp(ctk.CTk):
         self._update_graph_minimap_viewport()
 
     def _minimap_hit(self, event: tk.Event) -> tuple[float, float] | None:
-        if self._minimap_state is None or not self.graph_canvas.winfo_exists():
+        state = self._minimap_state
+        if state is None or not self.graph_canvas.winfo_exists():
             return None
         return _minimap_local_coords(
-            event.x, event.y, self.graph_canvas.winfo_height()
+            event.x,
+            event.y,
+            self.graph_canvas.winfo_height(),
+            width=state["map_width"],
+            height=state["map_height"],
+            margin=MINIMAP_MARGIN * self._effective_display_scale(),
         )
 
     def _update_graph_selection(self, person_ids: set[str] | None = None) -> None:
@@ -2572,7 +3085,7 @@ class GenealogyApp(ctk.CTk):
             anchor_x = canvas.canvasx(event.x)
             anchor_y = canvas.canvasy(event.y)
         old_scale = self.graph_scale
-        self.graph_scale = max(0.5, min(1.35, self.graph_scale * factor))
+        self.graph_scale = max(0.45, min(1.6, self.graph_scale * factor))
 
         def restore_view() -> None:
             if event is None:
@@ -2592,7 +3105,10 @@ class GenealogyApp(ctk.CTk):
     def _fit_graph(self) -> None:
         width = max(1, self.graph_canvas.winfo_width() - 40)
         base_width = max(1, self.graph_base_size[0])
-        self.graph_scale = max(0.68, min(1.15, width / base_width))
+        display_scale = self._effective_display_scale()
+        self.graph_scale = max(
+            0.45, min(1.35, width / (base_width * display_scale))
+        )
         self._draw_graph()
 
     def _graph_mousewheel(self, event: tk.Event) -> str:
@@ -2633,10 +3149,11 @@ class GenealogyApp(ctk.CTk):
         return "break"
 
     def _drag_graph(self, event: tk.Event) -> str:
-        if self._minimap_dragging:
+        if self._minimap_dragging and self._minimap_state is not None:
             view_h = self.graph_canvas.winfo_height()
-            mx = float(event.x) - MINIMAP_MARGIN
-            my = float(event.y) - (view_h - MINIMAP_MARGIN - MINIMAP_HEIGHT)
+            margin = MINIMAP_MARGIN * self._effective_display_scale()
+            mx = float(event.x) - margin
+            my = float(event.y) - (view_h - margin - self._minimap_state["map_height"])
             self._pan_graph_from_minimap(mx, my)
             return "break"
         if self.graph_drag_start is None:
@@ -3133,9 +3650,14 @@ class GenealogyApp(ctk.CTk):
             else:
                 self._show_empty_details()
 
-    def _select_person(self, person_id: str) -> None:
+    def _select_person(
+        self, person_id: str, *, flush_autosave: bool = True
+    ) -> None:
         if self.selected_id is not None and person_id != self.selected_id:
-            self._flush_person_autosave()
+            if flush_autosave:
+                self._flush_person_autosave()
+            else:
+                self._cancel_person_autosave()
         previous_id = self.selected_id
         self.selected_id = person_id
         self._update_people_selection()
@@ -3183,11 +3705,13 @@ class GenealogyApp(ctk.CTk):
 
     def _clear_detail(self) -> None:
         self._cancel_person_autosave()
-        for widget in self.detail_frame.winfo_children():
-            widget.destroy()
+        if hasattr(self, "detail_frame") and self.detail_frame.winfo_exists():
+            for widget in self.detail_frame.winfo_children():
+                widget.destroy()
         self.person_fields.clear()
         self.parent_menus.clear()
         self.gender_menu = None
+        self.lineage_menu = None
         self.notes_field = None
         self.person_heading = None
         self.root_button = None
@@ -3219,7 +3743,9 @@ class GenealogyApp(ctk.CTk):
         if person is None:
             self._show_empty_details()
             return
-        if self.person_fields:
+        if self.person_fields and all(
+            entry.winfo_exists() for entry in self.person_fields.values()
+        ):
             self._populate_person_editor(person)
             return
         self._clear_detail()
@@ -3427,6 +3953,12 @@ class GenealogyApp(ctk.CTk):
             width=88,
             command=lambda: self._add_relative("mother"),
         )
+        partner_btn = ctk.CTkButton(
+            actions,
+            text=t("+ Partner"),
+            width=96,
+            command=self._add_selected_partner,
+        )
         sibling_btn = ctk.CTkButton(
             actions,
             text=t("+ Sibling"),
@@ -3447,6 +3979,7 @@ class GenealogyApp(ctk.CTk):
         self.detail_action_items = [
             (father_btn, 84),
             (mother_btn, 88),
+            (partner_btn, 96),
             (sibling_btn, 116),
             (child_btn, 102),
             (delete_btn, 116),
@@ -3665,13 +4198,14 @@ class GenealogyApp(ctk.CTk):
         x2 = annotation["x2"] * image_width
         y2 = annotation["y2"] * image_height
         canvas.create_rectangle(x1, y1, x2, y2, outline="#ffb74d", width=3)
+        photo_font_px = _graph_font_sizes(1.0, self._effective_display_scale())["photo_label"]
         canvas.create_text(
             x1 + 5,
             y1 + 5,
             text=self._display_name(person),
             anchor="nw",
             fill="#ffb74d",
-            font=("TkDefaultFont", 11, "bold"),
+            font=self._canvas_font(photo_font_px, "bold"),
         )
         ctk.CTkButton(window, text=t("Close"), command=window.destroy).grid(
             row=2, column=0, padx=14, pady=(4, 12), sticky="e"
@@ -3982,10 +4516,12 @@ class GenealogyApp(ctk.CTk):
             activestyle="none",
             borderwidth=0,
             highlightthickness=0,
+            exportselection=False,
             background="#24272b" if dark else "#ffffff",
             foreground="#f2f2f2" if dark else "#20252a",
             selectbackground="#435e76" if dark else "#c9d8e5",
             selectforeground="#ffffff",
+            font=self._listbox_font(),
         )
         children_list.grid(row=1, column=0, columnspan=3, padx=12, pady=(0, 8), sticky="nsew")
         child_ids: list[str] = []
@@ -4165,10 +4701,12 @@ class GenealogyApp(ctk.CTk):
             activestyle="none",
             borderwidth=0,
             highlightthickness=0,
+            exportselection=False,
             background="#24272b" if dark else "#ffffff",
             foreground="#f2f2f2" if dark else "#20252a",
             selectbackground="#435e76" if dark else "#c9d8e5",
             selectforeground="#ffffff",
+            font=self._listbox_font(),
         )
         family_list.grid(row=1, column=0, padx=10, pady=(0, 8), sticky="ew")
         family_ids: list[str] = []
@@ -4255,10 +4793,12 @@ class GenealogyApp(ctk.CTk):
             activestyle="none",
             borderwidth=0,
             highlightthickness=0,
+            exportselection=False,
             background="#24272b" if dark else "#ffffff",
             foreground="#f2f2f2" if dark else "#20252a",
             selectbackground="#435e76" if dark else "#c9d8e5",
             selectforeground="#ffffff",
+            font=self._listbox_font(),
         )
         child_list.grid(row=1, column=0, pady=(0, 6), sticky="ew")
         child_ids: list[str] = []
@@ -4287,6 +4827,10 @@ class GenealogyApp(ctk.CTk):
             nonlocal active_family_id
             selection = family_list.curselection()
             if not selection or selection[0] >= len(family_ids):
+                if active_family_id in family_ids:
+                    index = family_ids.index(active_family_id)
+                    family_list.selection_set(index)
+                    return
                 active_family_id = None
                 child_list.delete(0, tk.END)
                 child_ids.clear()
@@ -4474,8 +5018,11 @@ class GenealogyApp(ctk.CTk):
         self.parent_choice_values = [_no_person_label()] + [
             f'{person["id"]} | {self._display_name(person)}' for person in people
         ]
-        for picker in self.parent_menus.values():
-            picker.set_people(people)
+        for key, picker in list(self.parent_menus.items()):
+            if picker.winfo_exists():
+                picker.set_people(people)
+            else:
+                self.parent_menus.pop(key, None)
 
     def _person_choice(self, person_id: str | None, choices: list[str]) -> str:
         empty = _no_person_label()
@@ -4578,7 +5125,7 @@ class GenealogyApp(ctk.CTk):
         person_id = self.store.add_person()
         self._sync_parent_choices()
         self._refresh_people()
-        self._select_person(person_id)
+        self._select_person(person_id, flush_autosave=False)
         self._draw_graph(preserve_view=True)
 
     def _add_relative(self, relation: str) -> None:
@@ -4592,7 +5139,7 @@ class GenealogyApp(ctk.CTk):
             return
         self._sync_parent_choices()
         self._refresh_people()
-        self._select_person(person_id)
+        self._select_person(person_id, flush_autosave=False)
         self._draw_graph(preserve_view=True)
 
     def _add_child_dialog(self, person: dict[str, Any]) -> None:
@@ -4611,6 +5158,7 @@ class GenealogyApp(ctk.CTk):
         role.pack(padx=18, pady=8)
 
         def create_child() -> None:
+            self._flush_person_autosave()
             try:
                 child_id = self.store.add_relative(
                     person["id"], "child", "mother" if role.get() == mother_label else "father"
@@ -4621,7 +5169,7 @@ class GenealogyApp(ctk.CTk):
             dialog.destroy()
             self._sync_parent_choices()
             self._refresh_people()
-            self._select_person(child_id)
+            self._select_person(child_id, flush_autosave=False)
             self._draw_graph(preserve_view=True)
 
         ctk.CTkButton(dialog, text=t("Add"), command=create_child).pack(
@@ -4633,6 +5181,180 @@ class GenealogyApp(ctk.CTk):
         person = self.store.get_person(self.selected_id or "")
         if person is not None:
             self._add_child_dialog(person)
+
+    def _add_selected_partner(self) -> None:
+        self._flush_person_autosave()
+        person = self.store.get_person(self.selected_id or "")
+        if person is not None:
+            self._add_partner_dialog(person)
+
+    def _add_partner_dialog(self, person: dict[str, Any]) -> None:
+        dialog = ctk.CTkToplevel(self)
+        dialog.title(t("Add partner"))
+        dialog.geometry("460x420")
+        dialog.minsize(400, 360)
+        dialog.transient(self)
+        dialog.grab_set()
+        dialog.grid_columnconfigure(0, weight=1)
+
+        ctk.CTkLabel(
+            dialog,
+            text=t("Partner for {name}", name=self._display_name(person)),
+            font=ctk.CTkFont(size=18, weight="bold"),
+            anchor="w",
+        ).grid(row=0, column=0, padx=20, pady=(16, 10), sticky="ew")
+
+        new_mode_label = t("New person")
+        existing_mode_label = t("Existing person")
+        mode_selector = ctk.CTkSegmentedButton(
+            dialog, values=[new_mode_label, existing_mode_label]
+        )
+        mode_selector.set(new_mode_label)
+        mode_selector.grid(row=1, column=0, padx=20, pady=(0, 12), sticky="ew")
+
+        union_labels = _union_type_labels()
+        union_frame = ctk.CTkFrame(dialog, fg_color="transparent")
+        union_frame.grid(row=2, column=0, padx=20, pady=(0, 10), sticky="ew")
+        union_frame.grid_columnconfigure(0, weight=1)
+        ctk.CTkLabel(
+            union_frame, text=t("Union type"), font=ctk.CTkFont(weight="bold")
+        ).grid(row=0, column=0, pady=(0, 4), sticky="w")
+        union_menu = ctk.CTkOptionMenu(union_frame, values=list(union_labels))
+        union_menu.set(t("Marriage"))
+        union_menu.grid(row=1, column=0, sticky="ew")
+
+        new_person_frame = ctk.CTkFrame(dialog)
+        new_person_frame.grid(row=3, column=0, padx=20, pady=(0, 12), sticky="ew")
+        new_person_frame.grid_columnconfigure(0, weight=1)
+        new_person_frame.grid_columnconfigure(1, weight=1)
+        ctk.CTkLabel(new_person_frame, text=t("First name")).grid(
+            row=0, column=0, padx=(12, 6), pady=(10, 2), sticky="w"
+        )
+        ctk.CTkLabel(new_person_frame, text=t("Last name")).grid(
+            row=0, column=1, padx=(6, 12), pady=(10, 2), sticky="w"
+        )
+        first_name_entry = ctk.CTkEntry(new_person_frame)
+        first_name_entry.grid(row=1, column=0, padx=(12, 6), pady=(0, 8), sticky="ew")
+        last_name_entry = ctk.CTkEntry(new_person_frame)
+        last_name_entry.grid(row=1, column=1, padx=(6, 12), pady=(0, 8), sticky="ew")
+        ctk.CTkLabel(new_person_frame, text=t("Gender")).grid(
+            row=2, column=0, padx=(12, 6), pady=(2, 2), sticky="w"
+        )
+        gender_values = _gender_value_to_label()
+        gender_menu = ctk.CTkOptionMenu(
+            new_person_frame, values=list(gender_values.values())
+        )
+        suggested_gender = (
+            "female"
+            if person.get("gender") == "male"
+            else ("male" if person.get("gender") == "female" else "")
+        )
+        gender_menu.set(gender_values.get(suggested_gender, t("Unknown")))
+        gender_menu.grid(
+            row=3, column=0, columnspan=2, padx=12, pady=(0, 8), sticky="ew"
+        )
+        ctk.CTkLabel(
+            new_person_frame,
+            text=t(
+                "Leave name empty to create a placeholder partner you can edit right away."
+            ),
+            text_color="gray",
+            font=ctk.CTkFont(size=11),
+            wraplength=390,
+            justify="left",
+            anchor="w",
+        ).grid(row=4, column=0, columnspan=2, padx=12, pady=(0, 10), sticky="ew")
+
+        existing_frame = ctk.CTkFrame(dialog)
+        existing_frame.grid(row=3, column=0, padx=20, pady=(0, 12), sticky="ew")
+        existing_frame.grid_columnconfigure(0, weight=1)
+        ctk.CTkLabel(existing_frame, text=t("Select partner")).grid(
+            row=0, column=0, padx=12, pady=(10, 4), sticky="w"
+        )
+        candidates = [
+            item for item in self.store.list_people() if item["id"] != person["id"]
+        ]
+        existing_picker = PersonPicker(
+            existing_frame,
+            self,
+            candidates,
+            allow_empty=False,
+            title=t("Select partner"),
+        )
+        existing_picker.grid(row=1, column=0, padx=12, pady=(0, 12), sticky="ew")
+        existing_frame.grid_remove()
+
+        def switch_mode(choice: str) -> None:
+            if choice == existing_mode_label:
+                new_person_frame.grid_remove()
+                existing_frame.grid()
+            else:
+                existing_frame.grid_remove()
+                new_person_frame.grid()
+
+        mode_selector.configure(command=switch_mode)
+
+        def submit(_event: tk.Event | None = None) -> None:
+            union_type = union_labels[union_menu.get()]
+            creating_new = mode_selector.get() == new_mode_label
+            try:
+                if creating_new:
+                    gender_map = _gender_label_to_value()
+                    partner_id, _family_id = self.store.add_partner(
+                        person["id"],
+                        union_type=union_type,
+                        partner_values={
+                            "firstName": first_name_entry.get().strip(),
+                            "lastName": last_name_entry.get().strip(),
+                            "gender": gender_map.get(gender_menu.get(), ""),
+                        },
+                    )
+                else:
+                    chosen_id = self._choice_id(existing_picker.get())
+                    if not chosen_id:
+                        messagebox.showerror(
+                            t("Cannot add partner"),
+                            t("Please select an existing person."),
+                            parent=dialog,
+                        )
+                        return
+                    partner_id, _family_id = self.store.add_partner(
+                        person["id"],
+                        union_type=union_type,
+                        partner_id=chosen_id,
+                    )
+            except (ValueError, sqlite3.Error) as error:
+                messagebox.showerror(t("Cannot add partner"), str(error), parent=dialog)
+                return
+
+            dialog.destroy()
+            self._sync_parent_choices()
+            self._refresh_people()
+            if creating_new:
+                self._select_person(partner_id, flush_autosave=False)
+            else:
+                self._render_person()
+            self._draw_graph(preserve_view=True)
+
+        footer = ctk.CTkFrame(dialog, fg_color="transparent")
+        footer.grid(row=4, column=0, padx=20, pady=(4, 16), sticky="ew")
+        footer.grid_columnconfigure(0, weight=1)
+        ctk.CTkButton(
+            footer,
+            text=t("Cancel"),
+            width=90,
+            fg_color="transparent",
+            border_width=1,
+            text_color=("gray10", "gray90"),
+            command=dialog.destroy,
+        ).grid(row=0, column=1, padx=(0, 8))
+        ctk.CTkButton(
+            footer, text=t("Add partner"), width=130, command=submit
+        ).grid(row=0, column=2)
+
+        dialog.bind("<Return>", submit)
+        dialog.bind("<Escape>", lambda _event: dialog.destroy())
+        first_name_entry.focus_set()
 
     def _set_selected_root(self) -> None:
         if self.selected_id:
@@ -4837,6 +5559,34 @@ class GenealogyApp(ctk.CTk):
             t("Dark") if ctk.get_appearance_mode() == "Dark" else t("Light")
         )
         mode_selector.grid(row=0, column=1, rowspan=2, padx=14, pady=12)
+
+        ctk.CTkLabel(
+            appearance, text=t("UI scale"), font=ctk.CTkFont(size=14, weight="bold")
+        ).grid(row=2, column=0, padx=14, pady=(4, 2), sticky="w")
+        ctk.CTkLabel(
+            appearance,
+            text=t("Adjust text and control size (helpful on 4K / HiDPI displays)."),
+            text_color="gray",
+            wraplength=330,
+            justify="left",
+            anchor="w",
+        ).grid(row=3, column=0, padx=14, pady=(0, 12), sticky="ew")
+        scale_options = self._ui_scale_option_labels()
+        scale_names = {value: label for label, value in scale_options.items()}
+        scale_menu = ctk.CTkOptionMenu(
+            appearance,
+            values=list(scale_options.keys()),
+            width=160,
+            command=lambda label: self._on_ui_scale_selected(
+                label, reopen_settings=True
+            ),
+        )
+        scale_menu.set(
+            scale_names.get(
+                load_ui_scale_preference(), next(iter(scale_options.keys()))
+            )
+        )
+        scale_menu.grid(row=2, column=1, rowspan=2, padx=14, pady=(4, 12), sticky="e")
 
         language_section = ctk.CTkFrame(content)
         language_section.grid(row=2, column=0, padx=6, pady=6, sticky="ew")
@@ -5911,9 +6661,10 @@ class GenealogyApp(ctk.CTk):
                 y2 = top + item["y2"] * display_height
                 canvas.create_rectangle(x1, y1, x2, y2, outline=color, width=3)
                 name = people_by_id.get(item["personId"], t("Unknown person"))
+                photo_font_px = _graph_font_sizes(1.0, self._effective_display_scale())["photo_label"]
                 canvas.create_text(
                     x1 + 4, y1 + 4, text=name, anchor="nw", fill=color,
-                    font=("TkDefaultFont", 10, "bold"),
+                    font=self._canvas_font(photo_font_px, "bold"),
                 )
 
         def point_in_photo(event: tk.Event) -> tuple[float, float] | None:

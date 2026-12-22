@@ -21,6 +21,7 @@ PROG_ID = "LineagePlus.Document"
 LEGACY_PROG_ID = "RodokmenPlus.Document"
 DEFAULT_FILENAME = f"family-tree{LINEAGE_EXTENSION}"
 LEGACY_SQLITE_FILENAME = "rodokmen.sqlite3"
+UI_SCALE_PREFERENCES = ("auto", "1.0", "1.25", "1.5", "1.75", "2.0")
 
 
 def document_type_label() -> str:
@@ -175,6 +176,41 @@ def save_language_preference(
         return
     data = _load_config_dict(config_path)
     data["language"] = language
+    _save_config_dict(data, config_path)
+
+
+def load_ui_scale_preference(config_path: Path | None = None) -> str:
+    """Return the stored UI scale preference ('auto', '1.0', '1.25', ..., '2.0')."""
+    data = _load_config_dict(config_path)
+    value = str(data.get("ui_scale") or "").strip()
+    return value if value in UI_SCALE_PREFERENCES else "auto"
+
+
+def save_ui_scale_preference(
+    scale: str, config_path: Path | None = None
+) -> None:
+    """Persist the user's UI scale preference."""
+    cleaned = str(scale or "").strip()
+    if cleaned not in UI_SCALE_PREFERENCES:
+        return
+    data = _load_config_dict(config_path)
+    data["ui_scale"] = cleaned
+    _save_config_dict(data, config_path)
+
+
+def load_show_people_panel(config_path: Path | None = None) -> bool:
+    """Return True if the left people sidebar should be visible."""
+    data = _load_config_dict(config_path)
+    value = data.get("show_people_panel")
+    return value if isinstance(value, bool) else True
+
+
+def save_show_people_panel(
+    visible: bool, config_path: Path | None = None
+) -> None:
+    """Persist whether the left people sidebar is shown."""
+    data = _load_config_dict(config_path)
+    data["show_people_panel"] = bool(visible)
     _save_config_dict(data, config_path)
 
 

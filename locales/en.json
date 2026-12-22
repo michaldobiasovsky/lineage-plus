@@ -449,7 +449,21 @@
     "Importing will replace all current data in the application. Continue?": "Importing will replace all current data in the application. Continue?",
     "Import failed": "Import failed",
     "Import complete": "Import complete",
-    "The family tree was imported successfully.": "The family tree was imported successfully."
+    "The family tree was imported successfully.": "The family tree was imported successfully.",
+    "New partner": "New partner",
+    "+ Partner": "+ Partner",
+    "Add partner": "Add partner",
+    "Partner for {name}": "Partner for {name}",
+    "Existing person": "Existing person",
+    "Select partner": "Select partner",
+    "Please select an existing person.": "Please select an existing person.",
+    "Cannot add partner": "Cannot add partner",
+    "Leave name empty to create a placeholder partner you can edit right away.": "Leave name empty to create a placeholder partner you can edit right away.",
+    "UI scale": "UI scale",
+    "Adjust text and control size (helpful on 4K / HiDPI displays).": "Adjust text and control size (helpful on 4K / HiDPI displays).",
+    "Auto ({percent} %)": "Auto ({percent} %)",
+    "‹ People": "‹ People",
+    "› People": "› People"
   },
   "plurals": {
     "people_count": {

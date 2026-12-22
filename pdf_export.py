@@ -279,7 +279,7 @@ def export_graph_pdf(
                 pdf.setLineWidth(max(0.55, 1.5 * scale))
                 for bridge in spoke.bridges:
                     bridge_x, bridge_y = bridge.point
-                    radius = 2.4 * scale
+                    radius = 5.5 * scale
                     pdf.circle(
                         page_x(bridge_x),
                         page_y(bridge_y),

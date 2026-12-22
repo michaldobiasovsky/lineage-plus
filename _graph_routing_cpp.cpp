@@ -22,6 +22,10 @@ constexpr uint8_t AXIS_NONE = 0xFF;
 
 constexpr int32_t DX[4] = {1, 0, -1, 0};
 constexpr int32_t DY[4] = {0, 1, 0, -1};
+constexpr int32_t STEP_COST = 1;
+constexpr int32_t BEND_COST = 2;
+constexpr int32_t CROSSING_COST = 36;
+constexpr int32_t STRICT_DETOUR_BUDGET = 96;
 constexpr int64_t MAX_GRID_CELLS = 16000000;
 
 struct Cell {
@@ -44,6 +48,7 @@ struct Bridge {
 
 struct SpokeTask {
     Cell start;
+    int8_t initial_dir = -1;
     std::vector<Cell> candidate_ports;
 };
 
@@ -203,69 +208,58 @@ public:
             path.clear();
             bool found = false;
 
-            if (allow_crossings) {
-                goals.clear();
-                for (Cell port : task.candidate_ports) {
-                    if (in_bounds(port.x, port.y) &&
-                        !(flags[cell_index(port.x, port.y)] & FLAG_OCCUPIED)) {
-                        goals.push_back(port);
-                    }
+            goals.clear();
+            for (Cell port : task.candidate_ports) {
+                if (in_bounds(port.x, port.y) &&
+                    !(flags[cell_index(port.x, port.y)] & FLAG_OCCUPIED)) {
+                    goals.push_back(port);
                 }
-                if (!goals.empty()) {
+            }
+
+            if (!goals.empty()) {
+                if (allow_crossings) {
                     found = a_star(
                         task.start,
+                        task.initial_dir,
                         goals,
                         min_x_,
                         min_y_,
                         max_x_,
                         max_y_,
                         500000,
+                        -1,
                         true,
                         path
                     );
-                }
-            } else {
-                goals.clear();
-                for (Cell port : task.candidate_ports) {
-                    if (in_bounds(port.x, port.y) &&
-                        !(flags[cell_index(port.x, port.y)] & FLAG_OCCUPIED)) {
-                        goals.push_back(port);
+                } else {
+                    constexpr int32_t search_margin = 64;
+                    int32_t bx0 = task.start.x;
+                    int32_t bx1 = task.start.x;
+                    int32_t by0 = task.start.y;
+                    int32_t by1 = task.start.y;
+                    for (Cell goal : goals) {
+                        if (goal.x < bx0) bx0 = goal.x;
+                        if (goal.x > bx1) bx1 = goal.x;
+                        if (goal.y < by0) by0 = goal.y;
+                        if (goal.y > by1) by1 = goal.y;
                     }
-                }
-                std::sort(
-                    goals.begin(),
-                    goals.end(),
-                    [start = task.start](Cell a, Cell b) {
-                        int32_t da = manhattan(a.x, a.y, start.x, start.y);
-                        int32_t db = manhattan(b.x, b.y, start.x, start.y);
-                        if (da != db) return da < db;
-                        if (a.y != b.y) return a.y < b.y;
-                        return a.x < b.x;
-                    }
-                );
-
-                constexpr int32_t search_margin = 64;
-                std::vector<Cell> single_goal(1);
-                for (Cell goal : goals) {
-                    single_goal[0] = goal;
-                    int32_t lmin_x = std::max(min_x_, std::min(task.start.x, goal.x) - search_margin);
-                    int32_t lmin_y = std::max(min_y_, std::min(task.start.y, goal.y) - search_margin);
-                    int32_t lmax_x = std::min(max_x_, std::max(task.start.x, goal.x) + search_margin);
-                    int32_t lmax_y = std::min(max_y_, std::max(task.start.y, goal.y) + search_margin);
-                    if (a_star(
-                            task.start,
-                            single_goal,
-                            lmin_x,
-                            lmin_y,
-                            lmax_x,
-                            lmax_y,
-                            30000,
-                            false,
-                            path
-                        )) {
-                        found = true;
-                        break;
-                    }
+                    int32_t lmin_x = std::max(min_x_, bx0 - search_margin);
+                    int32_t lmin_y = std::max(min_y_, by0 - search_margin);
+                    int32_t lmax_x = std::min(max_x_, bx1 + search_margin);
+                    int32_t lmax_y = std::min(max_y_, by1 + search_margin);
+                    found = a_star(
+                        task.start,
+                        task.initial_dir,
+                        goals,
+                        lmin_x,
+                        lmin_y,
+                        lmax_x,
+                        lmax_y,
+                        60000,
+                        STRICT_DETOUR_BUDGET,
+                        false,
+                        path
+                    );
                 }
             }
 
@@ -353,12 +347,14 @@ private:
 
     bool a_star(
         Cell start,
+        int8_t initial_dir,
         const std::vector<Cell>& goals,
         int32_t lmin_x,
         int32_t lmin_y,
         int32_t lmax_x,
         int32_t lmax_y,
         int32_t max_expansions,
+        int32_t detour_budget,
         bool allow_crossings,
         std::vector<Cell>& out_path
     ) {
@@ -428,16 +424,26 @@ private:
             QueueNodeGreater{}, std::move(ws_.pending_storage)
         );
 
+        const int32_t start_heuristic = heuristic(start.x, start.y);
+        const bool has_max_cost = detour_budget >= 0;
+        const int32_t max_cost = has_max_cost ? (start_heuristic + detour_budget) : 0;
+
         seen_stamp[start_state_id_] = cur_search_gen;
         best_cost[start_state_id_] = 0;
         prev_dir[start_state_id_] = -1;
+        if (initial_dir >= 0 && initial_dir < 4) {
+            size_t alias_state = start_cidx * 4 + static_cast<size_t>(initial_dir);
+            seen_stamp[alias_state] = cur_search_gen;
+            best_cost[alias_state] = 0;
+            prev_dir[alias_state] = -1;
+        }
         pending.push(
             QueueNode{
-                4 * heuristic(start.x, start.y),
+                start_heuristic,
                 0,
                 start.x,
                 start.y,
-                -1,
+                initial_dir,
                 start_state_id_,
             }
         );
@@ -486,7 +492,8 @@ private:
                     continue;
                 }
                 const bool is_goal = (goal_stamp[nidx] == cur_goal_gen);
-                if ((flags[nidx] & FLAG_BLOCKED) && !is_goal) {
+                const bool is_crossing = ((flags[nidx] & FLAG_BLOCKED) != 0) && !is_goal;
+                if (is_crossing) {
                     if (!allow_crossings) {
                         continue;
                     }
@@ -508,7 +515,14 @@ private:
                 }
 
                 int32_t next_cost =
-                    node.cost + 4 + ((node.dir != -1 && node.dir != dir) ? 1 : 0);
+                    node.cost
+                    + STEP_COST
+                    + ((node.dir != -1 && node.dir != dir) ? BEND_COST : 0)
+                    + (is_crossing ? CROSSING_COST : 0);
+                int32_t next_priority = next_cost + heuristic(nx, ny);
+                if (has_max_cost && next_priority > max_cost) {
+                    continue;
+                }
                 int32_t next_state = static_cast<int32_t>(nidx * 4 + static_cast<size_t>(dir));
                 if (seen_stamp[next_state] == cur_search_gen &&
                     next_cost >= best_cost[next_state]) {
@@ -516,10 +530,11 @@ private:
                 }
                 seen_stamp[next_state] = cur_search_gen;
                 best_cost[next_state] = next_cost;
-                prev_dir[next_state] = node.dir;
+                prev_dir[next_state] =
+                    (node.state_id == start_state_id_) ? -1 : node.dir;
                 pending.push(
                     QueueNode{
-                        next_cost + 4 * heuristic(nx, ny),
+                        next_priority,
                         next_cost,
                         nx,
                         ny,
@@ -691,9 +706,12 @@ PyObject* py_route_spokes(PyObject* /*self*/, PyObject* args) {
             Py_DECREF(entry);
             return nullptr;
         }
-        if (entry_size != 2) {
+        if (entry_size != 2 && entry_size != 3) {
             Py_DECREF(entry);
-            PyErr_SetString(PyExc_ValueError, "Each task must be (start_cell, candidate_ports)");
+            PyErr_SetString(
+                PyExc_ValueError,
+                "Each task must be (start_cell, candidate_ports) or (start_cell, initial_dir, candidate_ports)"
+            );
             return nullptr;
         }
         SpokeTask task;
@@ -708,7 +726,25 @@ PyObject* py_route_spokes(PyObject* /*self*/, PyObject* args) {
             Py_DECREF(entry);
             return nullptr;
         }
-        PyObject* ports_obj = PySequence_GetItem(entry, 1);
+        PyObject* ports_obj = nullptr;
+        if (entry_size == 3) {
+            PyObject* dir_obj = PySequence_GetItem(entry, 1);
+            if (!dir_obj) {
+                Py_DECREF(entry);
+                return nullptr;
+            }
+            long dir_val = PyLong_AsLong(dir_obj);
+            Py_DECREF(dir_obj);
+            if (PyErr_Occurred()) {
+                Py_DECREF(entry);
+                return nullptr;
+            }
+            task.initial_dir = static_cast<int8_t>(dir_val);
+            ports_obj = PySequence_GetItem(entry, 2);
+        } else {
+            task.initial_dir = -1;
+            ports_obj = PySequence_GetItem(entry, 1);
+        }
         Py_DECREF(entry);
         if (!ports_obj) return nullptr;
         Py_ssize_t port_count = PySequence_Size(ports_obj);

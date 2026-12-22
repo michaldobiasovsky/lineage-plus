@@ -449,7 +449,21 @@
     "Importing will replace all current data in the application. Continue?": "Import nahradí všechna současná data v aplikaci. Pokračovat?",
     "Import failed": "Import se nezdařil",
     "Import complete": "Import dokončen",
-    "The family tree was imported successfully.": "Rodokmen byl úspěšně načten."
+    "The family tree was imported successfully.": "Rodokmen byl úspěšně načten.",
+    "New partner": "Nový partner",
+    "+ Partner": "+ Partner",
+    "Add partner": "Přidat partnera",
+    "Partner for {name}": "Partner pro {name}",
+    "Existing person": "Existující osoba",
+    "Select partner": "Vybrat partnera",
+    "Please select an existing person.": "Vyberte prosím existující osobu.",
+    "Cannot add partner": "Nelze přidat partnera",
+    "Leave name empty to create a placeholder partner you can edit right away.": "Pokud jméno nevyplníte, vytvoří se nový partner a můžete ho ihned upravit.",
+    "UI scale": "Měřítko rozhraní",
+    "Adjust text and control size (helpful on 4K / HiDPI displays).": "Upraví velikost písma a ovládacích prvků (vhodné pro 4K / HiDPI monitory).",
+    "Auto ({percent} %)": "Automaticky ({percent} %)",
+    "‹ People": "‹ Osoby",
+    "› People": "› Osoby"
   },
   "plurals": {
     "people_count": {

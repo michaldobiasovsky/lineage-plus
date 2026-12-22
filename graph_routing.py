@@ -21,6 +21,10 @@ USING_CPP_ROUTING = _graph_routing_cpp is not None
 
 CARD_WIDTH = 270
 MIN_CARD_HEIGHT = 118
+STEP_COST = 1
+BEND_COST = 2
+CROSSING_COST = 36
+STRICT_DETOUR_BUDGET = 96
 
 Point = tuple[float, float]
 Cell = tuple[int, int]
@@ -359,52 +363,44 @@ def _route_family_connectors(
                 grid_step,
             )
             start_cell = _cell((start_x, edge_y), grid_step)
+            initial_dir = 0 if side == "right" else 2
             chosen_path: list[Cell] | None = None
             chosen_goal: Cell | None = None
-            if allow_crossings:
-                available_goals = set(candidate_ports) - occupied_cells
-                if available_goals:
+            available_goals = set(candidate_ports) - occupied_cells
+            if available_goals:
+                if allow_crossings:
                     chosen_path = _a_star(
                         start_cell,
                         available_goals,
                         blocked_cells,
                         bounds,
+                        initial_direction=initial_dir,
                         max_expansions=500_000,
                         occupied_edges=occupied_edges,
                         crossing_axes=crossing_axes,
                         crossed_cells=crossed_cells,
                     )
-                    if chosen_path:
-                        chosen_goal = chosen_path[-1]
-            else:
-                for goal in sorted(
-                    candidate_ports,
-                    key=lambda cell: (
-                        abs(cell[0] - start_cell[0]) + abs(cell[1] - start_cell[1]),
-                        cell[1],
-                        cell[0],
-                    ),
-                ):
-                    if goal in occupied_cells:
-                        continue
+                else:
                     search_margin = 64
+                    goal_xs = [cell[0] for cell in available_goals]
+                    goal_ys = [cell[1] for cell in available_goals]
                     local_bounds = (
-                        max(bounds[0], min(start_cell[0], goal[0]) - search_margin),
-                        max(bounds[1], min(start_cell[1], goal[1]) - search_margin),
-                        min(bounds[2], max(start_cell[0], goal[0]) + search_margin),
-                        min(bounds[3], max(start_cell[1], goal[1]) + search_margin),
+                        max(bounds[0], min(start_cell[0], *goal_xs) - search_margin),
+                        max(bounds[1], min(start_cell[1], *goal_ys) - search_margin),
+                        min(bounds[2], max(start_cell[0], *goal_xs) + search_margin),
+                        min(bounds[3], max(start_cell[1], *goal_ys) + search_margin),
                     )
-                    path = _a_star(
+                    chosen_path = _a_star(
                         start_cell,
-                        goal,
+                        available_goals,
                         blocked_cells,
                         local_bounds,
-                        max_expansions=30_000,
+                        initial_direction=initial_dir,
+                        max_expansions=60_000,
+                        detour_budget=STRICT_DETOUR_BUDGET,
                     )
-                    if path is not None:
-                        chosen_path = path
-                        chosen_goal = goal
-                        break
+                if chosen_path:
+                    chosen_goal = chosen_path[-1]
             if chosen_path is None or chosen_goal is None:
                 raise RuntimeError(
                     t(
@@ -493,7 +489,7 @@ def _route_with_cpp(
 ) -> list[FamilyRoute] | None:
     """Delegate the A* routing loop to the C++17 extension; return None on fallback."""
     assert _graph_routing_cpp is not None
-    tasks: list[tuple[Cell, list[Cell]]] = []
+    tasks: list[tuple[Cell, int, list[Cell]]] = []
     spoke_specs: list[tuple[str, str, str, float, float, float]] = []
     family_spoke_counts: list[tuple[dict[str, Any], int]] = []
 
@@ -521,6 +517,7 @@ def _route_with_cpp(
                 grid_step,
             )
             start_cell = _cell((start_x, edge_y), grid_step)
+            initial_dir = 0 if side == "right" else 2
             role = (
                 "partner"
                 if person_id in meta["partners"]
@@ -528,7 +525,7 @@ def _route_with_cpp(
                 if not meta["partners"]
                 else "child"
             )
-            tasks.append((start_cell, candidate_ports))
+            tasks.append((start_cell, initial_dir, candidate_ports))
             spoke_specs.append((family_id, person_id, role, edge_x, edge_y, start_x))
 
     outcome = _graph_routing_cpp.route_spokes(
@@ -657,7 +654,9 @@ def _a_star(
     blocked: set[Cell],
     bounds: tuple[int, int, int, int],
     *,
+    initial_direction: int = -1,
     max_expansions: int,
+    detour_budget: int | None = None,
     occupied_edges: set[tuple[Cell, Cell]] | None = None,
     crossing_axes: dict[Cell, int] | None = None,
     crossed_cells: set[Cell] | None = None,
@@ -685,13 +684,17 @@ def _a_star(
 
     min_x, min_y, max_x, max_y = bounds
     directions = ((1, 0), (0, 1), (-1, 0), (0, -1))
-    start_state = (start[0], start[1], -1)
-    pending: list[tuple[float, float, tuple[int, int, int]]] = []
-    heappush(pending, (heuristic(start), 0.0, start_state))
+    start_state = (start[0], start[1], initial_direction)
+    start_heuristic = heuristic(start)
+    max_cost = (
+        start_heuristic + detour_budget if detour_budget is not None else None
+    )
+    pending: list[tuple[int, int, tuple[int, int, int]]] = []
+    heappush(pending, (start_heuristic, 0, start_state))
     previous: dict[tuple[int, int, int], tuple[int, int, int] | None] = {
         start_state: None
     }
-    best_cost = {start_state: 0.0}
+    best_cost = {start_state: 0}
     final_state: tuple[int, int, int] | None = None
     expansions = 0
 
@@ -714,7 +717,8 @@ def _a_star(
                 continue
             if occupied_edges is not None and _edge((x, y), next_cell) in occupied_edges:
                 continue
-            if next_cell in blocked and next_cell not in goals:
+            is_crossing = next_cell in blocked and next_cell not in goals
+            if is_crossing:
                 crossing_axis = crossing_axes.get(next_cell) if crossing_axes else None
                 if (
                     crossing_axis not in (1, 2)
@@ -732,15 +736,23 @@ def _a_star(
                     or (crossed_cells is not None and (x, y) in crossed_cells)
                 ):
                     continue
-            next_cost = cost + 1 + (0.25 if last_direction not in (-1, direction) else 0)
+            next_cost = (
+                cost
+                + STEP_COST
+                + (BEND_COST if last_direction not in (-1, direction) else 0)
+                + (CROSSING_COST if is_crossing else 0)
+            )
+            next_priority = next_cost + heuristic(next_cell)
+            if max_cost is not None and next_priority > max_cost:
+                continue
             next_state = (next_cell[0], next_cell[1], direction)
-            if next_cost >= best_cost.get(next_state, float("inf")):
+            if next_cost >= best_cost.get(next_state, 1 << 60):
                 continue
             best_cost[next_state] = next_cost
             previous[next_state] = state
             heappush(
                 pending,
-                (next_cost + heuristic(next_cell), next_cost, next_state),
+                (next_priority, next_cost, next_state),
             )
 
     if final_state is None:

@@ -196,6 +196,65 @@ class CppGraphRoutingParityTests(unittest.TestCase):
             2,
         )
 
+    def test_spokes_exit_cards_cleanly_without_card_hugging_bends(self):
+        layout = {
+            "petr": (2, 0.0),
+            "mother": (2, 3.0),
+            "jana": (1, 0.0),
+            "michal": (1, 1.0),
+            "katerina": (1, 2.0),
+            "nova": (0, 0.5),
+        }
+        families = [
+            {
+                "id": "f_parents",
+                "partner1Id": "petr",
+                "partner2Id": "mother",
+                "unionType": "marriage",
+                "kind": "union",
+                "children": [{"childId": "jana"}, {"childId": "michal"}],
+            },
+            {
+                "id": "f_michal",
+                "partner1Id": "michal",
+                "partner2Id": "katerina",
+                "unionType": "marriage",
+                "kind": "union",
+                "children": [{"childId": "nova"}],
+            },
+        ]
+        positions, cw, ch, cs = _sample_positions(layout, families, scale=1.0)
+        kwargs = dict(
+            card_width=cw,
+            card_height=ch,
+            column_step=cs,
+            grid_step=8.0,
+            clearance=10.0,
+            allow_crossings=False,
+        )
+        cpp_routes = _route_family_connectors(
+            layout, families, positions, _use_cpp=True, **kwargs
+        )
+        py_routes = _route_family_connectors(
+            layout, families, positions, _use_cpp=False, **kwargs
+        )
+        self.assertEqual(cpp_routes, py_routes)
+
+        for route in cpp_routes:
+            for spoke in route.spokes:
+                bends = len(spoke.points) - 2
+                self.assertLessEqual(
+                    bends,
+                    1,
+                    f"Expected at most 1 bend for {spoke.person_id} in {route.family_id}, got {spoke.points}",
+                )
+        parent_route = next(r for r in cpp_routes if r.family_id == "f_parents")
+        by_person = {s.person_id: s for s in parent_route.spokes}
+        # Both children share a single clean vertical trunk on the right side of the hub.
+        self.assertEqual(by_person["jana"].points[-1][0], by_person["michal"].points[-1][0])
+        # Both parents share a single clean vertical trunk on the left side of the hub.
+        self.assertEqual(by_person["petr"].points[-1][0], by_person["mother"].points[-1][0])
+
     def test_concurrent_calls_are_thread_safe(self):
         layout = {
             "p1": (1, 0.0),

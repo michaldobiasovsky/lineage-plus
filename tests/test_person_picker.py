@@ -1,16 +1,30 @@
+import tempfile
 import unittest
+from pathlib import Path
 
+import file_support
 from main import (
+    GenealogyApp,
     PersonPicker,
     _blend_hex,
+    _bridge_arch_points,
+    _bridge_radius,
     _decode_touchpad_scroll,
+    _detect_auto_ui_scale,
     _extract_tag_value,
+    _graph_font_sizes,
+    _graph_line_width,
     _minimap_local_coords,
     _minimap_point_to_scroll,
     _minimap_transform,
     _minimap_viewport_rect,
+    _parse_xft_dpi,
     _person_matches_search,
+    _prune_dead_scaling_callbacks,
+    _resolve_canvas_font_family,
+    _resolve_ui_scale,
     _scroll_pixels_from_wheel,
+    _split_spoke_for_bridges,
     _wrap_toolbar_rows,
 )
 
@@ -161,6 +175,306 @@ class MinimapGeometryTests(unittest.TestCase):
         self.assertIsNone(_minimap_local_coords(5, 500, 600))
         self.assertIsNone(_minimap_local_coords(300, 500, 600))
         self.assertIsNone(_minimap_local_coords(100, 100, 600))
+
+
+class UiScalingTests(unittest.TestCase):
+    def test_parse_xft_dpi_extracts_valid_values(self):
+        self.assertEqual(_parse_xft_dpi("Xft.antialias:\t1\nXft.dpi:\t144\n"), 144.0)
+        self.assertEqual(_parse_xft_dpi("Xft.dpi: 192.0"), 192.0)
+        self.assertIsNone(_parse_xft_dpi("Xft.hinting: 1"))
+
+    def test_auto_ui_scale_handles_4k_linux_xft_dpi_env_and_windows(self):
+        # Explicit env override wins everywhere.
+        self.assertEqual(
+            _detect_auto_ui_scale(platform="linux", env={"LINEAGE_SCALE": "1.75"}),
+            1.75,
+        )
+        # Windows lets CustomTkinter's built-in DPI tracker handle OS scaling.
+        self.assertEqual(
+            _detect_auto_ui_scale(platform="win32", env={}, screen_width=3840, screen_height=2160),
+            1.0,
+        )
+        # Linux Xft.dpi 192 (KDE/GNOME 200%) -> 2.0x; 144 (150%) -> 1.5x.
+        self.assertEqual(
+            _detect_auto_ui_scale(platform="linux", env={}, xft_dpi=192.0),
+            2.0,
+        )
+        self.assertEqual(
+            _detect_auto_ui_scale(platform="linux", env={}, xft_dpi=144.0),
+            1.5,
+        )
+        # Linux 4K monitor with 96 DPI reported (XWayland) falls back via physical DPI or 4K rule.
+        self.assertEqual(
+            _detect_auto_ui_scale(
+                platform="linux",
+                env={},
+                xft_dpi=96.0,
+                tk_dpi=96.0,
+                screen_width=3840,
+                screen_height=2160,
+                screen_mm_width=600,
+            ),
+            1.75,
+        )
+        self.assertEqual(
+            _detect_auto_ui_scale(
+                platform="linux",
+                env={},
+                screen_width=3840,
+                screen_height=2160,
+            ),
+            1.5,
+        )
+        # Standard 1080p desktop stays 1.0x.
+        self.assertEqual(
+            _detect_auto_ui_scale(
+                platform="linux",
+                env={},
+                xft_dpi=96.0,
+                tk_dpi=96.0,
+                screen_width=1920,
+                screen_height=1080,
+                screen_mm_width=520,
+            ),
+            1.0,
+        )
+
+    def test_ui_scale_preference_resolution_and_persistence(self):
+        self.assertEqual(_resolve_ui_scale("auto", 1.5), 1.5)
+        self.assertEqual(_resolve_ui_scale("1.75", 1.0), 1.75)
+        self.assertEqual(_resolve_ui_scale("bad", 1.25), 1.25)
+
+        with tempfile.TemporaryDirectory() as directory:
+            config = Path(directory) / "recent.json"
+            self.assertEqual(file_support.load_ui_scale_preference(config), "auto")
+            file_support.save_ui_scale_preference("1.5", config)
+            self.assertEqual(file_support.load_ui_scale_preference(config), "1.5")
+            file_support.save_ui_scale_preference("9.9", config)
+            self.assertEqual(file_support.load_ui_scale_preference(config), "1.5")
+
+    def test_graph_font_sizes_scale_with_zoom_and_display_scale(self):
+        normal = _graph_font_sizes(0.68, display_scale=1.0)
+        scale_150 = _graph_font_sizes(0.68 * 1.5, display_scale=1.5)
+        hidpi = _graph_font_sizes(0.68 * 2.0, display_scale=2.0)
+        self.assertEqual(normal["card"], 15)
+        self.assertEqual(scale_150["card"], 22)
+        self.assertEqual(hidpi["card"], 30)
+        self.assertGreater(hidpi["generation"], scale_150["generation"])
+        self.assertGreater(scale_150["generation"], normal["generation"])
+        self.assertGreater(hidpi["hub"], normal["hub"])
+        self.assertGreater(hidpi["initials"], normal["initials"])
+        self.assertGreater(hidpi["branch"], normal["branch"])
+        self.assertGreater(hidpi["empty"], normal["empty"])
+        self.assertGreater(hidpi["photo_label"], normal["photo_label"])
+        self.assertEqual(_graph_line_width(0.68), 2)
+        self.assertEqual(_graph_line_width(0.68 * 1.5), 3)
+        self.assertEqual(_graph_line_width(0.68 * 2.0), 4)
+        self.assertGreaterEqual(_bridge_radius(0.68), 5.5)
+        self.assertGreater(_bridge_radius(1.5), _bridge_radius(0.68))
+
+    def test_bridge_splitting_pauses_jumping_segment_and_generates_arch(self):
+        from graph_routing import BridgeCrossing
+
+        polylines, arches = _split_spoke_for_bridges(
+            ((0.0, 100.0), (200.0, 100.0)),
+            (BridgeCrossing((100.0, 100.0), "horizontal"),),
+            radius=7.0,
+        )
+        self.assertEqual(
+            polylines,
+            [((0.0, 100.0), (93.0, 100.0)), ((107.0, 100.0), (200.0, 100.0))],
+        )
+        self.assertEqual(arches, [(100.0, 100.0, "horizontal", 7.0)])
+        arch_pts = _bridge_arch_points(100.0, 100.0, "horizontal", 7.0)
+        self.assertEqual(len(arch_pts), 10)
+        self.assertAlmostEqual(arch_pts[0], 93.0)
+        self.assertAlmostEqual(arch_pts[8], 107.0)
+        self.assertLess(arch_pts[5], 100.0 - 7.0)
+
+    def test_canvas_font_family_never_returns_tk_named_font_alias(self):
+        self.assertEqual(
+            _resolve_canvas_font_family("Noto Sans", "Roboto"), "Noto Sans"
+        )
+        self.assertEqual(
+            _resolve_canvas_font_family("TkDefaultFont", "Roboto"), "Roboto"
+        )
+        self.assertEqual(
+            _resolve_canvas_font_family("", ""), "DejaVu Sans"
+        )
+        # Ensure no raw ("TkDefaultFont", ...) font tuples remain in main.py.
+        main_source = (Path(__file__).resolve().parent.parent / "main.py").read_text(
+            encoding="utf-8"
+        )
+        self.assertNotIn('("TkDefaultFont",', main_source)
+
+    def test_sync_parent_choices_and_clear_detail_skip_destroyed_widgets(self):
+        class DeadWidget:
+            def winfo_exists(self):
+                return False
+
+            def winfo_children(self):
+                raise AssertionError("winfo_children should not be called on a destroyed widget")
+
+            def set_people(self, _people):
+                raise AssertionError("set_people should not be called on a destroyed widget")
+
+        class FakeStore:
+            def list_people(self):
+                return [{"id": "p1", "firstName": "Jan", "lastName": "Novák"}]
+
+        app = object.__new__(GenealogyApp)
+        app.store = FakeStore()
+        app.detail_frame = DeadWidget()
+        app.parent_menus = {"fatherId": DeadWidget()}
+        app.person_fields = {"firstName": DeadWidget()}
+        app.family_link_labels = []
+        app.detail_action_items = []
+        app.person_photo_images = []
+        app.person_autosave_job = None
+
+        app._sync_parent_choices()
+        self.assertEqual(app.parent_menus, {})
+
+        app._clear_detail()
+        self.assertEqual(app.person_fields, {})
+        self.assertIsNone(app.lineage_menu)
+
+    def test_prune_dead_scaling_callbacks_removes_destroyed_widgets_and_windows(self):
+        import customtkinter as ctk
+
+        class FakeObj:
+            def __init__(self, alive: bool):
+                self._alive = alive
+
+            def winfo_exists(self):
+                return self._alive
+
+            def cb(self, *_args):
+                pass
+
+        alive_win = FakeObj(True)
+        dead_win = FakeObj(False)
+        alive_widget = FakeObj(True)
+        dead_widget = FakeObj(False)
+
+        orig_widgets = dict(ctk.ScalingTracker.window_widgets_dict)
+        orig_dpi = dict(ctk.ScalingTracker.window_dpi_scaling_dict)
+        try:
+            ctk.ScalingTracker.window_widgets_dict[alive_win] = [
+                alive_widget.cb,
+                dead_widget.cb,
+            ]
+            ctk.ScalingTracker.window_widgets_dict[dead_win] = [dead_widget.cb]
+            ctk.ScalingTracker.window_dpi_scaling_dict[alive_win] = 1.0
+            ctk.ScalingTracker.window_dpi_scaling_dict[dead_win] = 1.0
+
+            _prune_dead_scaling_callbacks()
+
+            self.assertNotIn(dead_win, ctk.ScalingTracker.window_widgets_dict)
+            self.assertNotIn(dead_win, ctk.ScalingTracker.window_dpi_scaling_dict)
+            self.assertEqual(
+                ctk.ScalingTracker.window_widgets_dict[alive_win], [alive_widget.cb]
+            )
+        finally:
+            ctk.ScalingTracker.window_widgets_dict.clear()
+            ctk.ScalingTracker.window_widgets_dict.update(orig_widgets)
+            ctk.ScalingTracker.window_dpi_scaling_dict.clear()
+            ctk.ScalingTracker.window_dpi_scaling_dict.update(orig_dpi)
+
+    def test_people_panel_visibility_preference_persists(self):
+        with tempfile.TemporaryDirectory() as directory:
+            config = Path(directory) / "recent.json"
+            self.assertTrue(file_support.load_show_people_panel(config))
+            file_support.save_show_people_panel(False, config)
+            self.assertFalse(file_support.load_show_people_panel(config))
+            file_support.save_show_people_panel(True, config)
+            self.assertTrue(file_support.load_show_people_panel(config))
+
+    def test_add_relative_father_does_not_overwrite_new_parent_link_with_stale_autosave(self):
+        import genealogy
+        from i18n import t
+
+        class FakeField:
+            def __init__(self, value: str):
+                self._value = value
+
+            def get(self, *_args):
+                return self._value
+
+        with tempfile.TemporaryDirectory() as directory:
+            store = genealogy.GenealogyStore.create_empty(Path(directory) / "test.lineage")
+            try:
+                veronika_id = store.add_person()
+                store.save_person(
+                    veronika_id,
+                    {"firstName": "Veronika", "gender": "female", "lineage": "other"},
+                )
+
+                app = object.__new__(GenealogyApp)
+                app.store = store
+                app.selected_id = veronika_id
+                app._populating_person = False
+                app.person_autosave_job = None
+                app.autosave_status_label = None
+                app.person_heading = None
+                app.gender_menu = FakeField(t("Female"))
+                app.lineage_menu = FakeField(t("Other"))
+                app.notes_field = FakeField("")
+                app.person_fields = {
+                    "firstName": FakeField("Veronika"),
+                    "lastName": FakeField(""),
+                    "maidenName": FakeField(""),
+                    "birth": FakeField(""),
+                    "death": FakeField(""),
+                    "place": FakeField(""),
+                    "occupation": FakeField(""),
+                }
+                # Stale UI parent pickers still hold "nobody" when + Father is clicked.
+                app.parent_menus = {
+                    "fatherId": FakeField(t("— none —")),
+                    "motherId": FakeField(t("— none —")),
+                }
+                app._sync_parent_choices = lambda: None
+                app._refresh_people = lambda: None
+                app._update_people_selection = lambda: None
+                app._render_person = lambda: None
+                app._update_graph_selection = lambda *_args: None
+                app._draw_graph = lambda **_kwargs: None
+                app._lineage_menu_values = lambda: {t("Other"): "other"}
+
+                app._add_relative("father")
+
+                veronika = store.get_person(veronika_id)
+                self.assertIsNotNone(veronika)
+                self.assertEqual(veronika["fatherId"], app.selected_id)
+                self.assertIsNotNone(veronika["fatherId"])
+            finally:
+                store.close()
+
+    def test_all_tk_listboxes_disable_exportselection(self):
+        import ast
+
+        main_source = (Path(__file__).resolve().parent.parent / "main.py").read_text(
+            encoding="utf-8"
+        )
+        tree = ast.parse(main_source)
+        listbox_calls = [
+            node
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "Listbox"
+        ]
+        self.assertGreaterEqual(len(listbox_calls), 5)
+        for call in listbox_calls:
+            kw = {item.arg: item.value for item in call.keywords}
+            self.assertIn(
+                "exportselection",
+                kw,
+                f"Listbox at line {call.lineno} missing exportselection=False",
+            )
+            self.assertIsInstance(kw["exportselection"], ast.Constant)
+            self.assertFalse(kw["exportselection"].value)
 
 
 if __name__ == "__main__":
