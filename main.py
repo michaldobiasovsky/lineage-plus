@@ -740,6 +740,25 @@ def _disable_linux_scaling_minmax_lock() -> None:
     ctk.CTkToplevel._set_scaling = _safe_toplevel_set_scaling  # type: ignore[method-assign]
 
 
+def _person_context_menu_spec(
+    person: dict[str, Any], root_id: str | None
+) -> list[tuple[str, str, bool] | None]:
+    """Return ordered ``(action, label, enabled)`` entries (``None`` = separator)."""
+    return [
+        ("add_child", t("+ Child"), True),
+        ("add_partner", t("+ Partner"), True),
+        ("add_sibling", t("+ Sibling"), True),
+        ("add_father", t("+ Father"), not bool(person.get("fatherId"))),
+        ("add_mother", t("+ Mother"), not bool(person.get("motherId"))),
+        None,
+        ("manage_families", t("Manage unions and children"), True),
+        ("edit_person", t("Edit selected person"), True),
+        ("set_root", t("Set as root"), person.get("id") != root_id),
+        None,
+        ("delete_person", t("Delete person"), True),
+    ]
+
+
 def _apply_windows_app_icon(window: Any, ico_path: Path | None) -> None:
     """Apply the Windows .ico to root and future CTkToplevel windows.
 
@@ -1064,6 +1083,7 @@ class GenealogyApp(ctk.CTk):
         self._canvas_fonts: dict[tuple[int, str], tkfont.Font] = {}
         self._resolved_canvas_font_family: str | None = None
         self._detail_scroll_bound = False
+        self._context_menu: tk.Menu | None = None
         self.lineage_menu: ctk.CTkOptionMenu | None = None
 
         self.title(app_title())
@@ -1921,6 +1941,9 @@ class GenealogyApp(ctk.CTk):
         self.graph_canvas.bind("<B1-Motion>", self._drag_graph)
         self.graph_canvas.bind("<ButtonRelease-1>", self._finish_graph_drag)
         self.graph_canvas.bind("<Double-Button-1>", self._on_graph_double_click)
+        self.graph_canvas.bind("<Button-3>", self._on_graph_right_click)
+        if sys.platform == "darwin":
+            self.graph_canvas.bind("<Button-2>", self._on_graph_right_click)
         self.graph_canvas.bind("<Motion>", self._on_graph_motion)
         self.graph_canvas.bind("<Leave>", self._on_graph_leave)
         self._minimap_image_id = None
@@ -1994,6 +2017,9 @@ class GenealogyApp(ctk.CTk):
         list_scrollbar.grid(row=0, column=1, padx=(2, 6), pady=8, sticky="ns")
         self.people_list.configure(yscrollcommand=list_scrollbar.set)
         self.people_list.bind("<<ListboxSelect>>", self._on_people_list_select)
+        self.people_list.bind("<Button-3>", self._on_people_list_right_click)
+        if sys.platform == "darwin":
+            self.people_list.bind("<Button-2>", self._on_people_list_right_click)
         self.count_label = ctk.CTkLabel(sidebar, text=_people_count_text(0), text_color="gray")
         self.count_label.grid(row=3, column=0, padx=8, pady=(4, 8), sticky="w")
         ctk.CTkButton(
@@ -3418,6 +3444,118 @@ class GenealogyApp(ctk.CTk):
             if family_id is not None:
                 self._hide_graph_tooltip()
                 self._edit_family_dialog(family_id)
+        return "break"
+
+    def _create_context_menu(self) -> tk.Menu:
+        if self._context_menu is not None:
+            try:
+                self._context_menu.unpost()
+                self._context_menu.destroy()
+            except tk.TclError:
+                pass
+            self._context_menu = None
+        dark = ctk.get_appearance_mode() == "Dark"
+        menu = tk.Menu(
+            self,
+            tearoff=0,
+            background="#2b2f36" if dark else "#ffffff",
+            foreground="#f2f4f7" if dark else "#1f2328",
+            activebackground="#3b6ea5" if dark else "#2f6ea8",
+            activeforeground="#ffffff",
+            disabledforeground="#6b7280" if dark else "#9ca3af",
+            borderwidth=1,
+            relief="solid",
+            font=self._listbox_font(),
+        )
+        self._context_menu = menu
+        return menu
+
+    def _popup_context_menu(self, menu: tk.Menu, event: tk.Event) -> None:
+        try:
+            menu.tk_popup(event.x_root, event.y_root)
+        finally:
+            try:
+                menu.grab_release()
+            except tk.TclError:
+                pass
+
+    def _show_person_context_menu(self, person_id: str, event: tk.Event) -> None:
+        if self.store is None:
+            return
+        person = self.store.get_person(person_id)
+        if person is None:
+            return
+        self._hide_graph_tooltip()
+        if person_id != self.selected_id:
+            self._select_person(person_id)
+        handlers: dict[str, Callable[[], None]] = {
+            "add_child": self._add_selected_child,
+            "add_partner": self._add_selected_partner,
+            "add_sibling": lambda: self._add_relative("sibling"),
+            "add_father": lambda: self._add_relative("father"),
+            "add_mother": lambda: self._add_relative("mother"),
+            "manage_families": self._manage_selected_families,
+            "edit_person": self._focus_person_editor,
+            "set_root": self._set_selected_root,
+            "delete_person": self._delete_selected_person,
+        }
+        menu = self._create_context_menu()
+        for entry in _person_context_menu_spec(person, self.store.root_id):
+            if entry is None:
+                menu.add_separator()
+                continue
+            action, label, enabled = entry
+            menu.add_command(
+                label=label,
+                state="normal" if enabled else "disabled",
+                command=handlers[action],
+            )
+        self._popup_context_menu(menu, event)
+
+    def _on_graph_right_click(self, event: tk.Event) -> str:
+        if self.store is None or self._minimap_hit(event) is not None:
+            return "break"
+        self._hide_graph_tooltip()
+        x = self.graph_canvas.canvasx(event.x)
+        y = self.graph_canvas.canvasy(event.y)
+        person_id = self._graph_person_at(x, y)
+        if person_id is not None:
+            self._show_person_context_menu(person_id, event)
+            return "break"
+        family_id = self._graph_family_at(x, y)
+        if family_id is not None:
+            menu = self._create_context_menu()
+            menu.add_command(
+                label=t("Edit link"),
+                command=lambda fid=family_id: self._edit_family_dialog(fid),
+            )
+            self._popup_context_menu(menu, event)
+            return "break"
+        menu = self._create_context_menu()
+        menu.add_command(label=t("+ Add person"), command=self._add_person)
+        menu.add_separator()
+        menu.add_command(label=t("Fit"), command=self._fit_graph)
+        menu.add_command(
+            label=t("Root"),
+            state="normal" if self.store.root_id else "disabled",
+            command=self._center_graph_root,
+        )
+        self._popup_context_menu(menu, event)
+        return "break"
+
+    def _on_people_list_right_click(self, event: tk.Event) -> str:
+        if self.store is None or not self.visible_person_ids:
+            return "break"
+        index = self.people_list.nearest(event.y)
+        if index < 0 or index >= len(self.visible_person_ids):
+            return "break"
+        bbox = self.people_list.bbox(index)
+        if bbox is not None:
+            _bx, by, _bw, bh = bbox
+            if not (by <= event.y <= by + bh):
+                return "break"
+        person_id = self.visible_person_ids[index]
+        self._show_person_context_menu(person_id, event)
         return "break"
 
     def _on_graph_double_click(self, event: tk.Event) -> str:

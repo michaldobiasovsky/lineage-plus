@@ -21,6 +21,7 @@ from main import (
     _minimap_transform,
     _minimap_viewport_rect,
     _parse_xft_dpi,
+    _person_context_menu_spec,
     _person_matches_search,
     _prepare_dialog_window,
     _prune_dead_scaling_callbacks,
@@ -65,6 +66,36 @@ class PersonPickerTests(unittest.TestCase):
         tags = ("family-link", "family:fam-123")
         self.assertEqual(_extract_tag_value(tags, "family:"), "fam-123")
         self.assertIsNone(_extract_tag_value(tags, "person:"))
+
+    def test_person_context_menu_spec_enables_and_disables_actions_by_state(self):
+        person = {
+            "id": "p1",
+            "fatherId": "dad",
+            "motherId": None,
+        }
+        entries = _person_context_menu_spec(person, root_id="p1")
+        by_action = {
+            entry[0]: entry[2] for entry in entries if entry is not None
+        }
+        self.assertTrue(by_action["add_child"])
+        self.assertTrue(by_action["add_partner"])
+        self.assertTrue(by_action["add_sibling"])
+        self.assertFalse(by_action["add_father"])
+        self.assertTrue(by_action["add_mother"])
+        self.assertTrue(by_action["manage_families"])
+        self.assertTrue(by_action["edit_person"])
+        self.assertFalse(by_action["set_root"])
+        self.assertTrue(by_action["delete_person"])
+
+        other_entries = _person_context_menu_spec(
+            {"id": "p2", "fatherId": None, "motherId": "mom"}, root_id="p1"
+        )
+        other_by_action = {
+            entry[0]: entry[2] for entry in other_entries if entry is not None
+        }
+        self.assertTrue(other_by_action["add_father"])
+        self.assertFalse(other_by_action["add_mother"])
+        self.assertTrue(other_by_action["set_root"])
 
     def test_format_window_title_omits_duplicate_filename_and_truncates(self):
         self.assertEqual(_format_window_title("Rodokmen+"), "Rodokmen+")
