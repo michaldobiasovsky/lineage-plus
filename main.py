@@ -669,6 +669,77 @@ def _theme_color(component: str, setting: str, dark: bool) -> str:
     return color[1 if dark else 0] if isinstance(color, (list, tuple)) else color
 
 
+def _format_window_title(
+    app_name: str,
+    tree_title: str | None = None,
+    file_name: str | None = None,
+    *,
+    max_length: int = 56,
+) -> str:
+    """Return a concise window title without duplicating the filename."""
+    label = (tree_title or "").strip()
+    if not label and file_name:
+        label = Path(file_name).stem.strip()
+    if not label:
+        return app_name
+    prefix = f"{app_name} — "
+    full = f"{prefix}{label}"
+    if len(full) <= max_length:
+        return full
+    budget = max(8, max_length - len(prefix) - 1)
+    return f"{prefix}{label[:budget].rstrip()}…"
+
+
+def _prepare_dialog_window(
+    window: Any,
+    owner: Any,
+    *,
+    modal: bool = False,
+    on_close: Callable[[], Any] | None = None,
+) -> None:
+    """Configure dialog WM hints reliably so KDE Plasma / KWin always shows the close button."""
+    try:
+        window.resizable(True, True)
+    except Exception:
+        pass
+    try:
+        window.protocol("WM_DELETE_WINDOW", on_close or window.destroy)
+    except Exception:
+        pass
+    try:
+        window.transient(owner)
+    except Exception:
+        pass
+    if modal:
+        def _safe_grab() -> None:
+            try:
+                if window.winfo_exists():
+                    window.grab_set()
+            except Exception:
+                pass
+
+        try:
+            window.after_idle(_safe_grab)
+        except Exception:
+            _safe_grab()
+
+
+def _disable_linux_scaling_minmax_lock() -> None:
+    """Prevent CustomTkinter's Windows-only minsize==maxsize lock on Linux/KWin."""
+    if sys.platform.startswith("win"):
+        return
+
+    def _safe_toplevel_set_scaling(
+        self_win: Any, new_widget_scaling: float, new_window_scaling: float
+    ) -> None:
+        super(ctk.CTkToplevel, self_win)._set_scaling(
+            new_widget_scaling, new_window_scaling
+        )
+        self_win._set_scaled_min_max()
+
+    ctk.CTkToplevel._set_scaling = _safe_toplevel_set_scaling  # type: ignore[method-assign]
+
+
 def _apply_windows_app_icon(window: Any, ico_path: Path | None) -> None:
     """Apply the Windows .ico to root and future CTkToplevel windows.
 
@@ -789,8 +860,7 @@ class PersonPicker(ctk.CTkFrame):
         popup.title(self.title)
         popup.geometry("520x540")
         popup.minsize(400, 360)
-        popup.transient(owner)
-        popup.grab_set()
+        _prepare_dialog_window(popup, owner, modal=True)
         popup.grid_columnconfigure(0, weight=1)
         popup.grid_rowconfigure(1, weight=1)
 
@@ -910,6 +980,8 @@ class GenealogyApp(ctk.CTk):
                 )
             except Exception:
                 pass
+        else:
+            _disable_linux_scaling_minmax_lock()
         set_language(load_language_preference())
         ctk.set_appearance_mode(load_appearance_mode(fallback_db=initial_file))
         ctk.set_default_color_theme("blue")
@@ -1057,16 +1129,27 @@ class GenealogyApp(ctk.CTk):
                 1800, lambda: self._start_update_check(manual=False)
             )
 
+    def _set_scaling(self, new_widget_scaling: float, new_window_scaling: float) -> None:
+        if not sys.platform.startswith("win"):
+            # CustomTkinter's default _set_scaling locks minsize==maxsize for 1 s
+            # (a Windows 11 workaround), which breaks KWin titlebar buttons on Linux.
+            super(ctk.CTk, self)._set_scaling(new_widget_scaling, new_window_scaling)
+            self._set_scaled_min_max()
+            return
+        super()._set_scaling(new_widget_scaling, new_window_scaling)
+
     def _apply_window_geometry_for_scale(self) -> None:
         scale = max(0.75, float(getattr(self, "ui_scale", 1.0)))
         screen_w = max(800, self.winfo_screenwidth())
         screen_h = max(600, self.winfo_screenheight())
-        avail_w = max(760, int(screen_w / scale) - 40)
-        avail_h = max(540, int(screen_h / scale) - 80)
+        avail_w = max(640, int(screen_w / scale) - 60)
+        avail_h = max(480, int(screen_h / scale) - 100)
         win_w = min(1400, avail_w)
         win_h = min(850, avail_h)
-        min_w = min(1100, avail_w)
-        min_h = min(620, avail_h)
+        min_w = min(820, avail_w)
+        min_h = min(520, avail_h)
+        self.maxsize(1_000_000, 1_000_000)
+        self.resizable(True, True)
         self.minsize(min_w, min_h)
         self.geometry(f"{win_w}x{win_h}")
 
@@ -1160,7 +1243,11 @@ class GenealogyApp(ctk.CTk):
         if self.store is None:
             self.title(app_title())
             return
-        self.title(f"{app_title()} — {self.store.title} ({self.store.path.name})")
+        self.title(
+            _format_window_title(
+                app_title(), self.store.title, self.store.path.name
+            )
+        )
         if self.file_path_label is not None and self.file_path_label.winfo_exists():
             self.file_path_label.configure(text=t("File: {path}", path=self.store.path))
 
@@ -1645,9 +1732,9 @@ class GenealogyApp(ctk.CTk):
         workspace = ctk.CTkFrame(self, fg_color="transparent")
         workspace.grid(row=1, column=0, padx=14, pady=(0, 14), sticky="nsew")
         self.workspace_frame = workspace
-        workspace.grid_columnconfigure(0, weight=2, minsize=220)
-        workspace.grid_columnconfigure(1, weight=7, minsize=500)
-        workspace.grid_columnconfigure(2, weight=4, minsize=400)
+        workspace.grid_columnconfigure(0, weight=2, minsize=180)
+        workspace.grid_columnconfigure(1, weight=7, minsize=320)
+        workspace.grid_columnconfigure(2, weight=4, minsize=300)
         workspace.grid_rowconfigure(0, weight=1)
 
         people_panel = ctk.CTkFrame(workspace, fg_color="transparent")
@@ -1679,7 +1766,7 @@ class GenealogyApp(ctk.CTk):
         ):
             return
         if self.people_panel_visible:
-            self.workspace_frame.grid_columnconfigure(0, weight=2, minsize=220)
+            self.workspace_frame.grid_columnconfigure(0, weight=2, minsize=180)
             self.people_panel.grid()
             self.graph_panel.grid_configure(padx=8)
             label = t("‹ People")
@@ -4216,9 +4303,9 @@ class GenealogyApp(ctk.CTk):
         )
         window = ctk.CTkToplevel(self)
         window.title(photo["title"] or photo["filename"])
-        window.transient(self)
         window.geometry(f"{image_width + 32}x{image_height + 100}")
         window.minsize(420, 300)
+        _prepare_dialog_window(window, self)
         window.grid_columnconfigure(0, weight=1)
         ctk.CTkLabel(
             window,
@@ -4455,8 +4542,7 @@ class GenealogyApp(ctk.CTk):
         dialog.title(t("Edit link"))
         dialog.geometry("540x560")
         dialog.minsize(460, 480)
-        dialog.transient(self)
-        dialog.grab_set()
+        _prepare_dialog_window(dialog, self, modal=True)
         dialog.grid_columnconfigure(0, weight=1)
         dialog.grid_rowconfigure(2, weight=1)
 
@@ -4718,8 +4804,7 @@ class GenealogyApp(ctk.CTk):
         dialog.title(t("Manage unions and children"))
         dialog.geometry("820x620")
         dialog.minsize(720, 540)
-        dialog.transient(self)
-        dialog.grab_set()
+        _prepare_dialog_window(dialog, self, modal=True)
         dialog.grid_columnconfigure(0, weight=1)
         dialog.grid_rowconfigure(1, weight=1)
 
@@ -5190,8 +5275,7 @@ class GenealogyApp(ctk.CTk):
         dialog = ctk.CTkToplevel(self)
         dialog.title(t("Add child relative"))
         dialog.geometry("330x175")
-        dialog.transient(self)
-        dialog.grab_set()
+        _prepare_dialog_window(dialog, self, modal=True)
         ctk.CTkLabel(
             dialog, text=t("What role does the selected person have as a parent?")
         ).pack(padx=18, pady=(22, 10))
@@ -5237,8 +5321,7 @@ class GenealogyApp(ctk.CTk):
         dialog.title(t("Add partner"))
         dialog.geometry("460x420")
         dialog.minsize(400, 360)
-        dialog.transient(self)
-        dialog.grab_set()
+        _prepare_dialog_window(dialog, self, modal=True)
         dialog.grid_columnconfigure(0, weight=1)
 
         ctk.CTkLabel(
@@ -5445,7 +5528,7 @@ class GenealogyApp(ctk.CTk):
         self.settings_window = window
         window.title(t("Settings"))
         window.geometry("600x660")
-        window.transient(self)
+        _prepare_dialog_window(window, self)
         window.grid_columnconfigure(0, weight=1)
         window.grid_rowconfigure(1, weight=1)
         window.protocol("WM_DELETE_WINDOW", window.destroy)
@@ -5820,7 +5903,7 @@ class GenealogyApp(ctk.CTk):
         window.title(t("Update available — {version}", version=release.version))
         window.geometry("540x430")
         window.minsize(460, 360)
-        window.transient(owner)
+        _prepare_dialog_window(window, owner)
         window.grid_columnconfigure(0, weight=1)
         window.grid_rowconfigure(2, weight=1)
 
@@ -6194,7 +6277,7 @@ class GenealogyApp(ctk.CTk):
         self.lineage_window = window
         window.title(t("Lineages"))
         window.geometry("560x520")
-        window.transient(self)
+        _prepare_dialog_window(window, self)
         window.grid_columnconfigure(0, weight=1)
         window.grid_rowconfigure(1, weight=1)
         ctk.CTkLabel(
@@ -6321,7 +6404,7 @@ class GenealogyApp(ctk.CTk):
         self.photo_manager_window = window
         window.title(t("Photos"))
         window.geometry("760x620")
-        window.transient(self)
+        _prepare_dialog_window(window, self)
         window.grid_columnconfigure(0, weight=1)
         window.grid_rowconfigure(1, weight=1)
         window.protocol("WM_DELETE_WINDOW", window.destroy)
@@ -6398,8 +6481,7 @@ class GenealogyApp(ctk.CTk):
         window.title(t("Assign photo — {name}", name=self._display_name(person)))
         window.geometry("760x580")
         window.minsize(580, 420)
-        window.transient(self)
-        window.grab_set()
+        _prepare_dialog_window(window, self, modal=True)
         window.grid_columnconfigure(0, weight=1)
         window.grid_rowconfigure(1, weight=1)
         ctk.CTkLabel(
@@ -6587,7 +6669,7 @@ class GenealogyApp(ctk.CTk):
         )
         window.geometry("1120x760")
         window.minsize(850, 560)
-        window.transient(self)
+        _prepare_dialog_window(window, self)
         window.grid_columnconfigure(0, weight=1)
         window.grid_rowconfigure(0, weight=1)
         canvas = tk.Canvas(

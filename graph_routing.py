@@ -54,6 +54,73 @@ class FamilyRoute:
     spokes: tuple[FamilySpoke, ...]
 
 
+def _cluster_and_assign_lanes(
+    items: list[tuple[float, float, float, Any]],
+    *,
+    vertical_pad: float,
+) -> tuple[list[tuple[Any, float]], float]:
+    """Pack vertically disjoint families into centered corridor lanes.
+
+    Each item is ``(min_y, max_y, slot_width, payload)``. Families whose
+    vertical spans do not overlap share the centered lane (offset ``0.0``),
+    while overlapping clusters split symmetrically into the minimum number of
+    side-by-side lanes. Returns ``([(payload, x_offset_from_center), ...], max_cluster_width)``.
+    """
+    if not items:
+        return [], 0.0
+    ordered = sorted(items, key=lambda entry: (entry[0], entry[1]))
+    clusters: list[list[tuple[float, float, float, Any]]] = []
+    current_cluster: list[tuple[float, float, float, Any]] = []
+    cluster_max = -float("inf")
+    for entry in ordered:
+        min_y, max_y, _width, _payload = entry
+        if current_cluster and min_y > cluster_max + vertical_pad:
+            clusters.append(current_cluster)
+            current_cluster = [entry]
+            cluster_max = max_y
+        else:
+            current_cluster.append(entry)
+            if max_y > cluster_max:
+                cluster_max = max_y
+    if current_cluster:
+        clusters.append(current_cluster)
+
+    assignments: list[tuple[Any, float]] = []
+    max_cluster_width = 0.0
+    for cluster in clusters:
+        lane_ends: list[float] = []
+        lane_widths: list[float] = []
+        item_lanes: list[tuple[Any, int]] = []
+        for min_y, max_y, slot_width, payload in cluster:
+            chosen_lane: int | None = None
+            for lane_idx, end_y in enumerate(lane_ends):
+                if min_y > end_y + vertical_pad:
+                    chosen_lane = lane_idx
+                    break
+            if chosen_lane is None:
+                chosen_lane = len(lane_ends)
+                lane_ends.append(max_y)
+                lane_widths.append(slot_width)
+            else:
+                lane_ends[chosen_lane] = max_y
+                if slot_width > lane_widths[chosen_lane]:
+                    lane_widths[chosen_lane] = slot_width
+            item_lanes.append((payload, chosen_lane))
+
+        total_width = sum(lane_widths)
+        if total_width > max_cluster_width:
+            max_cluster_width = total_width
+        lane_centers: list[float] = []
+        cursor = -total_width / 2.0
+        for width in lane_widths:
+            lane_centers.append(cursor + width / 2.0)
+            cursor += width
+        for payload, lane_idx in item_lanes:
+            assignments.append((payload, lane_centers[lane_idx]))
+
+    return assignments, max_cluster_width
+
+
 def graph_routing_dimensions(
     layout: dict[str, tuple[int, int]],
     families: list[dict[str, Any]],
@@ -80,13 +147,19 @@ def graph_routing_dimensions(
     )
     generation_gaps = []
     for items in by_generation.values():
-        required_width = 40
-        for family in items:
+        spans: list[tuple[float, float, float, int]] = []
+        for idx, family in enumerate(items):
             partners, children = _family_members(family, layout)
-            radius_cells = _hub_radius_cells(len(set(partners + children)))
-            required_width += 16 * radius_cells + 12
-        generation_gaps.append(required_width)
-    gap_width = max([64, *generation_gaps])
+            member_ids = set(partners + children)
+            radius_cells = _hub_radius_cells(len(member_ids))
+            rows = [layout[pid][1] for pid in member_ids]
+            slot_width = float(16 * radius_cells + 12)
+            spans.append((min(rows), max(rows), slot_width, idx))
+        _assignments, max_cluster_width = _cluster_and_assign_lanes(
+            spans, vertical_pad=0.35
+        )
+        generation_gaps.append(int(ceil(220 + max_cluster_width)))
+    gap_width = max([264, *generation_gaps])
     column_step = CARD_WIDTH + gap_width
     card_height = max(MIN_CARD_HEIGHT, 28 + max(0, maximum_ports - 1) * 12)
     row_gaps = []
@@ -196,16 +269,22 @@ def _route_family_connectors(
             child_x = positions[items[0][3][0]][0]
             parent_x = child_x - column_step
         left_edge = parent_x + card_width / 2
-        total_hub_width = sum(
-            (2 * _hub_radius_cells(len(set(partners + children))) + 1.5)
-            * grid_step
-            for _index, _family, partners, children in items
-        )
-        cursor = left_edge + (gap_width - total_hub_width) / 2
+        corridor_center_x = left_edge + gap_width / 2
+        vertical_pad = card_height * 0.35 + grid_step * 2
+        lane_inputs: list[tuple[float, float, float, tuple[int, dict[str, Any], list[str], list[str], list[str], int]]] = []
         for index, family, partners, children in items:
             member_ids = list(dict.fromkeys(partners + children))
             radius_cells = _hub_radius_cells(len(member_ids))
-            hub_x = cursor + radius_cells * grid_step + 0.75 * grid_step
+            ys = [positions[person_id][1] for person_id in member_ids]
+            slot_width = (2 * radius_cells + 1.5) * grid_step
+            lane_inputs.append(
+                (min(ys), max(ys), slot_width, (index, family, partners, children, member_ids, radius_cells))
+            )
+        assigned, _max_w = _cluster_and_assign_lanes(
+            lane_inputs, vertical_pad=vertical_pad
+        )
+        for (index, family, partners, children, member_ids, radius_cells), x_offset in assigned:
+            hub_x = corridor_center_x + x_offset
             hub_y = _median(positions[person_id][1] for person_id in member_ids)
             hub = (_snap(hub_x, grid_step), _snap(hub_y, grid_step))
             family_meta.append(
@@ -220,7 +299,6 @@ def _route_family_connectors(
                     "radius_cells": radius_cells,
                 }
             )
-            cursor += (2 * radius_cells + 1.5) * grid_step
 
     side_ports: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
     for meta in family_meta:

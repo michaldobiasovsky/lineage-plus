@@ -11,7 +11,9 @@ from main import (
     _bridge_radius,
     _decode_touchpad_scroll,
     _detect_auto_ui_scale,
+    _disable_linux_scaling_minmax_lock,
     _extract_tag_value,
+    _format_window_title,
     _graph_font_sizes,
     _graph_line_width,
     _minimap_local_coords,
@@ -20,6 +22,7 @@ from main import (
     _minimap_viewport_rect,
     _parse_xft_dpi,
     _person_matches_search,
+    _prepare_dialog_window,
     _prune_dead_scaling_callbacks,
     _resolve_canvas_font_family,
     _resolve_ui_scale,
@@ -62,6 +65,26 @@ class PersonPickerTests(unittest.TestCase):
         tags = ("family-link", "family:fam-123")
         self.assertEqual(_extract_tag_value(tags, "family:"), "fam-123")
         self.assertIsNone(_extract_tag_value(tags, "person:"))
+
+    def test_format_window_title_omits_duplicate_filename_and_truncates(self):
+        self.assertEqual(_format_window_title("Rodokmen+"), "Rodokmen+")
+        self.assertEqual(
+            _format_window_title(
+                "Rodokmen+",
+                "Rodokmen rodu Dobiášovský & Březina",
+                "Rodokmen rodu Dobiášovský & Březina.rodokmen",
+            ),
+            "Rodokmen+ — Rodokmen rodu Dobiášovský & Březina",
+        )
+        self.assertEqual(
+            _format_window_title("Rodokmen+", "", "muj-rodokmen.lineage"),
+            "Rodokmen+ — muj-rodokmen",
+        )
+        truncated = _format_window_title(
+            "Rodokmen+", "Velmi dlouhý název rodokmenu přes mnoho generací a větví"
+        )
+        self.assertLessEqual(len(truncated), 56)
+        self.assertTrue(truncated.endswith("…"))
 
 
 class ToolbarWrapTests(unittest.TestCase):
@@ -475,6 +498,85 @@ class UiScalingTests(unittest.TestCase):
             )
             self.assertIsInstance(kw["exportselection"], ast.Constant)
             self.assertFalse(kw["exportselection"].value)
+
+    def test_prepare_dialog_window_sets_wm_delete_and_resizable(self):
+        events: list[tuple] = []
+
+        class FakeDialog:
+            def resizable(self, w, h):
+                events.append(("resizable", w, h))
+
+            def protocol(self, name, handler):
+                events.append(("protocol", name, handler))
+
+            def transient(self, owner):
+                events.append(("transient", owner))
+
+            def after_idle(self, fn):
+                events.append(("after_idle",))
+                fn()
+
+            def winfo_exists(self):
+                return True
+
+            def grab_set(self):
+                events.append(("grab_set",))
+
+            def destroy(self):
+                events.append(("destroy",))
+
+        dlg = FakeDialog()
+        owner = object()
+        _prepare_dialog_window(dlg, owner, modal=True)
+        self.assertIn(("resizable", True, True), events)
+        self.assertIn(("protocol", "WM_DELETE_WINDOW", dlg.destroy), events)
+        self.assertIn(("transient", owner), events)
+        self.assertIn(("grab_set",), events)
+
+    def test_apply_window_geometry_for_scale_resets_maxsize_before_minsize(self):
+        calls: list[tuple] = []
+
+        app = object.__new__(GenealogyApp)
+        app.ui_scale = 1.5
+        app.winfo_screenwidth = lambda: 1920
+        app.winfo_screenheight = lambda: 1080
+        app.maxsize = lambda w, h: calls.append(("maxsize", w, h))
+        app.resizable = lambda w, h: calls.append(("resizable", w, h))
+        app.minsize = lambda w, h: calls.append(("minsize", w, h))
+        app.geometry = lambda g: calls.append(("geometry", g))
+
+        app._apply_window_geometry_for_scale()
+        names = [c[0] for c in calls]
+        self.assertEqual(names, ["maxsize", "resizable", "minsize", "geometry"])
+        self.assertEqual(calls[0], ("maxsize", 1_000_000, 1_000_000))
+        self.assertLessEqual(calls[2][1], 820)
+
+    def test_linux_set_scaling_updates_scaling_without_attribute_error(self):
+        import sys
+        import customtkinter as ctk
+
+        if sys.platform.startswith("win"):
+            return
+
+        scaled_min_max = []
+        app = object.__new__(GenealogyApp)
+        app._set_scaled_min_max = lambda: scaled_min_max.append("root")
+        app._set_scaling(1.5, 1.5)
+        self.assertEqual(app._get_widget_scaling(), 1.5)
+        self.assertEqual(app._get_window_scaling(), 1.5)
+        self.assertEqual(scaled_min_max, ["root"])
+
+        orig = ctk.CTkToplevel._set_scaling
+        try:
+            _disable_linux_scaling_minmax_lock()
+            win = object.__new__(ctk.CTkToplevel)
+            win._set_scaled_min_max = lambda: scaled_min_max.append("toplevel")
+            win._set_scaling(1.5, 1.5)
+            self.assertEqual(win._get_widget_scaling(), 1.5)
+            self.assertEqual(win._get_window_scaling(), 1.5)
+            self.assertEqual(scaled_min_max, ["root", "toplevel"])
+        finally:
+            ctk.CTkToplevel._set_scaling = orig
 
 
 if __name__ == "__main__":

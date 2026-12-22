@@ -255,6 +255,43 @@ class CppGraphRoutingParityTests(unittest.TestCase):
         # Both parents share a single clean vertical trunk on the left side of the hub.
         self.assertEqual(by_person["petr"].points[-1][0], by_person["mother"].points[-1][0])
 
+    def test_non_overlapping_families_in_same_generation_share_centered_hub_x(self):
+        # 6 vertically stacked independent couples in generation 1 -> generation 0.
+        layout = {}
+        families = []
+        for idx in range(6):
+            r = idx * 3.0
+            layout[f"f{idx}"] = (1, r)
+            layout[f"m{idx}"] = (1, r + 1.0)
+            layout[f"c{idx}"] = (0, r + 0.5)
+            families.append(
+                {
+                    "id": f"fam-{idx}",
+                    "partner1Id": f"f{idx}",
+                    "partner2Id": f"m{idx}",
+                    "unionType": "unknown",
+                    "kind": "union",
+                    "children": [{"childId": f"c{idx}"}],
+                }
+            )
+        col_step, _ch, _rs = graph_routing_dimensions(layout, families)
+        # Gap stays uniform (1 lane), not growing linearly with the 6 stacked families.
+        self.assertEqual(col_step - CARD_WIDTH, 264)
+
+        positions, cw, ch, cs = _sample_positions(layout, families, scale=1.0)
+        routes = route_family_connectors(
+            layout,
+            families,
+            positions,
+            card_width=cw,
+            card_height=ch,
+            column_step=cs,
+            grid_step=8.0,
+            clearance=10.0,
+        )
+        hub_xs = {route.hub[0] for route in routes}
+        self.assertEqual(len(hub_xs), 1)
+
     def test_concurrent_calls_are_thread_safe(self):
         layout = {
             "p1": (1, 0.0),
