@@ -12,9 +12,9 @@ dist/
 *.sqlite3
 *.sqlite3-*
 *.lineage
+*.lineage-*
 *.rodokmen
-*.lineage
 *.rodokmen-*
 *.html
 *.json
-*.html
+!locales/*.json
