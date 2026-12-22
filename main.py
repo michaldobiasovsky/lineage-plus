@@ -72,7 +72,11 @@ from i18n import (
     t,
     tn,
 )
-from pdf_export import export_graph_pdf
+from pdf_export import (
+    export_graph_pdf,
+    export_people_profiles_pdf,
+    filter_graph_for_export,
+)
 from updater import (
     ReleaseInfo,
     can_fedora_dnf_update,
@@ -1068,6 +1072,7 @@ class GenealogyApp(ctk.CTk):
         self._checking_updates = False
         self.lineage_window: ctk.CTkToplevel | None = None
         self.lineage_filter_window: ctk.CTkToplevel | None = None
+        self.pdf_export_window: ctk.CTkToplevel | None = None
         self.photo_manager_window: ctk.CTkToplevel | None = None
         self.person_photo_picker_window: ctk.CTkToplevel | None = None
         self.person_photos_container: ctk.CTkScrollableFrame | None = None
@@ -1620,6 +1625,7 @@ class GenealogyApp(ctk.CTk):
         self.settings_window = None
         self.lineage_window = None
         self.lineage_filter_window = None
+        self.pdf_export_window = None
         self.photo_manager_window = None
         self.person_photo_picker_window = None
         if include_update:
@@ -7400,38 +7406,491 @@ class GenealogyApp(ctk.CTk):
         )
 
     def _export_graph_pdf(self) -> None:
-        self._flush_person_autosave()
-        filename = _safe_filename(self.store.title, "family-tree")
-        path = filedialog.asksaveasfilename(
-            title=t("Export graph to PDF"),
-            defaultextension=".pdf",
-            initialfile=f"{filename}.pdf",
-            filetypes=[("PDF", "*.pdf")],
-        )
-        if not path:
+        if self.store is None:
             return
-        title = self.store.title
-        people = self.store.list_people()
-        root_id = self.store.root_id
-        families = self.store.list_families()
-        lineage_colors = self._lineage_colors()
+        self._flush_person_autosave()
+        if (
+            self.pdf_export_window is not None
+            and self.pdf_export_window.winfo_exists()
+        ):
+            self.pdf_export_window.focus()
+            return
 
-        def work() -> None:
-            export_graph_pdf(
-                path, title, people, root_id, families, lineage_colors=lineage_colors
+        all_people = self.store.list_people()
+        if not all_people:
+            messagebox.showwarning(
+                t("PDF export failed"),
+                t("An empty family tree cannot be exported."),
+                parent=self,
+            )
+            return
+
+        all_families = self.store.list_families()
+        lineages = self.store.list_lineages()
+        ordered_people = [person for person, _depth in self._ordered_people()]
+
+        window = ctk.CTkToplevel(self)
+        self.pdf_export_window = window
+        window.title(t("Export to PDF"))
+        window.geometry("620x640")
+        window.minsize(520, 500)
+        _prepare_dialog_window(window, self)
+        window.grid_columnconfigure(0, weight=1)
+        window.grid_rowconfigure(2, weight=1)
+
+        ctk.CTkLabel(
+            window,
+            text=t("Export to PDF"),
+            font=ctk.CTkFont(size=22, weight="bold"),
+        ).grid(row=0, column=0, padx=20, pady=(16, 8), sticky="w")
+
+        mode_graph_label = t("Family tree graph")
+        mode_profiles_label = t("Person profiles")
+        mode_selector = ctk.CTkSegmentedButton(
+            window, values=[mode_graph_label, mode_profiles_label]
+        )
+        mode_selector.set(mode_graph_label)
+        mode_selector.grid(row=1, column=0, padx=20, pady=(0, 10), sticky="ew")
+
+        body = ctk.CTkFrame(window, fg_color="transparent")
+        body.grid(row=2, column=0, padx=20, pady=(0, 8), sticky="nsew")
+        body.grid_columnconfigure(0, weight=1)
+        body.grid_rowconfigure(0, weight=1)
+
+        # --- Panel 1: Family tree graph export options ---
+        graph_panel = ctk.CTkFrame(body, fg_color="transparent")
+        graph_panel.grid_columnconfigure(0, weight=1)
+        graph_panel.grid_rowconfigure(3, weight=1)
+
+        ctk.CTkLabel(
+            graph_panel,
+            text=t("Exports the family tree diagram onto a single A0 page."),
+            text_color="gray",
+            anchor="w",
+            justify="left",
+            wraplength=540,
+        ).grid(row=0, column=0, pady=(0, 10), sticky="ew")
+
+        scope_var = ctk.StringVar(value="current")
+        scope_box = ctk.CTkFrame(graph_panel)
+        scope_box.grid(row=1, column=0, pady=(0, 10), sticky="ew")
+        scope_box.grid_columnconfigure(0, weight=1)
+
+        ctk.CTkRadioButton(
+            scope_box,
+            text=t("Use current graph view"),
+            variable=scope_var,
+            value="current",
+        ).grid(row=0, column=0, padx=14, pady=(12, 6), sticky="w")
+        ctk.CTkRadioButton(
+            scope_box,
+            text=t("Custom filter for export"),
+            variable=scope_var,
+            value="custom",
+        ).grid(row=1, column=0, padx=14, pady=(4, 12), sticky="w")
+
+        custom_box = ctk.CTkFrame(graph_panel)
+        custom_box.grid(row=3, column=0, sticky="nsew")
+        custom_box.grid_columnconfigure(0, weight=1)
+        custom_box.grid_rowconfigure(3, weight=1)
+
+        custom_siblings_var = ctk.BooleanVar(value=self.graph_show_siblings)
+        custom_side_var = ctk.BooleanVar(value=self.graph_show_side_branches)
+        toggles_row = ctk.CTkFrame(custom_box, fg_color="transparent")
+        toggles_row.grid(row=0, column=0, padx=12, pady=(10, 6), sticky="ew")
+        sib_cb = ctk.CTkCheckBox(
+            toggles_row, text=t("Include siblings"), variable=custom_siblings_var
+        )
+        sib_cb.pack(side="left", padx=(0, 18))
+        side_cb = ctk.CTkCheckBox(
+            toggles_row, text=t("Include side branches"), variable=custom_side_var
+        )
+        side_cb.pack(side="left")
+
+        lineage_header = ctk.CTkFrame(custom_box, fg_color="transparent")
+        lineage_header.grid(row=1, column=0, padx=12, pady=(4, 4), sticky="ew")
+        lineage_header.grid_columnconfigure(0, weight=1)
+        ctk.CTkLabel(
+            lineage_header,
+            text=t("Lineages to include"),
+            font=ctk.CTkFont(weight="bold"),
+            anchor="w",
+        ).grid(row=0, column=0, sticky="w")
+
+        lineage_list = ctk.CTkScrollableFrame(custom_box)
+        lineage_list.grid(row=3, column=0, padx=12, pady=(0, 12), sticky="nsew")
+        lineage_list.grid_columnconfigure(1, weight=1)
+
+        lineage_counts: dict[str, int] = {}
+        for person in all_people:
+            lkey = person.get("lineage") or "other"
+            lineage_counts[lkey] = lineage_counts.get(lkey, 0) + 1
+
+        lineage_vars: dict[str, ctk.BooleanVar] = {}
+        lineage_cbs: list[ctk.CTkCheckBox] = []
+        for idx, item in enumerate(lineages):
+            lkey = item["key"]
+            var = ctk.BooleanVar(value=lkey not in self.hidden_lineages)
+            lineage_vars[lkey] = var
+            swatch = ctk.CTkFrame(
+                lineage_list,
+                width=16,
+                height=16,
+                corner_radius=4,
+                fg_color=item["color"],
+            )
+            swatch.grid(row=idx, column=0, padx=(6, 8), pady=5)
+            swatch.grid_propagate(False)
+            cb = ctk.CTkCheckBox(
+                lineage_list,
+                text=f"{item['label']} ({lineage_counts.get(lkey, 0)})",
+                variable=var,
+            )
+            cb.grid(row=idx, column=1, padx=(0, 8), pady=5, sticky="w")
+            lineage_cbs.append(cb)
+
+        def set_all_lineages(enabled: bool) -> None:
+            for var in lineage_vars.values():
+                var.set(enabled)
+
+        lin_all_btn = ctk.CTkButton(
+            lineage_header,
+            text=t("Select all"),
+            width=92,
+            command=lambda: set_all_lineages(True),
+        )
+        lin_all_btn.grid(row=0, column=1, padx=(6, 4))
+        lin_none_btn = ctk.CTkButton(
+            lineage_header,
+            text=t("Clear all"),
+            width=92,
+            fg_color="transparent",
+            border_width=1,
+            text_color=("gray10", "gray90"),
+            command=lambda: set_all_lineages(False),
+        )
+        lin_none_btn.grid(row=0, column=2, padx=(4, 0))
+
+        def update_graph_scope_state(*_args: Any) -> None:
+            state = "normal" if scope_var.get() == "custom" else "disabled"
+            for widget in (sib_cb, side_cb, lin_all_btn, lin_none_btn, *lineage_cbs):
+                widget.configure(state=state)
+
+        scope_var.trace_add("write", update_graph_scope_state)
+        update_graph_scope_state()
+
+        # --- Panel 2: Person profiles (1 person per A4 page) ---
+        profiles_panel = ctk.CTkFrame(body, fg_color="transparent")
+        profiles_panel.grid_columnconfigure(0, weight=1)
+        profiles_panel.grid_rowconfigure(3, weight=1)
+
+        ctk.CTkLabel(
+            profiles_panel,
+            text=t(
+                "Exports detailed information and photos for each selected person "
+                "(one person per A4 page)."
+            ),
+            text_color="gray",
+            anchor="w",
+            justify="left",
+            wraplength=540,
+        ).grid(row=0, column=0, pady=(0, 8), sticky="ew")
+
+        search_var = ctk.StringVar(value="")
+        search_entry = ctk.CTkEntry(
+            profiles_panel,
+            textvariable=search_var,
+            placeholder_text=t("Search person…"),
+        )
+        search_entry.grid(row=1, column=0, pady=(0, 8), sticky="ew")
+
+        prof_toolbar = ctk.CTkFrame(profiles_panel, fg_color="transparent")
+        prof_toolbar.grid(row=2, column=0, pady=(0, 6), sticky="ew")
+        prof_toolbar.grid_columnconfigure(3, weight=1)
+
+        selected_count_label = ctk.CTkLabel(
+            prof_toolbar, text="", text_color="gray", anchor="e"
+        )
+        selected_count_label.grid(row=0, column=3, sticky="e")
+
+        people_scroll = ctk.CTkScrollableFrame(profiles_panel)
+        people_scroll.grid(row=3, column=0, sticky="nsew")
+        people_scroll.grid_columnconfigure(1, weight=1)
+
+        lineage_color_map = self._lineage_colors()
+        person_vars: dict[str, ctk.BooleanVar] = {
+            p["id"]: ctk.BooleanVar(value=True) for p in ordered_people
+        }
+        person_rows_widgets: list[tuple[dict[str, Any], ctk.CTkFrame]] = []
+
+        def refresh_selected_count() -> None:
+            chosen = sum(1 for var in person_vars.values() if var.get())
+            selected_count_label.configure(
+                text=t(
+                    "Selected: {selected} / {total}",
+                    selected=chosen,
+                    total=len(ordered_people),
+                )
             )
 
-        def done(_result: None) -> None:
-            messagebox.showinfo(
-                t("Export complete"), t("The graph was saved to PDF."), parent=self
+        for idx, person in enumerate(ordered_people):
+            row_frame = ctk.CTkFrame(people_scroll, fg_color="transparent")
+            row_frame.grid(row=idx, column=0, columnspan=2, sticky="ew", pady=2)
+            row_frame.grid_columnconfigure(1, weight=1)
+            lcolor = lineage_color_map.get(person.get("lineage") or "other", "#7c7265")
+            dot = ctk.CTkFrame(
+                row_frame, width=12, height=12, corner_radius=6, fg_color=lcolor
+            )
+            dot.grid(row=0, column=0, padx=(6, 8), pady=4)
+            dot.grid_propagate(False)
+            years = " – ".join(
+                v for v in (person.get("birth"), person.get("death")) if v
+            )
+            caption = self._display_name(person) + (f"  ·  {years}" if years else "")
+            ctk.CTkCheckBox(
+                row_frame,
+                text=caption,
+                variable=person_vars[person["id"]],
+                command=refresh_selected_count,
+            ).grid(row=0, column=1, padx=(0, 8), pady=2, sticky="w")
+            person_rows_widgets.append((person, row_frame))
+
+        def filter_person_rows(*_args: Any) -> None:
+            query = search_var.get().strip().casefold()
+            for person, row_frame in person_rows_widgets:
+                searchable = " ".join(
+                    str(person.get(f) or "")
+                    for f in ("firstName", "lastName", "maidenName", "birth", "death")
+                ).casefold()
+                if not query or query in searchable:
+                    row_frame.grid()
+                else:
+                    row_frame.grid_remove()
+
+        search_var.trace_add("write", filter_person_rows)
+
+        def set_people_selection(predicate: Callable[[dict[str, Any]], bool]) -> None:
+            for person in ordered_people:
+                person_vars[person["id"]].set(predicate(person))
+            refresh_selected_count()
+
+        ctk.CTkButton(
+            prof_toolbar,
+            text=t("Select all"),
+            width=96,
+            command=lambda: set_people_selection(lambda _p: True),
+        ).grid(row=0, column=0, padx=(0, 6))
+        ctk.CTkButton(
+            prof_toolbar,
+            text=t("Clear all"),
+            width=96,
+            fg_color="transparent",
+            border_width=1,
+            text_color=("gray10", "gray90"),
+            command=lambda: set_people_selection(lambda _p: False),
+        ).grid(row=0, column=1, padx=(0, 6))
+        ctk.CTkButton(
+            prof_toolbar,
+            text=t("Visible in graph"),
+            width=128,
+            fg_color="transparent",
+            border_width=1,
+            text_color=("gray10", "gray90"),
+            command=lambda: set_people_selection(
+                lambda p: p["id"] in self.graph_positions
+            ),
+        ).grid(row=0, column=2, padx=(0, 6))
+        refresh_selected_count()
+
+        def switch_mode(label: str) -> None:
+            if label == mode_graph_label:
+                profiles_panel.grid_forget()
+                graph_panel.grid(row=0, column=0, sticky="nsew")
+            else:
+                graph_panel.grid_forget()
+                profiles_panel.grid(row=0, column=0, sticky="nsew")
+
+        mode_selector.configure(command=switch_mode)
+        switch_mode(mode_graph_label)
+
+        def start_export() -> None:
+            mode = mode_selector.get()
+            title = self.store.title
+            base_name = _safe_filename(title, "family-tree")
+            lineage_colors = self._lineage_colors()
+
+            if mode == mode_graph_label:
+                if scope_var.get() == "current":
+                    exp_people, exp_families = filter_graph_for_export(
+                        all_people,
+                        all_families,
+                        self.store.root_id,
+                        max_depth=self.graph_depth,
+                        show_siblings=self.graph_show_siblings,
+                        show_side_branches=self.graph_show_side_branches,
+                        hidden_lineages=set(self.hidden_lineages),
+                        collapsed_ancestors=set(self.collapsed_ancestors),
+                        expanded_ancestors=set(self.expanded_ancestors),
+                        collapsed_descendants=set(self.collapsed_descendants),
+                        expanded_descendants=set(self.expanded_descendants),
+                        collapsed_siblings=set(self.collapsed_siblings),
+                        expanded_siblings=set(self.expanded_siblings),
+                    )
+                else:
+                    hidden = {
+                        k for k, var in lineage_vars.items() if not var.get()
+                    }
+                    exp_people, exp_families = filter_graph_for_export(
+                        all_people,
+                        all_families,
+                        self.store.root_id,
+                        max_depth=None,
+                        show_siblings=custom_siblings_var.get(),
+                        show_side_branches=custom_side_var.get(),
+                        hidden_lineages=hidden,
+                    )
+                if not exp_people:
+                    messagebox.showwarning(
+                        t("PDF export failed"),
+                        t("No people match the selected export filter."),
+                        parent=window,
+                    )
+                    return
+
+                path = filedialog.asksaveasfilename(
+                    title=t("Export graph to PDF"),
+                    defaultextension=".pdf",
+                    initialfile=f"{base_name}.pdf",
+                    filetypes=[("PDF", "*.pdf")],
+                    parent=window,
+                )
+                if not path:
+                    return
+                root_id = self.store.root_id
+                window.destroy()
+
+                def work_graph() -> None:
+                    export_graph_pdf(
+                        path,
+                        title,
+                        exp_people,
+                        root_id,
+                        exp_families,
+                        lineage_colors=lineage_colors,
+                    )
+
+                def done_graph(_result: None) -> None:
+                    messagebox.showinfo(
+                        t("Export complete"),
+                        t("The graph was saved to PDF."),
+                        parent=self,
+                    )
+
+                def failed(error: BaseException) -> None:
+                    if not isinstance(error, (OSError, RuntimeError, ValueError)):
+                        raise error
+                    messagebox.showerror(t("PDF export failed"), str(error), parent=self)
+
+                self._run_in_background(
+                    t("Exporting graph to PDF…"), work_graph, done_graph, failed
+                )
+                return
+
+            # Person profiles export (1 person per A4 page).
+            chosen_people = [
+                p for p in ordered_people if person_vars[p["id"]].get()
+            ]
+            if not chosen_people:
+                messagebox.showwarning(
+                    t("PDF export failed"),
+                    t("Select at least one person to export."),
+                    parent=window,
+                )
+                return
+
+            path = filedialog.asksaveasfilename(
+                title=t("Export to PDF"),
+                defaultextension=".pdf",
+                initialfile=f"{base_name}-profiles.pdf",
+                filetypes=[("PDF", "*.pdf")],
+                parent=window,
+            )
+            if not path:
+                return
+
+            # Gather photos & events on the main thread (SQLite connection lives here).
+            lineage_labels = {item["key"]: item["label"] for item in lineages}
+            photo_blob_cache: dict[str, dict[str, Any] | None] = {}
+            photos_by_person: dict[str, list[dict[str, Any]]] = {}
+            events_by_person: dict[str, list[dict[str, Any]]] = {}
+            for person in chosen_people:
+                pid = person["id"]
+                events_by_person[pid] = self.store.list_events(person_id=pid)
+                person_photos: list[dict[str, Any]] = []
+                for meta in self.store.list_person_photos(pid):
+                    ph_id = meta["id"]
+                    if ph_id not in photo_blob_cache:
+                        photo_blob_cache[ph_id] = self.store.get_photo(ph_id)
+                    full_photo = photo_blob_cache[ph_id]
+                    if full_photo is not None:
+                        person_photos.append(
+                            {**meta, "imageData": full_photo["imageData"]}
+                        )
+                photos_by_person[pid] = person_photos
+
+            window.destroy()
+
+            def work_profiles() -> None:
+                export_people_profiles_pdf(
+                    path,
+                    title,
+                    chosen_people,
+                    all_people,
+                    all_families,
+                    lineage_labels=lineage_labels,
+                    lineage_colors=lineage_colors,
+                    photos_by_person=photos_by_person,
+                    events_by_person=events_by_person,
+                )
+
+            def done_profiles(_result: None) -> None:
+                messagebox.showinfo(
+                    t("Export complete"),
+                    t("Person profiles were saved to PDF."),
+                    parent=self,
+                )
+
+            def failed_profiles(error: BaseException) -> None:
+                if not isinstance(error, (OSError, RuntimeError, ValueError)):
+                    raise error
+                messagebox.showerror(t("PDF export failed"), str(error), parent=self)
+
+            self._run_in_background(
+                t("Exporting person profiles to PDF…"),
+                work_profiles,
+                done_profiles,
+                failed_profiles,
             )
 
-        def failed(error: BaseException) -> None:
-            if not isinstance(error, (OSError, RuntimeError, ValueError)):
-                raise error
-            messagebox.showerror(t("PDF export failed"), str(error), parent=self)
-
-        self._run_in_background(t("Exporting graph to PDF…"), work, done, failed)
+        footer = ctk.CTkFrame(window, fg_color="transparent")
+        footer.grid(row=3, column=0, padx=20, pady=(4, 16), sticky="ew")
+        footer.grid_columnconfigure(0, weight=1)
+        ctk.CTkButton(
+            footer,
+            text=t("Cancel"),
+            width=100,
+            fg_color="transparent",
+            border_width=1,
+            text_color=("gray10", "gray90"),
+            command=window.destroy,
+        ).grid(row=0, column=1, padx=(0, 8))
+        ctk.CTkButton(
+            footer,
+            text=t("Export PDF…"),
+            width=140,
+            command=start_export,
+        ).grid(row=0, column=2)
+        window.bind("<Escape>", lambda _event: window.destroy())
 
     def _import_json(self) -> None:
         path = filedialog.askopenfilename(
