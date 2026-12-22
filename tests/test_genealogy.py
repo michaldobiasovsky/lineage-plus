@@ -304,6 +304,53 @@ class GraphLayoutTests(unittest.TestCase):
         desc_controls = compute_branch_controls(people, families, "root", collapsed_desc)
         self.assertEqual(desc_controls["root"]["descendants"], ("expand", 2))
 
+    def test_select_visible_graph_people_filters_by_hidden_lineages(self):
+        people = [
+            {"id": "root", "lineage": "alpha"},
+            {"id": "father", "lineage": "alpha"},
+            {"id": "mother", "lineage": "beta"},
+            {"id": "mgf", "lineage": "beta"},
+            {"id": "untagged", "lineage": ""},
+        ]
+        families = [
+            {
+                "id": "f1",
+                "partner1Id": "father",
+                "partner2Id": "mother",
+                "children": [{"childId": "root"}],
+            },
+            {
+                "id": "f2",
+                "partner1Id": "mgf",
+                "partner2Id": None,
+                "children": [{"childId": "mother"}],
+            },
+            {
+                "id": "f3",
+                "partner1Id": "root",
+                "partner2Id": "untagged",
+                "children": [],
+            },
+        ]
+        layout = build_graph_layout(people, "root", families)
+        all_visible = select_visible_graph_people(people, families, "root", layout)
+        self.assertEqual(all_visible, {"root", "father", "mother", "mgf", "untagged"})
+
+        without_beta = select_visible_graph_people(
+            people, families, "root", layout, hidden_lineages={"beta"}
+        )
+        self.assertEqual(without_beta, {"root", "father", "untagged"})
+
+        without_other = select_visible_graph_people(
+            people, families, "root", layout, hidden_lineages={"other"}
+        )
+        self.assertEqual(without_other, {"root", "father", "mother", "mgf"})
+
+        none_visible = select_visible_graph_people(
+            people, families, "root", layout, hidden_lineages={"alpha", "beta", "other"}
+        )
+        self.assertEqual(none_visible, set())
+
     def test_card_initials_and_maiden_name(self):
         self.assertEqual(person_initials({"firstName": "ž. Anna", "lastName": "novák"}), "ŽN")
         self.assertEqual(person_initials({}), "?")

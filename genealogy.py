@@ -455,13 +455,25 @@ def select_visible_graph_people(
     expanded_descendants: set[str] | None = None,
     collapsed_siblings: set[str] | None = None,
     expanded_siblings: set[str] | None = None,
+    hidden_lineages: set[str] | None = None,
 ) -> set[str]:
     """Pick visible people using global filters plus per-branch +/- overrides."""
     everyone, parents_of, children_of, partners_of, siblings_of = (
         _build_graph_relations(people, families)
     )
+    hidden = hidden_lineages or set()
+
+    def apply_lineage_filter(ids: set[str]) -> set[str]:
+        if not hidden:
+            return ids
+        return {
+            person["id"]
+            for person in people
+            if person["id"] in ids and (person.get("lineage") or "other") not in hidden
+        }
+
     if root_id not in everyone:
-        return everyone
+        return apply_lineage_filter(everyone)
 
     c_anc = collapsed_ancestors or set()
     e_anc = expanded_ancestors or set()
@@ -577,7 +589,7 @@ def select_visible_graph_people(
                     visible.add(partner_id)
                     queue.append(partner_id)
 
-    return visible
+    return apply_lineage_filter(visible)
 
 
 def compute_branch_controls(

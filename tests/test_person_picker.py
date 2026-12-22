@@ -97,6 +97,33 @@ class PersonPickerTests(unittest.TestCase):
         self.assertFalse(other_by_action["add_mother"])
         self.assertTrue(other_by_action["set_root"])
 
+    def test_lineage_filter_button_text_reflects_hidden_count(self):
+        from i18n import t
+
+        class FakeStore:
+            def list_lineages(self):
+                return [
+                    {"key": "a", "label": "Alpha", "color": "#111111"},
+                    {"key": "b", "label": "Beta", "color": "#222222"},
+                    {"key": "other", "label": "Other", "color": "#333333"},
+                ]
+
+        app = object.__new__(GenealogyApp)
+        app.store = FakeStore()
+        app.hidden_lineages = set()
+        self.assertEqual(app._lineage_filter_button_text(), t("Lineages: All"))
+
+        app.hidden_lineages = {"b"}
+        self.assertEqual(
+            app._lineage_filter_button_text(),
+            t("Lineages ({shown}/{total})", shown=2, total=3),
+        )
+        app.hidden_lineages = {"a", "b", "other"}
+        self.assertEqual(
+            app._lineage_filter_button_text(),
+            t("Lineages ({shown}/{total})", shown=0, total=3),
+        )
+
     def test_format_window_title_omits_duplicate_filename_and_truncates(self):
         self.assertEqual(_format_window_title("Rodokmen+"), "Rodokmen+")
         self.assertEqual(

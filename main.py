@@ -1020,6 +1020,7 @@ class GenealogyApp(ctk.CTk):
         self._update_check_job: str | None = None
         self._checking_updates = False
         self.lineage_window: ctk.CTkToplevel | None = None
+        self.lineage_filter_window: ctk.CTkToplevel | None = None
         self.photo_manager_window: ctk.CTkToplevel | None = None
         self.person_photo_picker_window: ctk.CTkToplevel | None = None
         self.person_photos_container: ctk.CTkScrollableFrame | None = None
@@ -1058,6 +1059,8 @@ class GenealogyApp(ctk.CTk):
         self.expanded_descendants: set[str] = set()
         self.collapsed_siblings: set[str] = set()
         self.expanded_siblings: set[str] = set()
+        self.hidden_lineages: set[str] = set()
+        self.lineage_filter_button: ctk.CTkButton | None = None
         self.graph_base_size = (1.0, 1.0)
         self.graph_drag_start: tuple[int, int] | None = None
         self.graph_dragged = False
@@ -1329,6 +1332,7 @@ class GenealogyApp(ctk.CTk):
         saved_depth = self.graph_depth
         saved_siblings = self.graph_show_siblings
         saved_side_branches = self.graph_show_side_branches
+        saved_hidden_lineages = set(self.hidden_lineages)
         saved_scale = self.graph_scale
 
         # Clear detail widget references BEFORE destroying workspace_frame so
@@ -1345,6 +1349,7 @@ class GenealogyApp(ctk.CTk):
         self.people_panel = None
         self.graph_panel = None
         self.toggle_people_button = None
+        self.lineage_filter_button = None
         self.file_path_label = None
         self.busy_overlay = None
         self.graph_toolbar = None
@@ -1374,6 +1379,7 @@ class GenealogyApp(ctk.CTk):
         self.graph_depth = saved_depth
         self.graph_show_siblings = saved_siblings
         self.graph_show_side_branches = saved_side_branches
+        self.hidden_lineages = saved_hidden_lineages
         self.graph_scale = saved_scale
         self.siblings_button.configure(
             text=t("Hide siblings") if self.graph_show_siblings else t("Show siblings")
@@ -1383,6 +1389,7 @@ class GenealogyApp(ctk.CTk):
             if self.graph_show_side_branches
             else t("Show side branches")
         )
+        self._update_lineage_filter_button()
         if saved_search:
             self.search_entry.insert(0, saved_search)
         self.title_entry.delete(0, "end")
@@ -1556,6 +1563,7 @@ class GenealogyApp(ctk.CTk):
                     pass
         self.settings_window = None
         self.lineage_window = None
+        self.lineage_filter_window = None
         self.photo_manager_window = None
         self.person_photo_picker_window = None
         if include_update:
@@ -1637,9 +1645,11 @@ class GenealogyApp(ctk.CTk):
         self.graph_depth = None
         self.graph_show_siblings = False
         self.graph_show_side_branches = False
+        self.hidden_lineages.clear()
         self._reset_branch_overrides()
         self.siblings_button.configure(text=t("Show siblings"))
         self.side_branches_button.configure(text=t("Show side branches"))
+        self._update_lineage_filter_button()
         self.graph_scale = 0.68
         self.search_entry.delete(0, "end")
         self.title_entry.delete(0, "end")
@@ -1867,6 +1877,12 @@ class GenealogyApp(ctk.CTk):
             width=156,
             command=self._toggle_graph_side_branches,
         )
+        self.lineage_filter_button = ctk.CTkButton(
+            flow,
+            text=t("Lineages: All"),
+            width=136,
+            command=self._open_lineage_filter_dialog,
+        )
         self.graph_toolbar_items = [
             (self.toggle_people_button, 92),
             (zoom_out, 38),
@@ -1878,6 +1894,7 @@ class GenealogyApp(ctk.CTk):
             (self.depth_menu, 142),
             (self.siblings_button, 150),
             (self.side_branches_button, 156),
+            (self.lineage_filter_button, 136),
         ]
         toolbar.bind("<Configure>", self._reflow_graph_toolbar)
         self.after_idle(self._reflow_graph_toolbar)
@@ -2299,6 +2316,131 @@ class GenealogyApp(ctk.CTk):
         total_height = len(rows) * row_height + max(0, len(rows) - 1) * gap_y
         flow.configure(height=total_height)
 
+    def _lineage_filter_button_text(self) -> str:
+        if self.store is None:
+            return t("Lineages: All")
+        keys = [item["key"] for item in self.store.list_lineages()]
+        total = len(keys)
+        hidden_count = sum(1 for key in keys if key in self.hidden_lineages)
+        if hidden_count == 0 or total == 0:
+            return t("Lineages: All")
+        return t("Lineages ({shown}/{total})", shown=total - hidden_count, total=total)
+
+    def _update_lineage_filter_button(self) -> None:
+        if (
+            self.lineage_filter_button is not None
+            and self.lineage_filter_button.winfo_exists()
+        ):
+            self.lineage_filter_button.configure(
+                text=self._lineage_filter_button_text()
+            )
+
+    def _open_lineage_filter_dialog(self) -> None:
+        if self.store is None:
+            return
+        if (
+            self.lineage_filter_window is not None
+            and self.lineage_filter_window.winfo_exists()
+        ):
+            self.lineage_filter_window.focus()
+            return
+        window = ctk.CTkToplevel(self)
+        self.lineage_filter_window = window
+        window.title(t("Filter by lineage"))
+        window.geometry("420x460")
+        window.minsize(340, 320)
+        _prepare_dialog_window(window, self)
+        window.grid_columnconfigure(0, weight=1)
+        window.grid_rowconfigure(2, weight=1)
+
+        header = ctk.CTkFrame(window, fg_color="transparent")
+        header.grid(row=0, column=0, padx=16, pady=(14, 4), sticky="ew")
+        header.grid_columnconfigure(0, weight=1)
+        ctk.CTkLabel(
+            header,
+            text=t("Filter by lineage"),
+            font=ctk.CTkFont(size=18, weight="bold"),
+            anchor="w",
+        ).grid(row=0, column=0, sticky="w")
+        ctk.CTkLabel(
+            header,
+            text=t("Choose which lineages are displayed in the family tree graph."),
+            text_color="gray",
+            anchor="w",
+            justify="left",
+            wraplength=370,
+        ).grid(row=1, column=0, pady=(2, 4), sticky="ew")
+
+        quick_bar = ctk.CTkFrame(window, fg_color="transparent")
+        quick_bar.grid(row=1, column=0, padx=16, pady=(2, 6), sticky="ew")
+
+        rows = ctk.CTkScrollableFrame(window)
+        rows.grid(row=2, column=0, padx=16, pady=4, sticky="nsew")
+        rows.grid_columnconfigure(1, weight=1)
+
+        people = self.store.list_people()
+        counts: dict[str, int] = {}
+        for person in people:
+            key = person.get("lineage") or "other"
+            counts[key] = counts.get(key, 0) + 1
+
+        lineages = self.store.list_lineages()
+        vars_by_key: dict[str, ctk.BooleanVar] = {}
+
+        def apply_change() -> None:
+            self.hidden_lineages = {
+                key for key, var in vars_by_key.items() if not var.get()
+            }
+            self._update_lineage_filter_button()
+            self._draw_graph(preserve_view=True)
+
+        def set_all(enabled: bool) -> None:
+            for var in vars_by_key.values():
+                var.set(enabled)
+            apply_change()
+
+        ctk.CTkButton(
+            quick_bar,
+            text=t("Select all"),
+            width=110,
+            command=lambda: set_all(True),
+        ).pack(side="left", padx=(0, 8))
+        ctk.CTkButton(
+            quick_bar,
+            text=t("Clear all"),
+            width=110,
+            fg_color="transparent",
+            border_width=1,
+            text_color=("gray10", "gray90"),
+            command=lambda: set_all(False),
+        ).pack(side="left")
+
+        for index, item in enumerate(lineages):
+            key = item["key"]
+            var = ctk.BooleanVar(value=key not in self.hidden_lineages)
+            vars_by_key[key] = var
+            swatch = ctk.CTkFrame(
+                rows,
+                width=18,
+                height=18,
+                corner_radius=5,
+                fg_color=item["color"],
+            )
+            swatch.grid(row=index, column=0, padx=(8, 10), pady=6)
+            swatch.grid_propagate(False)
+            count = counts.get(key, 0)
+            ctk.CTkCheckBox(
+                rows,
+                text=f"{item['label']} ({count})",
+                variable=var,
+                command=apply_change,
+            ).grid(row=index, column=1, padx=(0, 8), pady=6, sticky="w")
+
+        ctk.CTkButton(
+            window, text=t("Close"), width=100, command=window.destroy
+        ).grid(row=3, column=0, padx=16, pady=(8, 14), sticky="e")
+        window.bind("<Escape>", lambda _event: window.destroy())
+
     def _toggle_graph_side_branches(self) -> None:
         self.graph_show_side_branches = not self.graph_show_side_branches
         self.collapsed_descendants.clear()
@@ -2419,6 +2561,7 @@ class GenealogyApp(ctk.CTk):
         expanded_descendants = set(self.expanded_descendants)
         collapsed_siblings = set(self.collapsed_siblings)
         expanded_siblings = set(self.expanded_siblings)
+        hidden_lineages = set(self.hidden_lineages)
         display_scale = self._effective_display_scale()
         scale = self.graph_scale * display_scale
         self._graph_job += 1
@@ -2439,6 +2582,7 @@ class GenealogyApp(ctk.CTk):
                 expanded_descendants=expanded_descendants,
                 collapsed_siblings=collapsed_siblings,
                 expanded_siblings=expanded_siblings,
+                hidden_lineages=hidden_lineages,
             )
 
         def done(data: dict[str, Any]) -> None:
@@ -2474,6 +2618,7 @@ class GenealogyApp(ctk.CTk):
         expanded_descendants: set[str] | None = None,
         collapsed_siblings: set[str] | None = None,
         expanded_siblings: set[str] | None = None,
+        hidden_lineages: set[str] | None = None,
     ) -> dict[str, Any]:
         """CPU-heavy part of drawing; touches no widgets or database."""
         all_people = people
@@ -2495,9 +2640,19 @@ class GenealogyApp(ctk.CTk):
             expanded_descendants=expanded_descendants,
             collapsed_siblings=collapsed_siblings,
             expanded_siblings=expanded_siblings,
+            hidden_lineages=hidden_lineages,
+        )
+        control_people = (
+            [
+                person
+                for person in all_people
+                if (person.get("lineage") or "other") not in hidden_lineages
+            ]
+            if hidden_lineages
+            else all_people
         )
         branch_controls = compute_branch_controls(
-            all_people, all_families, root_id, visible_ids
+            control_people, all_families, root_id, visible_ids
         )
         people = [person for person in people if person["id"] in visible_ids]
         families = [
@@ -2597,11 +2752,18 @@ class GenealogyApp(ctk.CTk):
             canvas.configure(background="#1c1e22" if dark else "#f5f3ed")
             self.graph_gender_by_id = gender_by_id
             self.graph_positions.clear()
+            empty_message = (
+                t("No people match the active lineage filter.")
+                if all_people_count > 0 and self.hidden_lineages
+                else t(
+                    "The family tree is empty. Add a person using the + Add person button."
+                )
+            )
             canvas.create_text(
                 40 * display_scale,
                 40 * display_scale,
                 anchor="nw",
-                text=t("The family tree is empty. Add a person using the + Add person button."),
+                text=empty_message,
                 fill="#d8dce0" if dark else "#333333",
                 font=self._canvas_font(font_sizes["empty"]),
             )
@@ -3955,7 +4117,13 @@ class GenealogyApp(ctk.CTk):
         if person_id in self.graph_positions:
             self._center_graph_on(person_id)
             return
-        # Hidden by a branch collapse or generation/sibling filter: widen so the person appears.
+        # Hidden by a branch collapse, lineage filter, or generation/sibling filter: widen so the person appears.
+        person = self.store.get_person(person_id) if self.store is not None else None
+        if person is not None:
+            person_lineage = person.get("lineage") or "other"
+            if person_lineage in self.hidden_lineages:
+                self.hidden_lineages.discard(person_lineage)
+                self._update_lineage_filter_button()
         self._reset_branch_overrides()
         self.graph_depth = None
         if not self.graph_show_siblings:
@@ -6515,6 +6683,15 @@ class GenealogyApp(ctk.CTk):
         fill()
 
     def _on_lineages_changed(self) -> None:
+        valid_keys = {item["key"] for item in self.store.list_lineages()}
+        self.hidden_lineages &= valid_keys
+        self._update_lineage_filter_button()
+        if (
+            self.lineage_filter_window is not None
+            and self.lineage_filter_window.winfo_exists()
+        ):
+            self.lineage_filter_window.destroy()
+            self.lineage_filter_window = None
         if self.lineage_menu is not None and self.selected_id:
             person = self.store.get_person(self.selected_id)
             if person is not None:
@@ -7099,6 +7276,8 @@ class GenealogyApp(ctk.CTk):
         self.title_entry.insert(0, self.store.title)
         self._update_window_title()
         self.selected_id = None
+        self.hidden_lineages.clear()
+        self._update_lineage_filter_button()
         self._reset_branch_overrides()
         self._sync_parent_choices()
         self._refresh_people()
