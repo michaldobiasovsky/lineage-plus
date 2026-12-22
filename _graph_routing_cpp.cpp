@@ -573,16 +573,23 @@ private:
 };
 
 bool parse_cell(PyObject* item, Cell& out) {
-    PyObject* seq = PySequence_Fast(item, "Cell must be a 2-sequence");
-    if (!seq) return false;
-    if (PySequence_Fast_GET_SIZE(seq) != 2) {
-        Py_DECREF(seq);
+    Py_ssize_t size = PySequence_Size(item);
+    if (size < 0) return false;
+    if (size != 2) {
         PyErr_SetString(PyExc_ValueError, "Cell must contain exactly 2 integers");
         return false;
     }
-    long x = PyLong_AsLong(PySequence_Fast_GET_ITEM(seq, 0));
-    long y = PyLong_AsLong(PySequence_Fast_GET_ITEM(seq, 1));
-    Py_DECREF(seq);
+    PyObject* x_obj = PySequence_GetItem(item, 0);
+    if (!x_obj) return false;
+    PyObject* y_obj = PySequence_GetItem(item, 1);
+    if (!y_obj) {
+        Py_DECREF(x_obj);
+        return false;
+    }
+    long x = PyLong_AsLong(x_obj);
+    long y = PyLong_AsLong(y_obj);
+    Py_DECREF(x_obj);
+    Py_DECREF(y_obj);
     if (PyErr_Occurred()) return false;
     out.x = static_cast<int32_t>(x);
     out.y = static_cast<int32_t>(y);
@@ -590,23 +597,24 @@ bool parse_cell(PyObject* item, Cell& out) {
 }
 
 bool parse_rect(PyObject* item, Rect& out) {
-    PyObject* seq = PySequence_Fast(item, "Rect must be a 4-sequence");
-    if (!seq) return false;
-    if (PySequence_Fast_GET_SIZE(seq) != 4) {
-        Py_DECREF(seq);
+    Py_ssize_t size = PySequence_Size(item);
+    if (size < 0) return false;
+    if (size != 4) {
         PyErr_SetString(PyExc_ValueError, "Rect must contain exactly 4 integers");
         return false;
     }
-    long x0 = PyLong_AsLong(PySequence_Fast_GET_ITEM(seq, 0));
-    long y0 = PyLong_AsLong(PySequence_Fast_GET_ITEM(seq, 1));
-    long x1 = PyLong_AsLong(PySequence_Fast_GET_ITEM(seq, 2));
-    long y1 = PyLong_AsLong(PySequence_Fast_GET_ITEM(seq, 3));
-    Py_DECREF(seq);
-    if (PyErr_Occurred()) return false;
-    out.x0 = static_cast<int32_t>(x0);
-    out.y0 = static_cast<int32_t>(y0);
-    out.x1 = static_cast<int32_t>(x1);
-    out.y1 = static_cast<int32_t>(y1);
+    long vals[4] = {0, 0, 0, 0};
+    for (Py_ssize_t i = 0; i < 4; ++i) {
+        PyObject* elem = PySequence_GetItem(item, i);
+        if (!elem) return false;
+        vals[i] = PyLong_AsLong(elem);
+        Py_DECREF(elem);
+        if (PyErr_Occurred()) return false;
+    }
+    out.x0 = static_cast<int32_t>(vals[0]);
+    out.y0 = static_cast<int32_t>(vals[1]);
+    out.x1 = static_cast<int32_t>(vals[2]);
+    out.y1 = static_cast<int32_t>(vals[3]);
     return true;
 }
 
@@ -670,55 +678,63 @@ PyObject* py_route_spokes(PyObject* /*self*/, PyObject* args) {
     Py_DECREF(cells_iter);
     if (PyErr_Occurred()) return nullptr;
 
-    PyObject* tasks_seq = PySequence_Fast(tasks_obj, "tasks must be a sequence");
-    if (!tasks_seq) return nullptr;
-    Py_ssize_t task_count = PySequence_Fast_GET_SIZE(tasks_seq);
+    Py_ssize_t task_count = PySequence_Size(tasks_obj);
+    if (task_count < 0) return nullptr;
     std::vector<SpokeTask> tasks;
     tasks.reserve(static_cast<size_t>(task_count));
 
     for (Py_ssize_t i = 0; i < task_count; ++i) {
-        PyObject* entry = PySequence_Fast(
-            PySequence_Fast_GET_ITEM(tasks_seq, i), "task must be (start, ports)"
-        );
-        if (!entry) {
-            Py_DECREF(tasks_seq);
+        PyObject* entry = PySequence_GetItem(tasks_obj, i);
+        if (!entry) return nullptr;
+        Py_ssize_t entry_size = PySequence_Size(entry);
+        if (entry_size < 0) {
+            Py_DECREF(entry);
             return nullptr;
         }
-        if (PySequence_Fast_GET_SIZE(entry) != 2) {
+        if (entry_size != 2) {
             Py_DECREF(entry);
-            Py_DECREF(tasks_seq);
             PyErr_SetString(PyExc_ValueError, "Each task must be (start_cell, candidate_ports)");
             return nullptr;
         }
         SpokeTask task;
-        if (!parse_cell(PySequence_Fast_GET_ITEM(entry, 0), task.start)) {
+        PyObject* start_obj = PySequence_GetItem(entry, 0);
+        if (!start_obj) {
             Py_DECREF(entry);
-            Py_DECREF(tasks_seq);
             return nullptr;
         }
-        PyObject* ports_seq = PySequence_Fast(
-            PySequence_Fast_GET_ITEM(entry, 1), "candidate_ports must be a sequence"
-        );
+        bool ok_start = parse_cell(start_obj, task.start);
+        Py_DECREF(start_obj);
+        if (!ok_start) {
+            Py_DECREF(entry);
+            return nullptr;
+        }
+        PyObject* ports_obj = PySequence_GetItem(entry, 1);
         Py_DECREF(entry);
-        if (!ports_seq) {
-            Py_DECREF(tasks_seq);
+        if (!ports_obj) return nullptr;
+        Py_ssize_t port_count = PySequence_Size(ports_obj);
+        if (port_count < 0) {
+            Py_DECREF(ports_obj);
             return nullptr;
         }
-        Py_ssize_t port_count = PySequence_Fast_GET_SIZE(ports_seq);
         task.candidate_ports.reserve(static_cast<size_t>(port_count));
         for (Py_ssize_t j = 0; j < port_count; ++j) {
+            PyObject* port_obj = PySequence_GetItem(ports_obj, j);
+            if (!port_obj) {
+                Py_DECREF(ports_obj);
+                return nullptr;
+            }
             Cell port{};
-            if (!parse_cell(PySequence_Fast_GET_ITEM(ports_seq, j), port)) {
-                Py_DECREF(ports_seq);
-                Py_DECREF(tasks_seq);
+            bool ok_port = parse_cell(port_obj, port);
+            Py_DECREF(port_obj);
+            if (!ok_port) {
+                Py_DECREF(ports_obj);
                 return nullptr;
             }
             task.candidate_ports.push_back(port);
         }
-        Py_DECREF(ports_seq);
+        Py_DECREF(ports_obj);
         tasks.push_back(std::move(task));
     }
-    Py_DECREF(tasks_seq);
 
     std::vector<SpokeResult> results;
     int32_t failed_index = -1;
@@ -766,7 +782,11 @@ PyObject* py_route_spokes(PyObject* /*self*/, PyObject* args) {
                 Py_DECREF(py_results);
                 return nullptr;
             }
-            PyList_SET_ITEM(py_path, static_cast<Py_ssize_t>(j), pt);
+            if (PyList_SetItem(py_path, static_cast<Py_ssize_t>(j), pt) < 0) {
+                Py_DECREF(py_path);
+                Py_DECREF(py_results);
+                return nullptr;
+            }
         }
 
         PyObject* py_bridges = PyList_New(static_cast<Py_ssize_t>(res.bridges.size()));
@@ -786,7 +806,12 @@ PyObject* py_route_spokes(PyObject* /*self*/, PyObject* args) {
                 Py_DECREF(py_results);
                 return nullptr;
             }
-            PyList_SET_ITEM(py_bridges, static_cast<Py_ssize_t>(j), br);
+            if (PyList_SetItem(py_bridges, static_cast<Py_ssize_t>(j), br) < 0) {
+                Py_DECREF(py_bridges);
+                Py_DECREF(py_path);
+                Py_DECREF(py_results);
+                return nullptr;
+            }
         }
 
         PyObject* pair = PyTuple_New(2);
@@ -796,9 +821,9 @@ PyObject* py_route_spokes(PyObject* /*self*/, PyObject* args) {
             Py_DECREF(py_results);
             return nullptr;
         }
-        PyTuple_SET_ITEM(pair, 0, py_path);
-        PyTuple_SET_ITEM(pair, 1, py_bridges);
-        PyList_SET_ITEM(py_results, static_cast<Py_ssize_t>(i), pair);
+        PyTuple_SetItem(pair, 0, py_path);
+        PyTuple_SetItem(pair, 1, py_bridges);
+        PyList_SetItem(py_results, static_cast<Py_ssize_t>(i), pair);
     }
 
     PyObject* output = PyTuple_New(2);
@@ -807,8 +832,8 @@ PyObject* py_route_spokes(PyObject* /*self*/, PyObject* args) {
         return nullptr;
     }
     Py_INCREF(Py_True);
-    PyTuple_SET_ITEM(output, 0, Py_True);
-    PyTuple_SET_ITEM(output, 1, py_results);
+    PyTuple_SetItem(output, 0, Py_True);
+    PyTuple_SetItem(output, 1, py_results);
     return output;
 }
 

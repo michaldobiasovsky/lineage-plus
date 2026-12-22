@@ -5,6 +5,7 @@ import sqlite3
 import base64
 from io import BytesIO
 import json
+import re
 
 from PIL import Image
 
@@ -18,6 +19,7 @@ from genealogy import (
 )
 from graph_cards import maiden_name_line, person_initials
 from graph_routing import graph_routing_dimensions, route_family_connectors
+from i18n import t
 
 
 def _sample_photo(color=(120, 80, 40)) -> bytes:
@@ -307,7 +309,7 @@ class GraphLayoutTests(unittest.TestCase):
         self.assertEqual(person_initials({}), "?")
         self.assertEqual(
             maiden_name_line({"lastName": "Nováková", "maidenName": "Dvořáková"}),
-            "roz. Dvořáková",
+            t("née {maiden}", maiden="Dvořáková"),
         )
         self.assertEqual(
             maiden_name_line({"lastName": "Dvořáková", "maidenName": "dvořáková"}), ""
@@ -634,7 +636,9 @@ class GenealogyStoreTests(unittest.TestCase):
         )
         self.assertEqual(self.store.get_person(grandchild_id)["motherId"], child_id)
 
-        with self.assertRaisesRegex(ValueError, "cyklus"):
+        with self.assertRaisesRegex(
+            ValueError, re.escape(t("Cannot create a cycle in the family tree."))
+        ):
             self.store.save_person(father_id, {"fatherId": child_id})
 
     def test_lineages_are_stored_in_database_and_survive_backup(self):
@@ -665,7 +669,9 @@ class GenealogyStoreTests(unittest.TestCase):
     def test_appearance_mode_persists_and_rejects_unsupported_values(self):
         self.store.appearance_mode = "Dark"
         self.assertEqual(self.store.appearance_mode, "Dark")
-        with self.assertRaisesRegex(ValueError, "světlý nebo tmavý"):
+        with self.assertRaisesRegex(
+            ValueError, re.escape(t("Appearance mode must be Light or Dark."))
+        ):
             self.store.appearance_mode = "System"
 
     def test_third_sibling_joins_the_same_family_and_is_linked_to_both_siblings(self):
@@ -725,7 +731,9 @@ class GenealogyStoreTests(unittest.TestCase):
     def test_invalid_backup_does_not_replace_existing_people(self):
         existing_id = self.store.add_person({"firstName": "Ponechat"})
 
-        with self.assertRaisesRegex(ValueError, "Kořenová osoba"):
+        with self.assertRaisesRegex(
+            ValueError, re.escape(t("Root person in backup does not exist."))
+        ):
             self.store.import_backup(
                 {"rootId": "missing", "people": {"person": {"id": "person"}}}
             )
@@ -921,7 +929,10 @@ class GenealogyStoreTests(unittest.TestCase):
         self.assertEqual(photo["imageData"], legacy_photo_bytes)
         self.assertEqual(photo["people"][0]["personId"], person_id)
 
-        with self.assertRaisesRegex(ValueError, "Označení osoby"):
+        with self.assertRaisesRegex(
+            ValueError,
+            re.escape(t("Person tag on photo references invalid data.")),
+        ):
             self.store.import_backup(
                 {
                     "people": {person_id: {"id": person_id, "firstName": "Eva"}},

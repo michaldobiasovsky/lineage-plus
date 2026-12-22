@@ -10,6 +10,7 @@ from pathlib import Path
 import re
 import sqlite3
 import sys
+import tempfile
 import threading
 import tkinter as tk
 from tkinter import filedialog, messagebox
@@ -19,27 +20,31 @@ import webbrowser
 import customtkinter as ctk
 
 from file_support import (
-    RODOKMEN_OPEN_FILETYPES,
-    RODOKMEN_SAVE_FILETYPES,
-    app_base_dir,
     default_database_path,
+    default_user_dir,
     discover_startup_files,
-    ensure_rodokmen_extension,
+    ensure_lineage_extension,
     is_windows_file_association_registered,
     load_appearance_mode,
     load_auto_check_updates,
+    load_language_preference,
     load_skipped_update_version,
+    open_filetypes,
     record_recent_file,
     register_windows_file_association,
     resolve_startup_file,
     save_appearance_mode,
     save_auto_check_updates,
+    save_filetypes,
+    save_language_preference,
     save_skipped_update_version,
     supports_windows_file_association,
     unregister_windows_file_association,
 )
 from genealogy import (
+    LINEAGE_EXTENSION,
     RODOKMEN_EXTENSION,
+    SUPPORTED_DATABASE_EXTENSIONS,
     GenealogyStore,
     build_graph_layout,
     compute_branch_controls,
@@ -49,41 +54,99 @@ from genealogy import (
 )
 from graph_routing import CARD_WIDTH, graph_routing_dimensions, route_family_connectors
 from graph_cards import AvatarCache, maiden_name_line, person_initials
+from i18n import (
+    LANGUAGE_NATIVE_NAMES,
+    SUPPORTED_LANGUAGES,
+    app_title,
+    get_language,
+    set_language,
+    t,
+    tn,
+)
 from pdf_export import export_graph_pdf
 from updater import (
     ReleaseInfo,
+    can_fedora_dnf_update,
     can_self_update,
     check_for_update,
     cleanup_stale_update_files,
+    download_rpm_update,
     download_update,
+    install_fedora_rpm_update,
     launch_windows_self_update,
 )
 from version import APP_VERSION
 
 
-APP_TITLE = "Rodokmen+"
-NO_PERSON = "— neuvedeno —"
+def _no_person_label() -> str:
+    return t("— not set —")
 
-UNION_TYPE_LABELS = {
-    "Manželství": "marriage",
-    "Partnerství": "partnership",
-    "Nesezdaný vztah": "unmarried",
-    "Biologický pár": "biological",
-    "Neupřesněno": "unknown",
-}
-UNION_TYPE_NAMES = {value: label for label, value in UNION_TYPE_LABELS.items()}
-PARENT_ROLE_LABELS = {"Otec": "father", "Matka": "mother", "Rodič": "parent"}
-PARENT_ROLE_NAMES = {value: label for label, value in PARENT_ROLE_LABELS.items()}
-CHILD_RELATIONSHIP_LABELS = {
-    "Biologické": "biological",
-    "Adoptované": "adopted",
-    "Pěstounské": "foster",
-    "Nevlastní": "step",
-    "Neupřesněné": "unknown",
-}
-CHILD_RELATIONSHIP_NAMES = {
-    value: label for label, value in CHILD_RELATIONSHIP_LABELS.items()
-}
+
+def _union_type_labels() -> dict[str, str]:
+    return {
+        t("Marriage"): "marriage",
+        t("Partnership"): "partnership",
+        t("Unmarried union"): "unmarried",
+        t("Biological pair"): "biological",
+        t("Unspecified"): "unknown",
+    }
+
+
+def _union_type_names() -> dict[str, str]:
+    return {value: label for label, value in _union_type_labels().items()}
+
+
+def _parent_role_labels() -> dict[str, str]:
+    return {
+        t("Father"): "father",
+        t("Mother"): "mother",
+        t("Parent"): "parent",
+    }
+
+
+def _parent_role_names() -> dict[str, str]:
+    return {value: label for label, value in _parent_role_labels().items()}
+
+
+def _child_relationship_labels() -> dict[str, str]:
+    return {
+        t("Biological"): "biological",
+        t("Adopted"): "adopted",
+        t("Foster"): "foster",
+        t("Stepchild"): "step",
+        t("Unspecified relationship"): "unknown",
+    }
+
+
+def _child_relationship_names() -> dict[str, str]:
+    return {value: label for label, value in _child_relationship_labels().items()}
+
+
+def _gender_value_to_label() -> dict[str, str]:
+    return {"": t("Unknown"), "male": t("Male"), "female": t("Female")}
+
+
+def _gender_label_to_value() -> dict[str, str]:
+    return {label: value for value, label in _gender_value_to_label().items()}
+
+
+def _language_option_labels() -> dict[str, str]:
+    options = {t("System"): "auto"}
+    for code in SUPPORTED_LANGUAGES:
+        options[LANGUAGE_NATIVE_NAMES[code]] = code
+    return options
+
+
+def _language_option_names() -> dict[str, str]:
+    return {value: label for label, value in _language_option_labels().items()}
+
+
+def _people_count_text(count: int) -> str:
+    return tn("people_count", count)
+
+
+def _children_count_text(count: int) -> str:
+    return tn("children_count", count)
 
 
 def _resource_path(relative_path: str) -> Path:
@@ -98,7 +161,7 @@ def _database_path() -> Path:
 DATABASE_PATH = _database_path()
 
 
-def _safe_filename(value: str, fallback: str = "rodokmen") -> str:
+def _safe_filename(value: str, fallback: str = "family-tree") -> str:
     cleaned = "".join(
         "_" if character in '<>:"/\\|?*' else character for character in value
     ).strip(" .")
@@ -185,7 +248,7 @@ class PersonPicker(ctk.CTkFrame):
         *,
         selected_id: str | None = None,
         allow_empty: bool = True,
-        title: str = "Vybrat osobu",
+        title: str | None = None,
         on_change: Callable[[str | None], None] | None = None,
     ):
         super().__init__(parent, fg_color="transparent")
@@ -193,7 +256,7 @@ class PersonPicker(ctk.CTkFrame):
         self.people = people
         self.selected_id = selected_id
         self.allow_empty = allow_empty
-        self.title = title
+        self.title = title or t("Select person")
         self.on_change = on_change
         self.grid_columnconfigure(0, weight=1)
         self.button = ctk.CTkButton(
@@ -220,7 +283,7 @@ class PersonPicker(ctk.CTkFrame):
     def _person_caption(self, person: dict[str, Any]) -> str:
         name = self.app._display_name(person)
         year = self._birth_year(person.get("birth"))
-        return f"{name} — {year or 'rok narození neuveden'}"
+        return f"{name} — {year or t('birth year unknown')}"
 
     def _button_text(self) -> str:
         person = next(
@@ -231,7 +294,7 @@ class PersonPicker(ctk.CTkFrame):
                 self.app._display_name(person),
                 self._birth_year(person.get("birth")),
             )
-        return NO_PERSON if self.allow_empty else "Vybrat osobu…"
+        return _no_person_label() if self.allow_empty else t("Select person…")
 
     def get(self) -> str:
         person = next(
@@ -240,11 +303,11 @@ class PersonPicker(ctk.CTkFrame):
         return (
             f'{person["id"]} | {self.app._display_name(person)}'
             if person is not None
-            else NO_PERSON
+            else _no_person_label()
         )
 
     def set(self, choice: str | None) -> None:
-        if not choice or choice == NO_PERSON:
+        if not choice or choice == _no_person_label():
             self.selected_id = None
         else:
             person_id = choice.split(" | ", 1)[0]
@@ -274,7 +337,7 @@ class PersonPicker(ctk.CTkFrame):
         search_value = ctk.StringVar()
         search = ctk.CTkEntry(
             popup,
-            placeholder_text="Hledat podle jména nebo roku narození…",
+            placeholder_text=t("Search by name or birth year…"),
             textvariable=search_value,
         )
         search.grid(row=0, column=0, padx=16, pady=(16, 8), sticky="ew")
@@ -304,11 +367,11 @@ class PersonPicker(ctk.CTkFrame):
         filtered_people: list[dict[str, Any] | None] = []
         actions = ctk.CTkFrame(popup, fg_color="transparent")
         actions.grid(row=2, column=0, padx=16, pady=(8, 16), sticky="e")
-        choose_button = ctk.CTkButton(actions, text="Vybrat", state="disabled")
+        choose_button = ctk.CTkButton(actions, text=t("Select"), state="disabled")
         choose_button.grid(row=0, column=0, padx=(0, 8))
         cancel_button = ctk.CTkButton(
             actions,
-            text="Zrušit",
+            text=t("Cancel"),
             fg_color="transparent",
             border_width=1,
             text_color=("gray10", "gray90"),
@@ -320,9 +383,10 @@ class PersonPicker(ctk.CTkFrame):
             query = search.get().strip().casefold()
             filtered_people.clear()
             people_list.delete(0, tk.END)
-            if self.allow_empty and (not query or query in NO_PERSON.casefold()):
+            empty_label = _no_person_label()
+            if self.allow_empty and (not query or query in empty_label.casefold()):
                 filtered_people.append(None)
-                people_list.insert(tk.END, NO_PERSON)
+                people_list.insert(tk.END, empty_label)
             for person in self.people:
                 if query and not _person_matches_search(
                     person, query, self.app._display_name(person)
@@ -331,7 +395,7 @@ class PersonPicker(ctk.CTkFrame):
                 filtered_people.append(person)
                 people_list.insert(tk.END, self._person_caption(person))
             if not filtered_people:
-                people_list.insert(tk.END, "Nic nenalezeno")
+                people_list.insert(tk.END, t("No results found"))
                 choose_button.configure(state="disabled")
                 return
             selected_index = next(
@@ -375,11 +439,14 @@ class PersonPicker(ctk.CTkFrame):
 
 class GenealogyApp(ctk.CTk):
     def __init__(self, initial_file: Path | None = None) -> None:
+        set_language(load_language_preference())
         ctk.set_appearance_mode(load_appearance_mode(fallback_db=initial_file))
         ctk.set_default_color_theme("blue")
         super().__init__()
         self.store: GenealogyStore | None = None
         self.welcome_frame: ctk.CTkFrame | None = None
+        self.header_frame: ctk.CTkFrame | None = None
+        self.workspace_frame: ctk.CTkFrame | None = None
         self.workspace_built = False
         self.file_path_label: ctk.CTkLabel | None = None
         self.settings_window: ctk.CTkToplevel | None = None
@@ -395,7 +462,7 @@ class GenealogyApp(ctk.CTk):
         self.person_fields: dict[str, ctk.CTkEntry] = {}
         self.parent_menus: dict[str, PersonPicker] = {}
         self.visible_person_ids: list[str] = []
-        self.parent_choice_values = [NO_PERSON]
+        self.parent_choice_values = [_no_person_label()]
         self.gender_menu: ctk.CTkOptionMenu | None = None
         self.notes_field: ctk.CTkTextbox | None = None
         self.person_heading: ctk.CTkLabel | None = None
@@ -443,10 +510,13 @@ class GenealogyApp(ctk.CTk):
         self._graph_toolbar_layout: tuple[list[list[int]], int, tuple[int, ...]] | None = None
         self.lineage_menu: ctk.CTkOptionMenu | None = None
 
-        self.title(APP_TITLE)
+        self.title(app_title())
         from PIL import Image, ImageTk
 
-        with Image.open(_resource_path("assets/rodokmen_plus.png")) as icon_source:
+        icon_path = _resource_path("assets/lineage_plus.png")
+        if not icon_path.is_file():
+            icon_path = _resource_path("assets/rodokmen_plus.png")
+        with Image.open(icon_path) as icon_source:
             icon = icon_source.resize((64, 64), Image.Resampling.LANCZOS)
             welcome_icon = icon_source.resize((72, 72), Image.Resampling.LANCZOS)
             self._app_icon = ImageTk.PhotoImage(icon)
@@ -486,15 +556,91 @@ class GenealogyApp(ctk.CTk):
         discovered = discover_startup_files()
         if discovered:
             return discovered[0].parent
-        return app_base_dir()
+        return default_user_dir()
 
     def _update_window_title(self) -> None:
         if self.store is None:
-            self.title(APP_TITLE)
+            self.title(app_title())
             return
-        self.title(f"{APP_TITLE} — {self.store.title} ({self.store.path.name})")
+        self.title(f"{app_title()} — {self.store.title} ({self.store.path.name})")
         if self.file_path_label is not None and self.file_path_label.winfo_exists():
-            self.file_path_label.configure(text=f"Soubor: {self.store.path}")
+            self.file_path_label.configure(text=t("File: {path}", path=self.store.path))
+
+    def _on_language_preference_selected(
+        self, label: str, *, reopen_settings: bool = False
+    ) -> None:
+        preference = _language_option_labels().get(label, "auto")
+        previous_lang = get_language()
+        save_language_preference(preference)
+        new_lang = set_language(preference)
+        if new_lang == previous_lang:
+            return
+        self._rebuild_ui_for_language(reopen_settings=reopen_settings)
+
+    def _rebuild_ui_for_language(self, *, reopen_settings: bool = False) -> None:
+        if self.store is None:
+            self._close_auxiliary_windows(include_update=True)
+            self._update_window_title()
+            self._show_welcome_screen()
+            return
+
+        self._flush_person_autosave()
+        self._save_title()
+        self._cancel_person_autosave()
+        if self.search_filter_job is not None:
+            self.after_cancel(self.search_filter_job)
+            self.search_filter_job = None
+        self._hide_graph_tooltip()
+        self._close_auxiliary_windows(include_update=True)
+
+        saved_selected_id = self.selected_id
+        saved_search = self.search_entry.get() if hasattr(self, "search_entry") else ""
+        saved_depth = self.graph_depth
+        saved_siblings = self.graph_show_siblings
+        saved_side_branches = self.graph_show_side_branches
+        saved_scale = self.graph_scale
+
+        if hasattr(self, "graph_tooltip") and self.graph_tooltip.winfo_exists():
+            self.graph_tooltip.destroy()
+        for frame in (self.header_frame, self.workspace_frame, self.busy_overlay):
+            if frame is not None and frame.winfo_exists():
+                frame.destroy()
+        self.header_frame = None
+        self.workspace_frame = None
+        self.busy_overlay = None
+        self.workspace_built = False
+
+        self._build_layout()
+        self.workspace_built = True
+
+        self.graph_depth = saved_depth
+        self.graph_show_siblings = saved_siblings
+        self.graph_show_side_branches = saved_side_branches
+        self.graph_scale = saved_scale
+        self.siblings_button.configure(
+            text=t("Hide siblings") if self.graph_show_siblings else t("Show siblings")
+        )
+        self.side_branches_button.configure(
+            text=t("Hide side branches")
+            if self.graph_show_side_branches
+            else t("Show side branches")
+        )
+        if saved_search:
+            self.search_entry.insert(0, saved_search)
+        self.title_entry.delete(0, "end")
+        self.title_entry.insert(0, self.store.title)
+        self._apply_people_list_theme()
+        self._update_window_title()
+        self._sync_parent_choices()
+        self._refresh_people()
+        if saved_selected_id and self.store.get_person(saved_selected_id) is not None:
+            self.selected_id = None
+            self._select_person(saved_selected_id)
+        else:
+            self._select_initial_person()
+        self._draw_graph()
+        if reopen_settings:
+            self._open_settings()
 
     def _show_welcome_screen(self) -> None:
         if self.welcome_frame is not None and self.welcome_frame.winfo_exists():
@@ -505,15 +651,27 @@ class GenealogyApp(ctk.CTk):
         container.grid_rowconfigure(0, weight=1)
         self.welcome_frame = container
 
+        top_controls = ctk.CTkFrame(container, fg_color="transparent")
+        top_controls.place(relx=1.0, rely=0.0, anchor="ne", x=-20, y=16)
+
+        lang_options = _language_option_labels()
+        lang_selector = ctk.CTkSegmentedButton(
+            top_controls,
+            values=list(lang_options.keys()),
+            command=lambda label: self._on_language_preference_selected(label),
+        )
+        lang_selector.set(_language_option_names().get(load_language_preference(), t("System")))
+        lang_selector.grid(row=0, column=0, padx=(0, 10))
+
         mode_selector = ctk.CTkSegmentedButton(
-            container,
-            values=["Světlý", "Tmavý"],
+            top_controls,
+            values=[t("Light"), t("Dark")],
             command=self._on_appearance_mode_selected,
         )
         mode_selector.set(
-            "Tmavý" if ctk.get_appearance_mode() == "Dark" else "Světlý"
+            t("Dark") if ctk.get_appearance_mode() == "Dark" else t("Light")
         )
-        mode_selector.place(relx=1.0, rely=0.0, anchor="ne", x=-20, y=16)
+        mode_selector.grid(row=0, column=1)
 
         card = ctk.CTkFrame(container, corner_radius=16, width=640)
         card.place(relx=0.5, rely=0.5, anchor="center")
@@ -524,13 +682,14 @@ class GenealogyApp(ctk.CTk):
             row=0, column=0, columnspan=2, pady=(28, 8)
         )
         ctk.CTkLabel(
-            card, text=APP_TITLE, font=ctk.CTkFont(size=28, weight="bold")
+            card, text=app_title(), font=ctk.CTkFont(size=28, weight="bold")
         ).grid(row=1, column=0, columnspan=2, padx=32, pady=(0, 6))
         ctk.CTkLabel(
             card,
-            text=(
-                f"Otevřete existující soubor rodokmenu ({RODOKMEN_EXTENSION}) "
-                "nebo založte nový."
+            text=t(
+                "Open an existing family tree file ({ext} / {legacy}) or create a new one.",
+                ext=LINEAGE_EXTENSION,
+                legacy=RODOKMEN_EXTENSION,
             ),
             text_color="gray",
             wraplength=540,
@@ -539,14 +698,14 @@ class GenealogyApp(ctk.CTk):
 
         ctk.CTkButton(
             card,
-            text="Otevřít rodokmen…",
+            text=t("Open family tree…"),
             height=42,
             font=ctk.CTkFont(size=15, weight="bold"),
             command=self._open_file_dialog,
         ).grid(row=3, column=0, padx=(32, 8), pady=(0, 18), sticky="ew")
         ctk.CTkButton(
             card,
-            text="Nový rodokmen…",
+            text=t("New family tree…"),
             height=42,
             font=ctk.CTkFont(size=15, weight="bold"),
             fg_color="transparent",
@@ -558,7 +717,7 @@ class GenealogyApp(ctk.CTk):
         discovered = discover_startup_files()
         ctk.CTkLabel(
             card,
-            text="Naposledy otevřené a nalezené soubory",
+            text=t("Recently opened and discovered files"),
             font=ctk.CTkFont(size=14, weight="bold"),
             anchor="w",
         ).grid(row=4, column=0, columnspan=2, padx=32, pady=(4, 6), sticky="ew")
@@ -571,8 +730,8 @@ class GenealogyApp(ctk.CTk):
             recent_list.grid_columnconfigure(0, weight=1)
             for index, file_path in enumerate(discovered):
                 suffix_note = (
-                    "  (starší databáze)"
-                    if file_path.suffix.lower() != RODOKMEN_EXTENSION
+                    t("  (legacy database)")
+                    if file_path.suffix.lower() not in SUPPORTED_DATABASE_EXTENSIONS
                     else ""
                 )
                 row_frame = ctk.CTkFrame(recent_list)
@@ -593,16 +752,16 @@ class GenealogyApp(ctk.CTk):
                 ).grid(row=1, column=0, padx=(12, 8), pady=(0, 8), sticky="ew")
                 ctk.CTkButton(
                     row_frame,
-                    text="Otevřít",
+                    text=t("Open"),
                     width=84,
                     command=lambda target=file_path: self._open_database(target),
                 ).grid(row=0, column=1, rowspan=2, padx=(6, 10), pady=8)
         else:
             ctk.CTkLabel(
                 card,
-                text=(
-                    f"Zatím nebyl nalezen žádný soubor {RODOKMEN_EXTENSION}. "
-                    "Vytvořte nový nebo otevřete existující."
+                text=t(
+                    "No {ext} file has been found yet. Create a new one or open an existing file.",
+                    ext=LINEAGE_EXTENSION,
                 ),
                 text_color="gray",
                 wraplength=540,
@@ -612,9 +771,11 @@ class GenealogyApp(ctk.CTk):
 
         ctk.CTkLabel(
             card,
-            text=(
-                f"Soubor {RODOKMEN_EXTENSION} obsahuje celý rodokmen včetně fotografií "
-                "a nastavení. Můžete ho přenášet nebo otevírat přímo."
+            text=t(
+                "A {ext} file stores the entire family tree including photos and settings. "
+                "You can move it freely or open it directly (existing {legacy} files stay supported).",
+                ext=LINEAGE_EXTENSION,
+                legacy=RODOKMEN_EXTENSION,
             ),
             text_color="gray",
             font=ctk.CTkFont(size=11),
@@ -622,9 +783,9 @@ class GenealogyApp(ctk.CTk):
             justify="center",
         ).grid(row=6, column=0, columnspan=2, padx=32, pady=(0, 22))
 
-    def _close_auxiliary_windows(self) -> None:
+    def _close_auxiliary_windows(self, *, include_update: bool = False) -> None:
         tooltip = getattr(self, "graph_tooltip", None)
-        update_win = getattr(self, "update_window", None)
+        update_win = None if include_update else getattr(self, "update_window", None)
         for child in list(self.winfo_children()):
             if (
                 isinstance(child, (tk.Toplevel, ctk.CTkToplevel))
@@ -639,6 +800,8 @@ class GenealogyApp(ctk.CTk):
         self.lineage_window = None
         self.photo_manager_window = None
         self.person_photo_picker_window = None
+        if include_update:
+            self.update_window = None
 
     def _open_database(
         self,
@@ -651,8 +814,8 @@ class GenealogyApp(ctk.CTk):
         if not create_empty and not target.exists():
             if show_errors:
                 messagebox.showerror(
-                    "Soubor nebyl nalezen",
-                    f"Soubor „{target}“ neexistuje.",
+                    t("File not found"),
+                    t('File "{path}" does not exist.', path=target),
                     parent=self,
                 )
             return False
@@ -670,8 +833,11 @@ class GenealogyApp(ctk.CTk):
         ):
             if show_errors:
                 messagebox.showwarning(
-                    "Soubor je otevřený",
-                    "Tento soubor je právě otevřený. Pro vytvoření nového rodokmenu zvolte prosím jiný název.",
+                    t("File is currently open"),
+                    t(
+                        "This file is currently open. Please choose a different "
+                        "name to create a new family tree."
+                    ),
                     parent=self,
                 )
             return False
@@ -686,7 +852,7 @@ class GenealogyApp(ctk.CTk):
             new_store.appearance_mode = current_mode
         except (OSError, ValueError, sqlite3.Error) as error:
             if show_errors:
-                messagebox.showerror("Soubor nelze otevřít", str(error), parent=self)
+                messagebox.showerror(t("Cannot open file"), str(error), parent=self)
             return False
 
         self._flush_person_autosave()
@@ -714,8 +880,8 @@ class GenealogyApp(ctk.CTk):
         self.graph_show_siblings = False
         self.graph_show_side_branches = False
         self._reset_branch_overrides()
-        self.siblings_button.configure(text="Zobrazit sourozence")
-        self.side_branches_button.configure(text="Zobrazit boční větve")
+        self.siblings_button.configure(text=t("Show siblings"))
+        self.side_branches_button.configure(text=t("Show side branches"))
         self.graph_scale = 0.62
         self.search_entry.delete(0, "end")
         self.title_entry.delete(0, "end")
@@ -731,23 +897,23 @@ class GenealogyApp(ctk.CTk):
 
     def _new_file(self, _event: tk.Event | None = None) -> None:
         path = filedialog.asksaveasfilename(
-            title="Vytvořit nový rodokmen",
-            defaultextension=RODOKMEN_EXTENSION,
+            title=t("Create new family tree"),
+            defaultextension=LINEAGE_EXTENSION,
             initialdir=str(self._dialog_initial_dir()),
-            initialfile=f"novy-rodokmen{RODOKMEN_EXTENSION}",
-            filetypes=RODOKMEN_SAVE_FILETYPES,
+            initialfile=f"new-family-tree{LINEAGE_EXTENSION}",
+            filetypes=save_filetypes(),
             parent=self,
         )
         if not path:
             return
-        target = ensure_rodokmen_extension(path)
+        target = ensure_lineage_extension(path)
         self._open_database(target, create_empty=True)
 
     def _open_file_dialog(self, _event: tk.Event | None = None) -> None:
         path = filedialog.askopenfilename(
-            title="Otevřít rodokmen",
+            title=t("Open family tree"),
             initialdir=str(self._dialog_initial_dir()),
-            filetypes=RODOKMEN_OPEN_FILETYPES,
+            filetypes=open_filetypes(),
             parent=self,
         )
         if not path:
@@ -759,27 +925,27 @@ class GenealogyApp(ctk.CTk):
             return
         self._flush_person_autosave()
         self._save_title()
-        suggested = _safe_filename(self.store.title, "rodokmen")
+        suggested = _safe_filename(self.store.title, "family-tree")
         path = filedialog.asksaveasfilename(
-            title="Uložit rodokmen jako",
-            defaultextension=RODOKMEN_EXTENSION,
+            title=t("Save family tree as"),
+            defaultextension=LINEAGE_EXTENSION,
             initialdir=str(self._dialog_initial_dir()),
-            initialfile=f"{suggested}{RODOKMEN_EXTENSION}",
-            filetypes=RODOKMEN_SAVE_FILETYPES,
+            initialfile=f"{suggested}{LINEAGE_EXTENSION}",
+            filetypes=save_filetypes(),
             parent=self,
         )
         if not path:
             return
-        target = ensure_rodokmen_extension(path)
+        target = ensure_lineage_extension(path)
         try:
             self.store.save_copy(target)
         except (OSError, sqlite3.Error) as error:
-            messagebox.showerror("Uložení se nezdařilo", str(error), parent=self)
+            messagebox.showerror(t("Save failed"), str(error), parent=self)
             return
         if self._open_database(target):
             messagebox.showinfo(
-                "Rodokmen uložen",
-                f"Rodokmen byl uložen do souboru:\n{target}",
+                t("Family tree saved"),
+                t("The family tree was saved to:\n{path}", path=target),
                 parent=self,
             )
 
@@ -790,30 +956,33 @@ class GenealogyApp(ctk.CTk):
         header = ctk.CTkFrame(self, corner_radius=0)
         header.grid(row=0, column=0, sticky="ew")
         header.grid_columnconfigure(3, weight=1)
+        self.header_frame = header
         ctk.CTkButton(
-            header, text="Nový", width=74, command=self._new_file
+            header, text=t("New"), width=74, command=self._new_file
         ).grid(row=0, column=0, padx=(18, 4), pady=(12, 4))
         ctk.CTkButton(
-            header, text="Otevřít", width=82, command=self._open_file_dialog
+            header, text=t("Open"), width=82, command=self._open_file_dialog
         ).grid(row=0, column=1, padx=4, pady=(12, 4))
         ctk.CTkButton(
-            header, text="Uložit jako", width=96, command=self._save_file_as
+            header, text=t("Save as"), width=96, command=self._save_file_as
         ).grid(row=0, column=2, padx=(4, 12), pady=(12, 4))
         self.title_entry = ctk.CTkEntry(
-            header, placeholder_text="Název rodokmenu", font=ctk.CTkFont(size=20, weight="bold")
+            header,
+            placeholder_text=t("Family tree title"),
+            font=ctk.CTkFont(size=20, weight="bold"),
         )
         self.title_entry.insert(0, self.store.title if self.store else "")
         self.title_entry.grid(row=0, column=3, padx=(4, 8), pady=(12, 4), sticky="ew")
         self.title_entry.bind("<FocusOut>", self._save_title)
-        ctk.CTkButton(header, text="Uložit název", width=108, command=self._save_title).grid(
+        ctk.CTkButton(header, text=t("Save title"), width=108, command=self._save_title).grid(
             row=0, column=4, padx=6, pady=(12, 4)
         )
-        ctk.CTkButton(header, text="Nastavení", width=104, command=self._open_settings).grid(
+        ctk.CTkButton(header, text=t("Settings"), width=104, command=self._open_settings).grid(
             row=0, column=5, padx=(6, 18), pady=(12, 4)
         )
         self.file_path_label = ctk.CTkLabel(
             header,
-            text=f"Soubor: {self.store.path}" if self.store else "",
+            text=t("File: {path}", path=self.store.path) if self.store else "",
             text_color="gray",
             font=ctk.CTkFont(size=11),
             anchor="w",
@@ -824,6 +993,7 @@ class GenealogyApp(ctk.CTk):
 
         workspace = ctk.CTkFrame(self, fg_color="transparent")
         workspace.grid(row=1, column=0, padx=14, pady=(0, 14), sticky="nsew")
+        self.workspace_frame = workspace
         workspace.grid_columnconfigure(0, weight=2, minsize=220)
         workspace.grid_columnconfigure(1, weight=7, minsize=500)
         workspace.grid_columnconfigure(2, weight=4, minsize=400)
@@ -859,38 +1029,38 @@ class GenealogyApp(ctk.CTk):
             flow, text="+", width=38, command=lambda: self._zoom_graph(1.22)
         )
         fit_btn = ctk.CTkButton(
-            flow, text="Přizpůsobit", width=102, command=self._fit_graph
+            flow, text=t("Fit"), width=102, command=self._fit_graph
         )
         root_btn = ctk.CTkButton(
-            flow, text="Kořen", width=72, command=self._center_graph_root
+            flow, text=t("Root"), width=72, command=self._center_graph_root
         )
         edit_btn = ctk.CTkButton(
             flow,
-            text="Upravit vybranou osobu",
+            text=t("Edit selected person"),
             width=162,
             command=self._focus_person_editor,
         )
         pdf_btn = ctk.CTkButton(
             flow,
-            text="Export PDF",
+            text=t("Export PDF"),
             width=96,
             command=self._export_graph_pdf,
         )
         self.depth_menu = ctk.CTkOptionMenu(
             flow,
-            values=["Úroveň: Vše"],
+            values=[t("Depth: All")],
             width=142,
             command=self._set_graph_depth,
         )
         self.siblings_button = ctk.CTkButton(
             flow,
-            text="Zobrazit sourozence",
+            text=t("Show siblings"),
             width=150,
             command=self._toggle_graph_siblings,
         )
         self.side_branches_button = ctk.CTkButton(
             flow,
-            text="Zobrazit boční větve",
+            text=t("Show side branches"),
             width=156,
             command=self._toggle_graph_side_branches,
         )
@@ -915,11 +1085,9 @@ class GenealogyApp(ctk.CTk):
 
         ctk.CTkLabel(
             tab,
-            text=(
-                "Svazky: SŇ manželství · PAR partnerství · NES nesezdaní · "
-                "BIO biologický · ? neupřesněno\n"
-                "Tečkovaně: sourozenci/neupřesněno · Barvy: muž modře · žena růžově · "
-                "ostatní šedě"
+            text=t(
+                "Unions: MAR marriage · PAR partnership · UNM unmarried · BIO biological · ? unspecified\n"
+                "Dotted: siblings/unspecified · Colors: male blue · female pink · other gray"
             ),
             text_color="gray",
             justify="left",
@@ -991,10 +1159,10 @@ class GenealogyApp(ctk.CTk):
         sidebar.grid_columnconfigure(0, weight=1)
         sidebar.grid_rowconfigure(2, weight=1)
         ctk.CTkLabel(
-            sidebar, text="Osoby v rodokmenu", font=ctk.CTkFont(size=17, weight="bold")
+            sidebar, text=t("People in family tree"), font=ctk.CTkFont(size=17, weight="bold")
         ).grid(row=0, column=0, padx=8, pady=(8, 8), sticky="w")
         self.search_entry = ctk.CTkEntry(
-            sidebar, placeholder_text="Hledat osobu…"
+            sidebar, placeholder_text=t("Search person…")
         )
         self.search_entry.grid(row=1, column=0, padx=8, pady=(0, 8), sticky="ew")
         self.search_entry.bind("<KeyRelease>", self._schedule_people_refresh)
@@ -1024,10 +1192,10 @@ class GenealogyApp(ctk.CTk):
         list_scrollbar.grid(row=0, column=1, padx=(2, 6), pady=8, sticky="ns")
         self.people_list.configure(yscrollcommand=list_scrollbar.set)
         self.people_list.bind("<<ListboxSelect>>", self._on_people_list_select)
-        self.count_label = ctk.CTkLabel(sidebar, text="0 osob", text_color="gray")
+        self.count_label = ctk.CTkLabel(sidebar, text=_people_count_text(0), text_color="gray")
         self.count_label.grid(row=3, column=0, padx=8, pady=(4, 8), sticky="w")
         ctk.CTkButton(
-            sidebar, text="+ Přidat osobu", command=self._add_person
+            sidebar, text=t("+ Add person"), command=self._add_person
         ).grid(row=4, column=0, columnspan=2, padx=8, pady=(0, 8), sticky="ew")
 
     def _apply_people_list_theme(self) -> None:
@@ -1042,7 +1210,7 @@ class GenealogyApp(ctk.CTk):
     def _build_detail_panel(self, tab: ctk.CTkFrame) -> None:
         tab.grid_columnconfigure(0, weight=1)
         tab.grid_rowconfigure(0, weight=1)
-        self.detail_frame = ctk.CTkScrollableFrame(tab, label_text="Detail osoby")
+        self.detail_frame = ctk.CTkScrollableFrame(tab, label_text=t("Person details"))
         self.detail_frame.grid(row=0, column=0, sticky="nsew")
         self.detail_frame.grid_columnconfigure(0, weight=1)
         # Use smooth 1-pixel scrolling and our unified wheel/touchpad handler.
@@ -1201,7 +1369,7 @@ class GenealogyApp(ctk.CTk):
 
     def _lineage_label(self, value: str | None) -> str:
         labels = {item["key"]: item["label"] for item in self.store.list_lineages()}
-        return labels.get(value or "other", value or labels.get("other", "Ostatní"))
+        return labels.get(value or "other", value or labels.get("other", t("Other")))
 
     def _lineage_labels(self, current: str | None) -> list[str]:
         lineages = self.store.list_lineages()
@@ -1217,8 +1385,8 @@ class GenealogyApp(ctk.CTk):
         return label or "other"
 
     def _update_depth_menu(self, max_generation: int) -> None:
-        labels = ["Úroveň: Vše"] + [
-            "Gen 0 (Kořen)" if level == 0 else f"Gen {level}"
+        labels = [t("Depth: All")] + [
+            t("Gen 0 (Root)") if level == 0 else t("Gen {level}", level=level)
             for level in range(max_generation + 1)
         ]
         self.depth_menu.configure(values=labels)
@@ -1249,9 +1417,9 @@ class GenealogyApp(ctk.CTk):
             self.graph_show_side_branches = False
             self.collapsed_descendants.clear()
             self.expanded_descendants.clear()
-            self.side_branches_button.configure(text="Zobrazit boční větve")
+            self.side_branches_button.configure(text=t("Show side branches"))
         self.siblings_button.configure(
-            text="Skrýt sourozence" if self.graph_show_siblings else "Zobrazit sourozence"
+            text=t("Hide siblings") if self.graph_show_siblings else t("Show siblings")
         )
         self._draw_graph()
 
@@ -1309,11 +1477,11 @@ class GenealogyApp(ctk.CTk):
         self.expanded_siblings.clear()
         if self.graph_show_side_branches and not self.graph_show_siblings:
             self.graph_show_siblings = True
-            self.siblings_button.configure(text="Skrýt sourozence")
+            self.siblings_button.configure(text=t("Hide siblings"))
         self.side_branches_button.configure(
-            text="Skrýt boční větve"
+            text=t("Hide side branches")
             if self.graph_show_side_branches
-            else "Zobrazit boční větve"
+            else t("Show side branches")
         )
         self._draw_graph()
 
@@ -1453,11 +1621,11 @@ class GenealogyApp(ctk.CTk):
             if job != self._graph_job:
                 return
             if isinstance(error, RuntimeError):
-                messagebox.showerror("Nelze překreslit graf", str(error), parent=self)
+                messagebox.showerror(t("Could not redraw graph"), str(error), parent=self)
                 return
             raise error
 
-        self._run_in_background("Překresluji rodokmen…", work, done, failed)
+        self._run_in_background(t("Redrawing family tree…"), work, done, failed)
 
     @staticmethod
     def _compute_graph(
@@ -1600,12 +1768,12 @@ class GenealogyApp(ctk.CTk):
                 40,
                 40,
                 anchor="nw",
-                text="Rodokmen je prázdný. Přidejte osobu tlačítkem + Přidat osobu.",
+                text=t("The family tree is empty. Add a person using the + Add person button."),
                 fill="#d8dce0" if dark else "#333333",
                 font=("TkDefaultFont", 14),
             )
             canvas.configure(scrollregion=(0, 0, 500, 300))
-            self.graph_hint.configure(text="0 osob")
+            self.graph_hint.configure(text=_people_count_text(0))
             return
 
         generations: dict[int, list[str]] = {}
@@ -1644,10 +1812,10 @@ class GenealogyApp(ctk.CTk):
         self.graph_positions.clear()
         self.graph_positions.update(positions)
         union_labels = {
-            "marriage": "SŇ",
-            "partnership": "PAR",
-            "unmarried": "NES",
-            "biological": "BIO",
+            "marriage": t("MAR"),
+            "partnership": t("PAR"),
+            "unmarried": t("UNM"),
+            "biological": t("BIO"),
             "unknown": "?",
         }
         for route in routes:
@@ -1745,10 +1913,10 @@ class GenealogyApp(ctk.CTk):
                     )
 
         generation_names = {
-            0: "Gen 0 · Kořen / další větve",
-            1: "Gen 1 · Rodiče",
-            2: "Gen 2 · Prarodiče",
-            3: "Gen 3 · Praprarodiče",
+            0: t("Gen 0 · Root / other branches"),
+            1: t("Gen 1 · Parents"),
+            2: t("Gen 2 · Grandparents"),
+            3: t("Gen 3 · Great-grandparents"),
         }
         for generation, ids in generations.items():
             ids.sort(key=lambda person_id: layout[person_id][1])
@@ -1756,7 +1924,9 @@ class GenealogyApp(ctk.CTk):
             canvas.create_text(
                 x,
                 18 * scale,
-                text=generation_names.get(generation, f"Generace {generation}"),
+                text=generation_names.get(
+                    generation, t("Generation {generation}", generation=generation)
+                ),
                 fill=muted_color,
                 font=("TkDefaultFont", max(8, int(11 * scale)), "bold"),
                 tags=("generation-label",),
@@ -1900,7 +2070,11 @@ class GenealogyApp(ctk.CTk):
                 )
         canvas.configure(scrollregion=(0, 0, width, height))
         self.graph_hint.configure(
-            text=f"{len(people)} z {all_people_count} osob · dvojklik: upravit · tažení: posun · Ctrl+kolečko: zoom"
+            text=t(
+                "{shown} of {total} · double-click: edit · drag: pan · Ctrl+wheel: zoom",
+                shown=len(people),
+                total=_people_count_text(all_people_count),
+            )
         )
         self._update_graph_selection()
         if preserve_view:
@@ -2207,31 +2381,31 @@ class GenealogyApp(ctk.CTk):
         action, count = control
         labels = {
             ("ancestors", "collapse"): (
-                "Sbalit větev předků",
-                f"Skryje předky této osoby ({count}).",
+                t("Collapse ancestors branch"),
+                t("Hides ancestors of this person ({count})", count=count),
             ),
             ("ancestors", "expand"): (
-                "Rozbalit větev předků",
-                f"Zobrazí rodiče této osoby (skryto předků: {count}).",
+                t("Expand ancestors branch"),
+                t("Shows parents of this person (hidden ancestors: {count})", count=count),
             ),
             ("descendants", "collapse"): (
-                "Sbalit větev potomků",
-                f"Skryje potomky v této větvi ({count}).",
+                t("Collapse descendants branch"),
+                t("Hides descendants in this branch ({count})", count=count),
             ),
             ("descendants", "expand"): (
-                "Rozbalit větev potomků",
-                f"Zobrazí potomky v této větvi (skryto: {count}).",
+                t("Expand descendants branch"),
+                t("Shows descendants in this branch (hidden: {count})", count=count),
             ),
             ("siblings", "collapse"): (
-                "Sbalit sourozence",
-                f"Skryje sourozence této osoby ({count}).",
+                t("Collapse siblings"),
+                t("Hides siblings of this person ({count})", count=count),
             ),
             ("siblings", "expand"): (
-                "Rozbalit sourozence",
-                f"Zobrazí sourozence této osoby ({count}).",
+                t("Expand siblings"),
+                t("Shows siblings of this person ({count})", count=count),
             ),
         }
-        heading, detail = labels.get((direction, action), ("Větev", ""))
+        heading, detail = labels.get((direction, action), (t("Branch"), ""))
         self.graph_tooltip_heading.configure(text=heading)
         self.graph_tooltip_details.configure(text=detail)
         self.graph_tooltip.update_idletasks()
@@ -2266,21 +2440,22 @@ class GenealogyApp(ctk.CTk):
             for child in family.get("children", [])
             if child.get("childId") in people_by_id
         ]
+        union_names = _union_type_names()
         is_sibling_group = family.get("kind") == "sibling_group"
         heading = (
-            "Sourozenecká vazba"
+            t("Sibling link")
             if is_sibling_group
-            else f"Svazek · {UNION_TYPE_NAMES.get(family['unionType'], 'Neupřesněno')}"
+            else t("Union · {union}", union=union_names.get(family["unionType"], t("Unspecified")))
         )
         details: list[str] = []
         if partners:
-            details.append(f"Partneři: {' & '.join(partners)}")
+            details.append(t("Partners: {names}", names=" & ".join(partners)))
         elif not is_sibling_group:
-            details.append("Partneři: neuvedeno")
+            details.append(t("Partners: not set"))
         if children:
-            label = "Sourozenci" if is_sibling_group else "Děti"
+            label = t("Siblings") if is_sibling_group else t("Children")
             details.append(f"{label}: {', '.join(children)}")
-        details.append("Kliknutím upravíte typ a detaily vazby.")
+        details.append(t("Click to edit link type and details."))
 
         self.graph_tooltip_heading.configure(text=heading)
         self.graph_tooltip_details.configure(text="\n".join(details))
@@ -2302,28 +2477,31 @@ class GenealogyApp(ctk.CTk):
         if person is None:
             return
         self.hover_job = None
-        missing = "neuvedeno"
-        gender_labels = {"male": "muž", "female": "žena"}
+        missing = t("not set")
+        gender_labels = {"male": t("male"), "female": t("female")}
         details = [
-            f"Narození: {format_life_date(person.get('birth'), '*') or missing}",
-            f"Úmrtí: {format_life_date(person.get('death'), '†') or missing}",
-            f"Rodné příjmení: {person.get('maidenName') or missing}",
-            f"Místo: {person.get('place') or missing}",
-            f"Povolání: {person.get('occupation') or missing}",
-            f"Pohlaví: {gender_labels.get(self.graph_gender_by_id.get(person_id), 'neurčeno')}",
-            f"Rodová linie: {person.get('lineage') or missing}",
-            f"Partner / poznámka: {person.get('spouse') or missing}",
+            t("Birth: {value}", value=format_life_date(person.get("birth"), "*") or missing),
+            t("Death: {value}", value=format_life_date(person.get("death"), "†") or missing),
+            t("Maiden name: {value}", value=person.get("maidenName") or missing),
+            t("Place: {value}", value=person.get("place") or missing),
+            t("Occupation: {value}", value=person.get("occupation") or missing),
+            t(
+                "Gender: {value}",
+                value=gender_labels.get(self.graph_gender_by_id.get(person_id), t("unknown")),
+            ),
+            t("Lineage: {value}", value=self._lineage_label(person.get("lineage")) or missing),
+            t("Partner / note: {value}", value=person.get("spouse") or missing),
         ]
-        for label, field in (("Otec", "fatherId"), ("Matka", "motherId")):
+        for label, field in ((t("Father"), "fatherId"), (t("Mother"), "motherId")):
             parent_id = person.get(field)
             parent = self.store.get_person(parent_id) if parent_id else None
             details.append(
                 f"{label}: {self._display_name(parent) if parent else missing}"
             )
-        details.append(f"Svazky: {self._family_summary(person_id)}")
+        details.append(t("Unions: {value}", value=self._family_summary(person_id)))
         notes = (person.get("notes") or "").strip()
         shortened_notes = notes if len(notes) <= 220 else notes[:217].rstrip() + "…"
-        details.append(f"Poznámky: {shortened_notes or missing}")
+        details.append(t("Notes: {value}", value=shortened_notes or missing))
 
         self.graph_tooltip_heading.configure(text=self._display_name(person))
         self.graph_tooltip_details.configure(text="\n".join(details))
@@ -2366,7 +2544,7 @@ class GenealogyApp(ctk.CTk):
     def _display_name(self, person: dict[str, Any]) -> str:
         return " ".join(
             part for part in (person.get("firstName", ""), person.get("lastName", "")) if part
-        ) or "Nová osoba"
+        ) or t("New person")
 
     def _ordered_people(self) -> list[tuple[dict[str, Any], int]]:
         people = self._all_people()
@@ -2468,14 +2646,14 @@ class GenealogyApp(ctk.CTk):
         for label in labels:
             self.people_list.insert(tk.END, label)
         if not labels:
-            empty_text = "Nic tu není." if not query else "Nic nenalezeno."
+            empty_text = t("Nothing here yet.") if not query else t("No results found.")
             self.people_list.insert(tk.END, empty_text)
             dark = ctk.get_appearance_mode() == "Dark"
             self.people_list.itemconfigure(
                 0, foreground=_theme_color("CTkEntry", "placeholder_text_color", dark)
             )
         self._update_people_selection()
-        self.count_label.configure(text=f"{self.store.count()} osob")
+        self.count_label.configure(text=_people_count_text(self.store.count()))
 
     def _select_initial_person(self) -> None:
         if self.store.root_id:
@@ -2523,11 +2701,11 @@ class GenealogyApp(ctk.CTk):
         self.graph_depth = None
         if not self.graph_show_siblings:
             self.graph_show_siblings = True
-            self.siblings_button.configure(text="Skrýt sourozence")
+            self.siblings_button.configure(text=t("Hide siblings"))
         if not self.graph_show_side_branches:
             self.graph_show_side_branches = True
-            self.side_branches_button.configure(text="Skrýt boční větve")
-        self.depth_menu.set("Úroveň: Vše")
+            self.side_branches_button.configure(text=t("Hide side branches"))
+        self.depth_menu.set(t("Depth: All"))
         self._draw_graph(on_drawn=lambda: self._center_graph_on(person_id))
 
     def _cancel_person_autosave(self) -> None:
@@ -2559,12 +2737,12 @@ class GenealogyApp(ctk.CTk):
         self._clear_detail()
         ctk.CTkLabel(
             self.detail_frame,
-            text="Váš rodokmen je zatím prázdný",
+            text=t("Your family tree is empty"),
             font=ctk.CTkFont(size=23, weight="bold"),
         ).grid(row=0, column=0, padx=25, pady=(70, 10))
         ctk.CTkLabel(
             self.detail_frame,
-            text="Přidejte první osobu nebo načtěte existující JSON zálohu.",
+            text=t("Add the first person or import an existing JSON backup."),
             text_color="gray",
         ).grid(row=1, column=0, padx=25, pady=5)
 
@@ -2600,7 +2778,9 @@ class GenealogyApp(ctk.CTk):
         )
         self.person_heading.grid(row=0, column=0, columnspan=2, sticky="ew")
         heading.bind("<Configure>", self._resize_person_heading)
-        root_text = "Kořenová osoba" if person["id"] == self.store.root_id else "Nastavit jako kořen"
+        root_text = (
+            t("Root person") if person["id"] == self.store.root_id else t("Set as root")
+        )
         self.root_button = ctk.CTkButton(
             heading,
             text=root_text,
@@ -2611,7 +2791,7 @@ class GenealogyApp(ctk.CTk):
         self.root_button.grid(row=1, column=0, padx=0, pady=(6, 0), sticky="w")
         self.autosave_status_label = ctk.CTkLabel(
             heading,
-            text="Změny se ukládají automaticky",
+            text=t("Changes are saved automatically"),
             text_color="gray",
             font=ctk.CTkFont(size=11),
             anchor="e",
@@ -2619,13 +2799,13 @@ class GenealogyApp(ctk.CTk):
         self.autosave_status_label.grid(row=1, column=1, padx=(8, 0), pady=(6, 0), sticky="e")
 
         fields = (
-            ("firstName", "Křestní jméno"),
-            ("lastName", "Příjmení"),
-            ("maidenName", "Rodné příjmení"),
-            ("birth", "Narození"),
-            ("death", "Úmrtí"),
-            ("place", "Místo / obec / farnost"),
-            ("occupation", "Povolání / stav"),
+            ("firstName", t("First name")),
+            ("lastName", t("Last name")),
+            ("maidenName", t("Maiden name")),
+            ("birth", t("Birth")),
+            ("death", t("Death")),
+            ("place", t("Place / town / parish")),
+            ("occupation", t("Occupation / status")),
         )
         fields_frame = ctk.CTkFrame(self.detail_frame, fg_color="transparent")
         fields_frame.grid(row=1, column=0, padx=8, pady=4, sticky="ew")
@@ -2653,18 +2833,18 @@ class GenealogyApp(ctk.CTk):
         gender_frame.grid(row=2, column=0, padx=12, pady=(6, 2), sticky="ew")
         gender_frame.grid_columnconfigure(0, weight=1)
         ctk.CTkLabel(
-            gender_frame, text="Pohlaví", anchor="w"
+            gender_frame, text=t("Gender"), anchor="w"
         ).grid(row=0, column=0, padx=(0, 8), sticky="ew")
-        gender_values = {"": "Neurčeno", "male": "Muž", "female": "Žena"}
+        gender_values = _gender_value_to_label()
         self.gender_menu = ctk.CTkOptionMenu(
             gender_frame,
             width=140,
             values=list(gender_values.values()),
             command=self._on_person_option_changed,
         )
-        self.gender_menu.set(gender_values.get(person["gender"], "Neurčeno"))
+        self.gender_menu.set(gender_values.get(person["gender"], t("Unknown")))
         self.gender_menu.grid(row=0, column=1, sticky="e")
-        ctk.CTkLabel(gender_frame, text="Rodová linie", anchor="w").grid(
+        ctk.CTkLabel(gender_frame, text=t("Lineage"), anchor="w").grid(
             row=1, column=0, padx=(0, 8), pady=(6, 0), sticky="ew"
         )
         self.lineage_menu = ctk.CTkOptionMenu(
@@ -2681,12 +2861,12 @@ class GenealogyApp(ctk.CTk):
         family_frame.grid_columnconfigure(0, weight=1)
         ctk.CTkLabel(
             family_frame,
-            text="Svazky a děti",
+            text=t("Unions and children"),
             font=ctk.CTkFont(weight="bold"),
         ).grid(row=0, column=0, pady=(0, 4), sticky="w")
         ctk.CTkButton(
             family_frame,
-            text="Spravovat svazky…",
+            text=t("Manage unions…"),
             width=136,
             command=self._manage_selected_families,
         ).grid(row=0, column=1, padx=(8, 0), pady=(0, 4), sticky="e")
@@ -2702,11 +2882,11 @@ class GenealogyApp(ctk.CTk):
         parents_frame.grid_columnconfigure(0, weight=1, uniform="parents")
         parents_frame.grid_columnconfigure(1, weight=1, uniform="parents")
         people = self.store.list_people()
-        self.parent_choice_values = [NO_PERSON] + [
+        self.parent_choice_values = [_no_person_label()] + [
             f'{item["id"]} | {self._display_name(item)}' for item in people
         ]
         for column, (field, label) in enumerate(
-            (("fatherId", "Otec"), ("motherId", "Matka"))
+            (("fatherId", t("Father")), ("motherId", t("Mother")))
         ):
             parent_frame = ctk.CTkFrame(parents_frame, fg_color="transparent")
             parent_frame.grid(row=0, column=column, padx=4, pady=2, sticky="ew")
@@ -2719,7 +2899,7 @@ class GenealogyApp(ctk.CTk):
                 self,
                 people,
                 selected_id=person.get(field),
-                title=f"Vybrat osobu — {label.lower()}",
+                title=t("Select person — {label}", label=label.lower()),
                 on_change=self._on_person_option_changed,
             )
             picker.grid(row=1, column=0, padx=4, pady=(0, 4), sticky="ew")
@@ -2728,7 +2908,7 @@ class GenealogyApp(ctk.CTk):
         notes_frame = ctk.CTkFrame(self.detail_frame, fg_color="transparent")
         notes_frame.grid(row=5, column=0, padx=12, pady=(6, 2), sticky="ew")
         notes_frame.grid_columnconfigure(0, weight=1)
-        ctk.CTkLabel(notes_frame, text="Genealogické poznámky").grid(
+        ctk.CTkLabel(notes_frame, text=t("Genealogical notes")).grid(
             row=0, column=0, pady=(0, 3), sticky="w"
         )
         self.notes_field = ctk.CTkTextbox(notes_frame, height=115)
@@ -2745,12 +2925,12 @@ class GenealogyApp(ctk.CTk):
         photos_header.grid_columnconfigure(0, weight=1)
         ctk.CTkLabel(
             photos_header,
-            text="Fotografie osoby",
+            text=t("Person's photos"),
             font=ctk.CTkFont(weight="bold"),
         ).grid(row=0, column=0, padx=4, pady=(0, 4), sticky="w")
         ctk.CTkButton(
             photos_header,
-            text="Přiřadit fotografii…",
+            text=t("Assign photo…"),
             width=150,
             command=self._open_selected_person_photo_picker,
         ).grid(row=0, column=1, padx=4, pady=(0, 4), sticky="e")
@@ -2769,28 +2949,28 @@ class GenealogyApp(ctk.CTk):
         self._detail_actions_layout = None
         father_btn = ctk.CTkButton(
             actions,
-            text="+ Otec",
+            text=t("+ Father"),
             width=84,
             command=lambda: self._add_relative("father"),
         )
         mother_btn = ctk.CTkButton(
             actions,
-            text="+ Matka",
+            text=t("+ Mother"),
             width=88,
             command=lambda: self._add_relative("mother"),
         )
         sibling_btn = ctk.CTkButton(
             actions,
-            text="+ Sourozenec",
+            text=t("+ Sibling"),
             width=116,
             command=lambda: self._add_relative("sibling"),
         )
         child_btn = ctk.CTkButton(
-            actions, text="+ Potomek", width=102, command=self._add_selected_child
+            actions, text=t("+ Child"), width=102, command=self._add_selected_child
         )
         delete_btn = ctk.CTkButton(
             actions,
-            text="Smazat osobu",
+            text=t("Delete person"),
             width=116,
             fg_color="#a64242",
             hover_color="#873737",
@@ -2810,7 +2990,7 @@ class GenealogyApp(ctk.CTk):
         relatives_text = " · ".join(self._display_name(item) for item in siblings)
         self.siblings_label = ctk.CTkLabel(
             self.detail_frame,
-            text=f"Sourozenci: {relatives_text}" if relatives_text else "",
+            text=t("Siblings: {names}", names=relatives_text) if relatives_text else "",
             text_color="gray",
             anchor="w",
             justify="left",
@@ -2830,7 +3010,7 @@ class GenealogyApp(ctk.CTk):
         photos = self.store.list_person_photos(person_id)
         if not photos:
             ctk.CTkLabel(
-                container, text="K této osobě zatím nejsou přiřazeny fotografie."
+                container, text=t("No photos are assigned to this person yet.")
             ).grid(row=0, column=0, padx=8, pady=12)
             return
 
@@ -2872,7 +3052,7 @@ class GenealogyApp(ctk.CTk):
             if preview is None:
                 preview_button = ctk.CTkButton(
                     card,
-                    text="Náhled nelze načíst",
+                    text=t("Cannot load preview"),
                     width=136,
                     height=94,
                     command=lambda photo_id=photo_info["id"], pid=person_id: self._show_person_photo(
@@ -2900,7 +3080,7 @@ class GenealogyApp(ctk.CTk):
             ).grid(row=1, column=0, padx=4, pady=(0, 5), sticky="ew")
             ctk.CTkButton(
                 card,
-                text="Upravit výřez",
+                text=t("Edit crop"),
                 height=25,
                 command=lambda photo_id=photo_info["id"], pid=person_id: self._edit_person_photo(
                     photo_id, pid
@@ -2908,7 +3088,7 @@ class GenealogyApp(ctk.CTk):
             ).grid(row=2, column=0, padx=5, pady=(0, 4), sticky="ew")
             ctk.CTkButton(
                 card,
-                text="Odebrat",
+                text=t("Remove"),
                 height=25,
                 fg_color="#a64242",
                 hover_color="#873737",
@@ -2921,8 +3101,11 @@ class GenealogyApp(ctk.CTk):
         if self.store is None:
             return
         if not messagebox.askyesno(
-            "Odebrat fotografii",
-            "Odebrat tuto fotografii od osoby? Samotná fotografie zůstane uložená v galerii rodokmenu.",
+            t("Remove photo"),
+            t(
+                "Remove this photo from the person? The photo itself will remain "
+                "in the family tree gallery."
+            ),
             parent=self,
         ):
             return
@@ -2955,8 +3138,8 @@ class GenealogyApp(ctk.CTk):
         person = self.store.get_person(person_id)
         if photo is None or person is None:
             messagebox.showerror(
-                "Fotografii nelze zobrazit",
-                "Fotografie nebo osoba již v databázi není.",
+                t("Cannot display photo"),
+                t("The photo or person is no longer in the database."),
                 parent=self,
             )
             return
@@ -2965,8 +3148,8 @@ class GenealogyApp(ctk.CTk):
         )
         if annotation is None:
             messagebox.showerror(
-                "Fotografii nelze zobrazit",
-                "Pro tuto osobu není na fotografii uložený výřez.",
+                t("Cannot display photo"),
+                t("No crop region is saved for this person on this photo."),
                 parent=self,
             )
             return
@@ -2974,7 +3157,7 @@ class GenealogyApp(ctk.CTk):
             with Image.open(BytesIO(photo["imageData"])) as source:
                 original = source.convert("RGB")
         except (OSError, UnidentifiedImageError) as error:
-            messagebox.showerror("Fotografii nelze zobrazit", str(error), parent=self)
+            messagebox.showerror(t("Cannot display photo"), str(error), parent=self)
             return
 
         screen_width = max(500, self.winfo_screenwidth() - 100)
@@ -3022,7 +3205,7 @@ class GenealogyApp(ctk.CTk):
             fill="#ffb74d",
             font=("TkDefaultFont", 11, "bold"),
         )
-        ctk.CTkButton(window, text="Zavřít", command=window.destroy).grid(
+        ctk.CTkButton(window, text=t("Close"), command=window.destroy).grid(
             row=2, column=0, padx=14, pady=(4, 12), sticky="e"
         )
         window.bind("<Escape>", lambda _event: window.destroy())
@@ -3039,21 +3222,21 @@ class GenealogyApp(ctk.CTk):
                 self.person_heading.configure(text=self._display_name(person))
             if self.autosave_status_label is not None:
                 self.autosave_status_label.configure(
-                    text="Změny se ukládají automaticky"
+                    text=t("Changes are saved automatically")
                 )
             self._refresh_person_families(person["id"])
             if self.root_button is not None:
                 is_root = person["id"] == self.store.root_id
                 self.root_button.configure(
-                    text="Kořenová osoba" if is_root else "Nastavit jako kořen",
+                    text=t("Root person") if is_root else t("Set as root"),
                     state="disabled" if is_root else "normal",
                 )
             for field, entry in self.person_fields.items():
                 entry.delete(0, "end")
                 entry.insert(0, person.get(field) or "")
-            gender_labels = {"": "Neurčeno", "male": "Muž", "female": "Žena"}
+            gender_labels = _gender_value_to_label()
             if self.gender_menu is not None:
-                self.gender_menu.set(gender_labels.get(person.get("gender"), "Neurčeno"))
+                self.gender_menu.set(gender_labels.get(person.get("gender"), t("Unknown")))
             if self.lineage_menu is not None:
                 self.lineage_menu.configure(
                     values=self._lineage_labels(person.get("lineage"))
@@ -3079,18 +3262,18 @@ class GenealogyApp(ctk.CTk):
             if sibling_id in people_by_id
         )
         if relatives_text:
-            self.siblings_label.configure(text=f"Sourozenci: {relatives_text}")
+            self.siblings_label.configure(text=t("Siblings: {names}", names=relatives_text))
             self.siblings_label.grid()
         else:
             self.siblings_label.grid_remove()
 
     def _family_summary(self, person_id: str) -> str:
         type_labels = {
-            "marriage": "manželství",
-            "partnership": "partnerství",
-            "unmarried": "nesezdaný vztah",
-            "biological": "biologický pár",
-            "unknown": "typ svazku neupřesněn",
+            "marriage": t("marriage"),
+            "partnership": t("partnership"),
+            "unmarried": t("unmarried union"),
+            "biological": t("biological pair"),
+            "unknown": t("union type unspecified"),
         }
         people_by_id = {person["id"]: person for person in self.store.list_people()}
         summaries = []
@@ -3103,17 +3286,21 @@ class GenealogyApp(ctk.CTk):
                 else family["partner1Id"]
             )
             partner = people_by_id.get(partner_id) if partner_id else None
-            partner_name = self._display_name(partner) if partner else "partner neuveden"
+            partner_name = self._display_name(partner) if partner else t("partner not set")
             child_names = [
                 self._display_name(child)
                 for item in family["children"]
                 if (child := people_by_id.get(item["childId"])) is not None
             ]
-            children = f" · děti: {', '.join(child_names)}" if child_names else ""
-            summaries.append(
-                f"{partner_name} · {type_labels.get(family['unionType'], 'typ neznámý')}{children}"
+            children = (
+                t(" · children: {names}", names=", ".join(child_names))
+                if child_names
+                else ""
             )
-        return "\n".join(summaries) if summaries else "Zatím není zadaný žádný svazek."
+            summaries.append(
+                f"{partner_name} · {type_labels.get(family['unionType'], t('unknown type'))}{children}"
+            )
+        return "\n".join(summaries) if summaries else t("No union has been added yet.")
 
     def _refresh_person_families(self, person_id: str) -> None:
         container = self.family_links_container
@@ -3132,7 +3319,7 @@ class GenealogyApp(ctk.CTk):
         if not partner_families:
             empty_label = ctk.CTkLabel(
                 container,
-                text="Zatím není zadaný žádný svazek.",
+                text=t("No union has been added yet."),
                 text_color="gray",
                 anchor="w",
                 justify="left",
@@ -3140,6 +3327,7 @@ class GenealogyApp(ctk.CTk):
             empty_label.grid(row=0, column=0, sticky="ew")
             return
 
+        union_names = _union_type_names()
         wrap = max(120, self._detail_viewport_width() - 135)
         for index, family in enumerate(partner_families):
             family_id = family["id"]
@@ -3149,8 +3337,8 @@ class GenealogyApp(ctk.CTk):
                 else family["partner1Id"]
             )
             partner = people_by_id.get(partner_id) if partner_id else None
-            partner_name = self._display_name(partner) if partner else "Partner neuveden"
-            union_label = UNION_TYPE_NAMES.get(family["unionType"], "Neupřesněno")
+            partner_name = self._display_name(partner) if partner else t("Partner not set")
+            union_label = union_names.get(family["unionType"], t("Unspecified"))
             child_names = [
                 self._display_name(child)
                 for item in family["children"]
@@ -3186,7 +3374,7 @@ class GenealogyApp(ctk.CTk):
             if child_names:
                 children_label = ctk.CTkLabel(
                     card,
-                    text=f"Děti: {', '.join(child_names)}",
+                    text=t("Children: {names}", names=", ".join(child_names)),
                     text_color="gray",
                     font=ctk.CTkFont(size=12),
                     anchor="w",
@@ -3200,7 +3388,7 @@ class GenealogyApp(ctk.CTk):
 
             ctk.CTkButton(
                 card,
-                text="Upravit",
+                text=t("Edit"),
                 width=66,
                 height=26,
                 command=lambda fid=family_id: self._edit_family_dialog(fid),
@@ -3218,7 +3406,7 @@ class GenealogyApp(ctk.CTk):
             return
 
         dialog = ctk.CTkToplevel(self)
-        dialog.title("Upravit vazbu")
+        dialog.title(t("Edit link"))
         dialog.geometry("540x560")
         dialog.minsize(460, 480)
         dialog.transient(self)
@@ -3229,20 +3417,32 @@ class GenealogyApp(ctk.CTk):
         people = self.store.list_people()
         people_by_id = {person["id"]: person for person in people}
         is_sibling_group = family.get("kind") == "sibling_group"
+        union_labels = _union_type_labels()
+        union_names = _union_type_names()
+        role_labels = _parent_role_labels()
+        role_names = _parent_role_names()
+        child_labels = _child_relationship_labels()
+        child_names = _child_relationship_names()
 
         header = ctk.CTkFrame(dialog, fg_color="transparent")
         header.grid(row=0, column=0, padx=18, pady=(16, 8), sticky="ew")
         header.grid_columnconfigure(0, weight=1)
         ctk.CTkLabel(
             header,
-            text="Úprava sourozenecké vazby" if is_sibling_group else "Úprava vazby / svazku",
+            text=t("Edit sibling link") if is_sibling_group else t("Edit link / union"),
             font=ctk.CTkFont(size=20, weight="bold"),
             anchor="w",
         ).grid(row=0, column=0, sticky="ew")
         subtitle = (
-            "Sourozenecká skupina bez zadaných rodičů. Přiřazením partnera ji lze převést na svazek."
+            t(
+                "Sibling group without parents. Assigning a partner converts it "
+                "into a union."
+            )
             if is_sibling_group
-            else "Zvolte typ svazku (manželství, partnerství apod.), partnery a jejich děti."
+            else t(
+                "Choose the union type (marriage, partnership, etc.), partners, "
+                "and their children."
+            )
         )
         ctk.CTkLabel(
             header,
@@ -3259,42 +3459,42 @@ class GenealogyApp(ctk.CTk):
         form.grid_columnconfigure(1, weight=1)
 
         ctk.CTkLabel(
-            form, text="Typ vazby / svazku", font=ctk.CTkFont(weight="bold")
+            form, text=t("Link / union type"), font=ctk.CTkFont(weight="bold")
         ).grid(row=0, column=0, columnspan=2, padx=12, pady=(10, 3), sticky="w")
-        union_type_menu = ctk.CTkOptionMenu(form, values=list(UNION_TYPE_LABELS))
-        union_type_menu.set(UNION_TYPE_NAMES.get(family["unionType"], "Neupřesněno"))
+        union_type_menu = ctk.CTkOptionMenu(form, values=list(union_labels))
+        union_type_menu.set(union_names.get(family["unionType"], t("Unspecified")))
         union_type_menu.grid(row=1, column=0, columnspan=2, padx=12, pady=(0, 10), sticky="ew")
 
-        ctk.CTkLabel(form, text="Partner 1").grid(row=2, column=0, padx=(12, 6), pady=(2, 2), sticky="w")
-        ctk.CTkLabel(form, text="Role").grid(row=2, column=1, padx=(6, 12), pady=(2, 2), sticky="w")
+        ctk.CTkLabel(form, text=t("Partner 1")).grid(row=2, column=0, padx=(12, 6), pady=(2, 2), sticky="w")
+        ctk.CTkLabel(form, text=t("Role")).grid(row=2, column=1, padx=(6, 12), pady=(2, 2), sticky="w")
         partner1_picker = PersonPicker(
             form,
             self,
             people,
             selected_id=family["partner1Id"],
-            title="Vybrat partnera 1",
+            title=t("Select partner 1"),
         )
         partner1_picker.grid(row=3, column=0, padx=(12, 6), pady=(0, 8), sticky="ew")
         partner1_role_menu = ctk.CTkOptionMenu(
-            form, width=110, values=list(PARENT_ROLE_LABELS)
+            form, width=110, values=list(role_labels)
         )
-        partner1_role_menu.set(PARENT_ROLE_NAMES.get(family["partner1Role"], "Rodič"))
+        partner1_role_menu.set(role_names.get(family["partner1Role"], t("Parent")))
         partner1_role_menu.grid(row=3, column=1, padx=(6, 12), pady=(0, 8), sticky="ew")
 
-        ctk.CTkLabel(form, text="Partner 2").grid(row=4, column=0, padx=(12, 6), pady=(2, 2), sticky="w")
-        ctk.CTkLabel(form, text="Role").grid(row=4, column=1, padx=(6, 12), pady=(2, 2), sticky="w")
+        ctk.CTkLabel(form, text=t("Partner 2")).grid(row=4, column=0, padx=(12, 6), pady=(2, 2), sticky="w")
+        ctk.CTkLabel(form, text=t("Role")).grid(row=4, column=1, padx=(6, 12), pady=(2, 2), sticky="w")
         partner2_picker = PersonPicker(
             form,
             self,
             people,
             selected_id=family["partner2Id"],
-            title="Vybrat partnera 2",
+            title=t("Select partner 2"),
         )
         partner2_picker.grid(row=5, column=0, padx=(12, 6), pady=(0, 12), sticky="ew")
         partner2_role_menu = ctk.CTkOptionMenu(
-            form, width=110, values=list(PARENT_ROLE_LABELS)
+            form, width=110, values=list(role_labels)
         )
-        partner2_role_menu.set(PARENT_ROLE_NAMES.get(family["partner2Role"], "Rodič"))
+        partner2_role_menu.set(role_names.get(family["partner2Role"], t("Parent")))
         partner2_role_menu.grid(row=5, column=1, padx=(6, 12), pady=(0, 12), sticky="ew")
 
         children_section = ctk.CTkFrame(dialog)
@@ -3303,7 +3503,7 @@ class GenealogyApp(ctk.CTk):
         children_section.grid_rowconfigure(1, weight=1)
         ctk.CTkLabel(
             children_section,
-            text="Sourozenci ve skupině" if is_sibling_group else "Děti v této vazbě",
+            text=t("Siblings in group") if is_sibling_group else t("Children in this link"),
             font=ctk.CTkFont(weight="bold"),
         ).grid(row=0, column=0, columnspan=3, padx=12, pady=(10, 4), sticky="w")
 
@@ -3327,13 +3527,13 @@ class GenealogyApp(ctk.CTk):
             self,
             people,
             allow_empty=True,
-            title="Přidat dítě do vazby",
+            title=t("Add child to link"),
         )
         add_child_picker.grid(row=2, column=0, padx=(12, 4), pady=(0, 10), sticky="ew")
         child_rel_menu = ctk.CTkOptionMenu(
-            children_section, width=122, values=list(CHILD_RELATIONSHIP_LABELS)
+            children_section, width=122, values=list(child_labels)
         )
-        child_rel_menu.set("Biologické")
+        child_rel_menu.set(t("Biological"))
         child_rel_menu.grid(row=2, column=1, padx=4, pady=(0, 10), sticky="ew")
 
         def sync_app() -> None:
@@ -3356,7 +3556,9 @@ class GenealogyApp(ctk.CTk):
                 child_ids.append(cid)
                 child = people_by_id.get(cid)
                 name = self._display_name(child) if child else cid
-                rel = CHILD_RELATIONSHIP_NAMES.get(item["relationshipType"], "Neupřesněné")
+                rel = child_names.get(
+                    item["relationshipType"], t("Unspecified relationship")
+                )
                 children_list.insert(tk.END, f"{name} — {rel}")
 
         def add_child() -> None:
@@ -3367,12 +3569,12 @@ class GenealogyApp(ctk.CTk):
                 self.store.add_family_child(
                     family_id,
                     child_id,
-                    CHILD_RELATIONSHIP_LABELS[child_rel_menu.get()],
+                    child_labels[child_rel_menu.get()],
                 )
             except (ValueError, sqlite3.Error) as error:
-                messagebox.showerror("Nelze přidat dítě", str(error), parent=dialog)
+                messagebox.showerror(t("Cannot add child"), str(error), parent=dialog)
                 return
-            add_child_picker.set(NO_PERSON)
+            add_child_picker.set(_no_person_label())
             refresh_children()
             sync_app()
 
@@ -3388,11 +3590,11 @@ class GenealogyApp(ctk.CTk):
             sync_app()
 
         ctk.CTkButton(
-            children_section, text="Přidat", width=72, command=add_child
+            children_section, text=t("Add"), width=72, command=add_child
         ).grid(row=2, column=2, padx=(4, 12), pady=(0, 10))
         ctk.CTkButton(
             children_section,
-            text="Odebrat vybrané dítě",
+            text=t("Remove selected child"),
             fg_color="transparent",
             border_width=1,
             text_color=("gray10", "gray90"),
@@ -3406,21 +3608,24 @@ class GenealogyApp(ctk.CTk):
                     {
                         "partner1Id": self._choice_id(partner1_picker.get()),
                         "partner2Id": self._choice_id(partner2_picker.get()),
-                        "unionType": UNION_TYPE_LABELS[union_type_menu.get()],
-                        "partner1Role": PARENT_ROLE_LABELS[partner1_role_menu.get()],
-                        "partner2Role": PARENT_ROLE_LABELS[partner2_role_menu.get()],
+                        "unionType": union_labels[union_type_menu.get()],
+                        "partner1Role": role_labels[partner1_role_menu.get()],
+                        "partner2Role": role_labels[partner2_role_menu.get()],
                     },
                 )
             except (ValueError, sqlite3.Error) as error:
-                messagebox.showerror("Nelze uložit vazbu", str(error), parent=dialog)
+                messagebox.showerror(t("Cannot save link"), str(error), parent=dialog)
                 return
             sync_app()
             dialog.destroy()
 
         def delete_link() -> None:
             if not messagebox.askyesno(
-                "Odstranit vazbu",
-                "Opravdu chcete odstranit tuto vazbu? Osoby samotné zůstanou v rodokmenu.",
+                t("Delete link"),
+                t(
+                    "Are you sure you want to delete this link? The people "
+                    "themselves will remain in the family tree."
+                ),
                 parent=dialog,
             ):
                 return
@@ -3433,7 +3638,7 @@ class GenealogyApp(ctk.CTk):
         footer.grid_columnconfigure(1, weight=1)
         ctk.CTkButton(
             footer,
-            text="Odstranit vazbu",
+            text=t("Delete link"),
             width=126,
             fg_color="#a64242",
             hover_color="#873737",
@@ -3441,7 +3646,7 @@ class GenealogyApp(ctk.CTk):
         ).grid(row=0, column=0, sticky="w")
         ctk.CTkButton(
             footer,
-            text="Zrušit",
+            text=t("Cancel"),
             width=90,
             fg_color="transparent",
             border_width=1,
@@ -3449,7 +3654,7 @@ class GenealogyApp(ctk.CTk):
             command=dialog.destroy,
         ).grid(row=0, column=2, padx=(0, 8))
         ctk.CTkButton(
-            footer, text="Uložit", width=104, command=save_changes
+            footer, text=t("Save"), width=104, command=save_changes
         ).grid(row=0, column=3)
 
         dialog.bind("<Escape>", lambda _event: dialog.destroy())
@@ -3462,7 +3667,7 @@ class GenealogyApp(ctk.CTk):
         self._flush_person_autosave()
 
         dialog = ctk.CTkToplevel(self)
-        dialog.title("Správa svazků a dětí")
+        dialog.title(t("Manage unions and children"))
         dialog.geometry("820x620")
         dialog.minsize(720, 540)
         dialog.transient(self)
@@ -3470,24 +3675,12 @@ class GenealogyApp(ctk.CTk):
         dialog.grid_columnconfigure(0, weight=1)
         dialog.grid_rowconfigure(1, weight=1)
 
-        type_labels = {
-            "Manželství": "marriage",
-            "Partnerství": "partnership",
-            "Nesezdaný vztah": "unmarried",
-            "Biologický pár": "biological",
-            "Neupřesněno": "unknown",
-        }
-        type_names = {value: label for label, value in type_labels.items()}
-        role_labels = {"Otec": "father", "Matka": "mother", "Rodič": "parent"}
-        role_names = {value: label for label, value in role_labels.items()}
-        child_labels = {
-            "Biologické": "biological",
-            "Adoptované": "adopted",
-            "Pěstounské": "foster",
-            "Nevlastní": "step",
-            "Neupřesněné": "unknown",
-        }
-        child_names = {value: label for label, value in child_labels.items()}
+        type_labels = _union_type_labels()
+        type_names = _union_type_names()
+        role_labels = _parent_role_labels()
+        role_names = _parent_role_names()
+        child_labels = _child_relationship_labels()
+        child_names = _child_relationship_names()
         person_choices = self._parent_choices()
         people_by_id = {person["id"]: person for person in self.store.list_people()}
 
@@ -3495,7 +3688,7 @@ class GenealogyApp(ctk.CTk):
         list_panel.grid(row=0, column=0, padx=12, pady=12, sticky="ew")
         list_panel.grid_columnconfigure(0, weight=1)
         ctk.CTkLabel(
-            list_panel, text="Svazky vybrané osoby", font=ctk.CTkFont(weight="bold")
+            list_panel, text=t("Unions of selected person"), font=ctk.CTkFont(weight="bold")
         ).grid(row=0, column=0, padx=10, pady=(8, 4), sticky="w")
         dark = ctk.get_appearance_mode() == "Dark"
         family_list = tk.Listbox(
@@ -3522,7 +3715,7 @@ class GenealogyApp(ctk.CTk):
         for column in range(2):
             partners_panel.grid_columnconfigure(column, weight=1)
         ctk.CTkLabel(
-            partners_panel, text="Partneři a typ svazku", font=ctk.CTkFont(weight="bold")
+            partners_panel, text=t("Partners and union type"), font=ctk.CTkFont(weight="bold")
         ).grid(row=0, column=0, columnspan=2, padx=10, pady=(2, 4), sticky="w")
 
         def add_menu(
@@ -3554,7 +3747,7 @@ class GenealogyApp(ctk.CTk):
                 self,
                 list(people_by_id.values()),
                 selected_id=selected_id,
-                title=f"Vybrat osobu — {label.lower()}",
+                title=t("Select person — {label}", label=label.lower()),
             )
             picker.grid(
                 row=row + 1, column=column, padx=10, pady=(0, 5), sticky="ew"
@@ -3562,31 +3755,31 @@ class GenealogyApp(ctk.CTk):
             return picker
 
         partner1_menu = add_person_picker(
-            "Partner 1", 1, 0, person_id, parent_frame=partners_panel
+            t("Partner 1"), 1, 0, person_id, parent_frame=partners_panel
         )
         partner2_menu = add_person_picker(
-            "Partner 2", 1, 1, parent_frame=partners_panel
+            t("Partner 2"), 1, 1, parent_frame=partners_panel
         )
         union_type_menu = add_menu(
-            "Typ svazku", 3, 0, list(type_labels), parent_frame=partners_panel
+            t("Union type"), 3, 0, list(type_labels), parent_frame=partners_panel
         )
         partner1_role_menu = add_menu(
-            "Role partnera 1", 3, 1, list(role_labels), parent_frame=partners_panel
+            t("Partner 1 role"), 3, 1, list(role_labels), parent_frame=partners_panel
         )
         partner2_role_menu = add_menu(
-            "Role partnera 2", 5, 0, list(role_labels), parent_frame=partners_panel
+            t("Partner 2 role"), 5, 0, list(role_labels), parent_frame=partners_panel
         )
         partner1_menu.set(self._person_choice(person_id, person_choices))
-        partner2_menu.set(NO_PERSON)
-        union_type_menu.set("Neupřesněno")
-        partner1_role_menu.set("Rodič")
-        partner2_role_menu.set("Rodič")
+        partner2_menu.set(_no_person_label())
+        union_type_menu.set(t("Unspecified"))
+        partner1_role_menu.set(t("Parent"))
+        partner2_role_menu.set(t("Parent"))
 
         children_panel = ctk.CTkFrame(form, fg_color="transparent")
         children_panel.grid(row=0, column=1, padx=8, pady=8, sticky="nsew")
         children_panel.grid_columnconfigure(0, weight=1)
         ctk.CTkLabel(
-            children_panel, text="Děti ve svazku", font=ctk.CTkFont(weight="bold")
+            children_panel, text=t("Children in union"), font=ctk.CTkFont(weight="bold")
         ).grid(row=0, column=0, pady=(0, 4), sticky="w")
         child_list = tk.Listbox(
             children_panel,
@@ -3602,15 +3795,15 @@ class GenealogyApp(ctk.CTk):
         child_list.grid(row=1, column=0, pady=(0, 6), sticky="ew")
         child_ids: list[str] = []
         child_menu = add_person_picker(
-            "Přidat dítě", 3, 0, parent_frame=children_panel
+            t("Add child"), 3, 0, parent_frame=children_panel
         )
         relation_menu = add_menu(
-            "Vztah k dítěti", 5, 0, list(child_labels), parent_frame=children_panel
+            t("Relationship to child"), 5, 0, list(child_labels), parent_frame=children_panel
         )
         primary_var = ctk.BooleanVar(value=False)
         ctk.CTkCheckBox(
             children_panel,
-            text="Nastavit jako primární rodiče",
+            text=t("Set as primary parents"),
             variable=primary_var,
         ).grid(row=7, column=0, pady=4, sticky="w")
 
@@ -3639,9 +3832,9 @@ class GenealogyApp(ctk.CTk):
                 return
             partner1_menu.set(self._person_choice(family["partner1Id"], person_choices))
             partner2_menu.set(self._person_choice(family["partner2Id"], person_choices))
-            union_type_menu.set(type_names.get(family["unionType"], "Neupřesněno"))
-            partner1_role_menu.set(role_names.get(family["partner1Role"], "Rodič"))
-            partner2_role_menu.set(role_names.get(family["partner2Role"], "Rodič"))
+            union_type_menu.set(type_names.get(family["unionType"], t("Unspecified")))
+            partner1_role_menu.set(role_names.get(family["partner1Role"], t("Parent")))
+            partner2_role_menu.set(role_names.get(family["partner2Role"], t("Parent")))
             child_list.delete(0, tk.END)
             child_ids.clear()
             for child in family["children"]:
@@ -3649,11 +3842,11 @@ class GenealogyApp(ctk.CTk):
                 if person is None:
                     continue
                 child_ids.append(child["childId"])
-                marker = " · primární" if child["isPrimary"] else ""
+                marker = t(" · primary") if child["isPrimary"] else ""
                 child_list.insert(
                     tk.END,
                     f'{self._display_name(person)} · '
-                    f'{child_names.get(child["relationshipType"], "Neupřesněné")}{marker}',
+                    f'{child_names.get(child["relationshipType"], t("Unspecified relationship"))}{marker}',
                 )
 
         def refresh_families(select_id: str | None = None) -> None:
@@ -3671,8 +3864,8 @@ class GenealogyApp(ctk.CTk):
                 family_list.insert(
                     tk.END,
                     f'{first_name} + {second_name} · '
-                    f'{type_names.get(family["unionType"], "Neupřesněno")} · '
-                    f'{len(family["children"])} dětí',
+                    f'{type_names.get(family["unionType"], t("Unspecified"))} · '
+                    f'{_children_count_text(len(family["children"]))}',
                 )
             if select_id in family_ids:
                 index = family_ids.index(select_id)
@@ -3693,7 +3886,7 @@ class GenealogyApp(ctk.CTk):
                     partner1_role="parent",
                 )
             except (ValueError, sqlite3.Error) as error:
-                messagebox.showerror("Nelze vytvořit svazek", str(error), parent=dialog)
+                messagebox.showerror(t("Cannot create union"), str(error), parent=dialog)
                 return
             refresh_families(new_id)
             refresh_app()
@@ -3713,7 +3906,7 @@ class GenealogyApp(ctk.CTk):
                     },
                 )
             except (ValueError, sqlite3.Error) as error:
-                messagebox.showerror("Nelze uložit svazek", str(error), parent=dialog)
+                messagebox.showerror(t("Cannot save union"), str(error), parent=dialog)
                 return
             refresh_families(active_family_id)
             refresh_app()
@@ -3722,15 +3915,15 @@ class GenealogyApp(ctk.CTk):
             if active_family_id is None:
                 return
             if not messagebox.askyesno(
-                "Odstranit svazek",
-                "Opravdu odstranit tento svazek a jeho vazby na děti?",
+                t("Delete union"),
+                t("Are you sure you want to delete this union and its child links?"),
                 parent=dialog,
             ):
                 return
             try:
                 self.store.delete_family(active_family_id)
             except sqlite3.Error as error:
-                messagebox.showerror("Nelze odstranit svazek", str(error), parent=dialog)
+                messagebox.showerror(t("Cannot delete union"), str(error), parent=dialog)
                 return
             refresh_families()
             refresh_app()
@@ -3738,12 +3931,14 @@ class GenealogyApp(ctk.CTk):
         def add_child() -> None:
             if active_family_id is None:
                 messagebox.showerror(
-                    "Není vybrán svazek", "Nejprve vyberte nebo vytvořte svazek.", parent=dialog
+                    t("No union selected"),
+                    t("Select or create a union first."),
+                    parent=dialog,
                 )
                 return
             child_id = self._choice_id(child_menu.get())
             if child_id is None:
-                messagebox.showerror("Chybí dítě", "Vyberte osobu.", parent=dialog)
+                messagebox.showerror(t("Missing child"), t("Select a person."), parent=dialog)
                 return
             try:
                 self.store.add_family_child(
@@ -3753,7 +3948,7 @@ class GenealogyApp(ctk.CTk):
                     primary_var.get(),
                 )
             except (ValueError, sqlite3.Error) as error:
-                messagebox.showerror("Nelze přidat dítě", str(error), parent=dialog)
+                messagebox.showerror(t("Cannot add child"), str(error), parent=dialog)
                 return
             refresh_families(active_family_id)
             refresh_app()
@@ -3770,27 +3965,29 @@ class GenealogyApp(ctk.CTk):
 
         family_list.bind("<<ListboxSelect>>", lambda _event: load_family())
         ctk.CTkButton(
-            list_panel, text="Nový svazek", command=create_family
+            list_panel, text=t("New union"), command=create_family
         ).grid(row=2, column=0, padx=10, pady=(0, 8), sticky="w")
         ctk.CTkButton(
-            partners_panel, text="Uložit svazek", command=save_family
+            partners_panel, text=t("Save union"), command=save_family
         ).grid(row=7, column=0, columnspan=2, padx=10, pady=8, sticky="ew")
         ctk.CTkButton(
             partners_panel,
-            text="Odstranit svazek",
+            text=t("Delete union"),
             fg_color="#a64242",
             hover_color="#873737",
             command=delete_family,
         ).grid(row=8, column=0, columnspan=2, padx=10, pady=4, sticky="ew")
         ctk.CTkButton(
-            children_panel, text="Přidat dítě", command=add_child
+            children_panel, text=t("Add child"), command=add_child
         ).grid(row=8, column=0, pady=4, sticky="ew")
         ctk.CTkButton(
-            children_panel, text="Odebrat vybrané dítě", command=remove_child
+            children_panel, text=t("Remove selected child"), command=remove_child
         ).grid(row=9, column=0, pady=4, sticky="ew")
         ctk.CTkLabel(
             children_panel,
-            text="Vazbu dítěte lze označit jako biologickou, adoptivní, pěstounskou nebo nevlastní.",
+            text=t(
+                "A child link can be marked as biological, adopted, foster, or stepchild."
+            ),
             text_color="gray",
             wraplength=320,
             justify="left",
@@ -3798,7 +3995,7 @@ class GenealogyApp(ctk.CTk):
         refresh_families()
 
     def _parent_choices(self) -> list[str]:
-        choices = [NO_PERSON]
+        choices = [_no_person_label()]
         for person in self.store.list_people():
             choices.append(f'{person["id"]} | {self._display_name(person)}')
         self.parent_choice_values = choices
@@ -3806,16 +4003,17 @@ class GenealogyApp(ctk.CTk):
 
     def _sync_parent_choices(self) -> None:
         people = self.store.list_people()
-        self.parent_choice_values = [NO_PERSON] + [
+        self.parent_choice_values = [_no_person_label()] + [
             f'{person["id"]} | {self._display_name(person)}' for person in people
         ]
         for picker in self.parent_menus.values():
             picker.set_people(people)
 
     def _person_choice(self, person_id: str | None, choices: list[str]) -> str:
+        empty = _no_person_label()
         if not person_id:
-            return NO_PERSON
-        return next((choice for choice in choices if choice.startswith(f"{person_id} | ")), NO_PERSON)
+            return empty
+        return next((choice for choice in choices if choice.startswith(f"{person_id} | ")), empty)
 
     @staticmethod
     def _choice_id(choice: str) -> str | None:
@@ -3829,7 +4027,7 @@ class GenealogyApp(ctk.CTk):
             self.autosave_status_label is not None
             and self.autosave_status_label.winfo_exists()
         ):
-            self.autosave_status_label.configure(text="Ukládám…")
+            self.autosave_status_label.configure(text=t("Saving…"))
         self.person_autosave_job = self.after(450, self._save_person)
 
     def _flush_person_autosave(self, _event: tk.Event | None = None) -> None:
@@ -3849,7 +4047,7 @@ class GenealogyApp(ctk.CTk):
         values["notes"] = (
             self.notes_field.get("1.0", "end-1c") if self.notes_field else ""
         )
-        gender_labels = {"Neurčeno": "", "Muž": "male", "Žena": "female"}
+        gender_labels = _gender_label_to_value()
         values["gender"] = (
             gender_labels.get(self.gender_menu.get(), "") if self.gender_menu else ""
         )
@@ -3879,13 +4077,13 @@ class GenealogyApp(ctk.CTk):
                 and self.autosave_status_label.winfo_exists()
             ):
                 self.autosave_status_label.configure(
-                    text="Změny se ukládají automaticky"
+                    text=t("Changes are saved automatically")
                 )
             return True
         try:
             self.store.save_person(self.selected_id, values)
         except (ValueError, sqlite3.Error) as error:
-            messagebox.showerror("Nelze uložit osobu", str(error), parent=self)
+            messagebox.showerror(t("Cannot save person"), str(error), parent=self)
             self._populate_person_editor(current)
             return False
         updated = self.store.get_person(self.selected_id)
@@ -3904,7 +4102,7 @@ class GenealogyApp(ctk.CTk):
             self.autosave_status_label is not None
             and self.autosave_status_label.winfo_exists()
         ):
-            self.autosave_status_label.configure(text="Uloženo")
+            self.autosave_status_label.configure(text=t("Saved"))
         return True
 
     def _add_person(self) -> None:
@@ -3922,7 +4120,7 @@ class GenealogyApp(ctk.CTk):
         try:
             person_id = self.store.add_relative(self.selected_id, relation)
         except (ValueError, sqlite3.Error) as error:
-            messagebox.showerror("Nelze přidat osobu", str(error), parent=self)
+            messagebox.showerror(t("Cannot add person"), str(error), parent=self)
             return
         self._sync_parent_choices()
         self._refresh_people()
@@ -3931,24 +4129,26 @@ class GenealogyApp(ctk.CTk):
 
     def _add_child_dialog(self, person: dict[str, Any]) -> None:
         dialog = ctk.CTkToplevel(self)
-        dialog.title("Přidat potomka")
+        dialog.title(t("Add child relative"))
         dialog.geometry("330x175")
         dialog.transient(self)
         dialog.grab_set()
         ctk.CTkLabel(
-            dialog, text="Jakou roli má vybraná osoba jako rodič?"
+            dialog, text=t("What role does the selected person have as a parent?")
         ).pack(padx=18, pady=(22, 10))
-        role = ctk.CTkOptionMenu(dialog, values=["Otec", "Matka"])
-        role.set("Matka" if person["gender"] == "female" else "Otec")
+        father_label = t("Father")
+        mother_label = t("Mother")
+        role = ctk.CTkOptionMenu(dialog, values=[father_label, mother_label])
+        role.set(mother_label if person["gender"] == "female" else father_label)
         role.pack(padx=18, pady=8)
 
         def create_child() -> None:
             try:
                 child_id = self.store.add_relative(
-                    person["id"], "child", "mother" if role.get() == "Matka" else "father"
+                    person["id"], "child", "mother" if role.get() == mother_label else "father"
                 )
             except (ValueError, sqlite3.Error) as error:
-                messagebox.showerror("Nelze přidat potomka", str(error), parent=dialog)
+                messagebox.showerror(t("Cannot add child relative"), str(error), parent=dialog)
                 return
             dialog.destroy()
             self._sync_parent_choices()
@@ -3956,7 +4156,7 @@ class GenealogyApp(ctk.CTk):
             self._select_person(child_id)
             self._draw_graph(preserve_view=True)
 
-        ctk.CTkButton(dialog, text="Přidat", command=create_child).pack(
+        ctk.CTkButton(dialog, text=t("Add"), command=create_child).pack(
             padx=18, pady=(8, 18), fill="x"
         )
 
@@ -3987,8 +4187,8 @@ class GenealogyApp(ctk.CTk):
         if person is None:
             return
         if not messagebox.askyesno(
-            "Smazat osobu",
-            f"Opravdu chcete smazat osobu „{self._display_name(person)}“?",
+            t("Delete person"),
+            t('Are you sure you want to delete "{name}"?', name=self._display_name(person)),
             parent=self,
         ):
             return
@@ -4009,15 +4209,15 @@ class GenealogyApp(ctk.CTk):
 
         window = ctk.CTkToplevel(self)
         self.settings_window = window
-        window.title("Nastavení")
-        window.geometry("580x600")
+        window.title(t("Settings"))
+        window.geometry("600x660")
         window.transient(self)
         window.grid_columnconfigure(0, weight=1)
         window.grid_rowconfigure(1, weight=1)
         window.protocol("WM_DELETE_WINDOW", window.destroy)
 
         ctk.CTkLabel(
-            window, text="Nastavení aplikace", font=ctk.CTkFont(size=23, weight="bold")
+            window, text=t("Application settings"), font=ctk.CTkFont(size=23, weight="bold")
         ).grid(row=0, column=0, padx=24, pady=(20, 10), sticky="w")
         content = ctk.CTkScrollableFrame(window)
         content.grid(row=1, column=0, padx=18, pady=(0, 18), sticky="nsew")
@@ -4029,12 +4229,12 @@ class GenealogyApp(ctk.CTk):
         file_section.grid_columnconfigure(1, weight=1)
         ctk.CTkLabel(
             file_section,
-            text=f"Soubor rodokmenu ({RODOKMEN_EXTENSION})",
+            text=t("Family tree file ({ext})", ext=LINEAGE_EXTENSION),
             font=ctk.CTkFont(size=17, weight="bold"),
         ).grid(row=0, column=0, columnspan=2, padx=14, pady=(12, 4), sticky="w")
         ctk.CTkLabel(
             file_section,
-            text=f"Aktuálně otevřený soubor:\n{self.store.path}",
+            text=t("Currently open file:\n{path}", path=self.store.path),
             wraplength=470,
             justify="left",
             anchor="w",
@@ -4056,7 +4256,7 @@ class GenealogyApp(ctk.CTk):
             register_btn.grid(row=3, column=0, padx=(14, 6), pady=(0, 12), sticky="ew")
             unregister_btn = ctk.CTkButton(
                 file_section,
-                text="Zrušit přiřazení",
+                text=t("Remove association"),
                 fg_color="transparent",
                 border_width=1,
                 text_color=("gray10", "gray90"),
@@ -4067,21 +4267,30 @@ class GenealogyApp(ctk.CTk):
                 registered = is_windows_file_association_registered()
                 if registered:
                     assoc_status.configure(
-                        text=(
-                            f"Přípona {RODOKMEN_EXTENSION} je přiřazena aplikaci {APP_TITLE} "
-                            "(otevírá se poklepáním ve Windows)."
+                        text=t(
+                            "Extensions {ext} and {legacy} are associated with {app} "
+                            "(open by double-clicking in Windows).",
+                            ext=LINEAGE_EXTENSION,
+                            legacy=RODOKMEN_EXTENSION,
+                            app=app_title(),
                         )
                     )
-                    register_btn.configure(text=f"Aktualizovat přiřazení {RODOKMEN_EXTENSION}")
+                    register_btn.configure(
+                        text=t("Update {ext} association", ext=LINEAGE_EXTENSION)
+                    )
                     unregister_btn.configure(state="normal")
                 else:
                     assoc_status.configure(
-                        text=(
-                            f"Přiřaďte příponu {RODOKMEN_EXTENSION} pro otevírání souborů "
-                            "poklepáním ve Windows (bez práv správce)."
+                        text=t(
+                            "Associate {ext} and {legacy} files to open them by "
+                            "double-clicking in Windows (no administrator rights needed).",
+                            ext=LINEAGE_EXTENSION,
+                            legacy=RODOKMEN_EXTENSION,
                         )
                     )
-                    register_btn.configure(text=f"Přiřadit příponu {RODOKMEN_EXTENSION} (Windows)")
+                    register_btn.configure(
+                        text=t("Associate {ext} files (Windows)", ext=LINEAGE_EXTENSION)
+                    )
                     unregister_btn.configure(state="disabled")
 
             def do_register() -> None:
@@ -4089,13 +4298,18 @@ class GenealogyApp(ctk.CTk):
                     register_windows_file_association(Path(__file__).resolve())
                 except (OSError, RuntimeError) as error:
                     messagebox.showerror(
-                        "Přiřazení se nezdařilo", str(error), parent=window
+                        t("Association failed"), str(error), parent=window
                     )
                     return
                 refresh_assoc_ui()
                 messagebox.showinfo(
-                    "Přípona přiřazena",
-                    f"Soubory {RODOKMEN_EXTENSION} se nyní otevřou v aplikaci {APP_TITLE} poklepáním.",
+                    t("File association registered"),
+                    t(
+                        "{ext} and {legacy} files will now open in {app} when double-clicked.",
+                        ext=LINEAGE_EXTENSION,
+                        legacy=RODOKMEN_EXTENSION,
+                        app=app_title(),
+                    ),
                     parent=window,
                 )
 
@@ -4104,13 +4318,17 @@ class GenealogyApp(ctk.CTk):
                     unregister_windows_file_association()
                 except (OSError, RuntimeError) as error:
                     messagebox.showerror(
-                        "Zrušení se nezdařilo", str(error), parent=window
+                        t("Failed to remove association"), str(error), parent=window
                     )
                     return
                 refresh_assoc_ui()
                 messagebox.showinfo(
-                    "Přiřazení zrušeno",
-                    f"Přiřazení přípony {RODOKMEN_EXTENSION} bylo odebráno.",
+                    t("Association removed"),
+                    t(
+                        "File association for {ext} and {legacy} has been removed.",
+                        ext=LINEAGE_EXTENSION,
+                        legacy=RODOKMEN_EXTENSION,
+                    ),
                     parent=window,
                 )
 
@@ -4120,10 +4338,11 @@ class GenealogyApp(ctk.CTk):
         else:
             ctk.CTkLabel(
                 file_section,
-                text=(
-                    f"Automatické přiřazení přípony {RODOKMEN_EXTENSION} pro otevření "
-                    "poklepáním je dostupné ve Windows. Soubor můžete kdykoli otevřít "
-                    "tlačítkem Otevřít nebo předáním cesty jako parametru při spuštění."
+                text=t(
+                    "Automatic {ext} double-click association in Windows is available on Windows. "
+                    "On Linux/Fedora it is installed by the RPM package, or you can open files "
+                    "via Open or as a command-line argument.",
+                    ext=LINEAGE_EXTENSION,
                 ),
                 text_color="gray",
                 wraplength=470,
@@ -4135,95 +4354,133 @@ class GenealogyApp(ctk.CTk):
         appearance.grid(row=1, column=0, padx=6, pady=6, sticky="ew")
         appearance.grid_columnconfigure(0, weight=1)
         ctk.CTkLabel(
-            appearance, text="Vzhled", font=ctk.CTkFont(size=17, weight="bold")
+            appearance, text=t("Appearance"), font=ctk.CTkFont(size=17, weight="bold")
         ).grid(row=0, column=0, padx=14, pady=(12, 4), sticky="w")
         ctk.CTkLabel(
-            appearance, text="Změna se projeví ihned a platí pro celou aplikaci."
+            appearance,
+            text=t("Changes take effect immediately across the entire application."),
         ).grid(row=1, column=0, padx=14, pady=(0, 12), sticky="w")
         mode_selector = ctk.CTkSegmentedButton(
             appearance,
-            values=["Světlý", "Tmavý"],
+            values=[t("Light"), t("Dark")],
             command=self._on_appearance_mode_selected,
         )
         mode_selector.set(
-            "Tmavý" if ctk.get_appearance_mode() == "Dark" else "Světlý"
+            t("Dark") if ctk.get_appearance_mode() == "Dark" else t("Light")
         )
         mode_selector.grid(row=0, column=1, rowspan=2, padx=14, pady=12)
 
+        language_section = ctk.CTkFrame(content)
+        language_section.grid(row=2, column=0, padx=6, pady=6, sticky="ew")
+        language_section.grid_columnconfigure(0, weight=1)
+        ctk.CTkLabel(
+            language_section, text=t("Language"), font=ctk.CTkFont(size=17, weight="bold")
+        ).grid(row=0, column=0, padx=14, pady=(12, 4), sticky="w")
+        ctk.CTkLabel(
+            language_section,
+            text=t("Choose the interface language. System follows your operating system locale."),
+            wraplength=470,
+            justify="left",
+            anchor="w",
+        ).grid(row=1, column=0, padx=14, pady=(0, 8), sticky="ew")
+        lang_options = _language_option_labels()
+        lang_selector = ctk.CTkSegmentedButton(
+            language_section,
+            values=list(lang_options.keys()),
+            command=lambda label: self._on_language_preference_selected(
+                label, reopen_settings=True
+            ),
+        )
+        lang_selector.set(
+            _language_option_names().get(load_language_preference(), t("System"))
+        )
+        lang_selector.grid(row=2, column=0, padx=14, pady=(0, 12), sticky="w")
+
         backup = ctk.CTkFrame(content)
-        backup.grid(row=2, column=0, padx=6, pady=6, sticky="ew")
+        backup.grid(row=3, column=0, padx=6, pady=6, sticky="ew")
         backup.grid_columnconfigure(0, weight=1)
         backup.grid_columnconfigure(1, weight=1)
         ctk.CTkLabel(
-            backup, text="JSON záloha", font=ctk.CTkFont(size=17, weight="bold")
+            backup, text=t("JSON backup"), font=ctk.CTkFont(size=17, weight="bold")
         ).grid(row=0, column=0, columnspan=2, padx=14, pady=(12, 4), sticky="w")
         include_photos = ctk.BooleanVar(value=True)
         ctk.CTkCheckBox(
-            backup, text="Zahrnout fotografie (soubor bude větší)", variable=include_photos
+            backup,
+            text=t("Include photos (larger file)"),
+            variable=include_photos,
         ).grid(row=1, column=0, columnspan=2, padx=14, pady=(4, 10), sticky="w")
         ctk.CTkButton(
             backup,
-            text="Exportovat JSON",
+            text=t("Export JSON"),
             command=lambda: self._export_json(include_photos.get()),
         ).grid(row=2, column=0, padx=14, pady=(0, 12), sticky="ew")
         ctk.CTkButton(
-            backup, text="Importovat JSON", command=self._import_json
+            backup, text=t("Import JSON"), command=self._import_json
         ).grid(row=2, column=1, padx=14, pady=(0, 12), sticky="ew")
 
         photo_section = ctk.CTkFrame(content)
-        photo_section.grid(row=3, column=0, padx=6, pady=6, sticky="ew")
+        photo_section.grid(row=4, column=0, padx=6, pady=6, sticky="ew")
         photo_section.grid_columnconfigure(0, weight=1)
         ctk.CTkLabel(
-            photo_section, text="Fotografie", font=ctk.CTkFont(size=17, weight="bold")
+            photo_section, text=t("Photos"), font=ctk.CTkFont(size=17, weight="bold")
         ).grid(row=0, column=0, padx=14, pady=(12, 4), sticky="w")
         ctk.CTkLabel(
             photo_section,
-            text=f"Fotografie se ukládají přímo do souboru {RODOKMEN_EXTENSION}. Osoby označíte rámečkem kolem obličeje.",
+            text=t(
+                "Photos are stored directly inside the {ext} file. Tag people by "
+                "drawing a box around their face.",
+                ext=LINEAGE_EXTENSION,
+            ),
             wraplength=470,
             justify="left",
         ).grid(row=1, column=0, padx=14, pady=(0, 10), sticky="w")
         ctk.CTkButton(
-            photo_section, text="Spravovat fotografie…", command=self._open_photo_manager
+            photo_section, text=t("Manage photos…"), command=self._open_photo_manager
         ).grid(row=2, column=0, padx=14, pady=(0, 12), sticky="ew")
 
         lineage_section = ctk.CTkFrame(content)
-        lineage_section.grid(row=4, column=0, padx=6, pady=6, sticky="ew")
+        lineage_section.grid(row=5, column=0, padx=6, pady=6, sticky="ew")
         lineage_section.grid_columnconfigure(0, weight=1)
         ctk.CTkLabel(
-            lineage_section, text="Rodové linie", font=ctk.CTkFont(size=17, weight="bold")
+            lineage_section, text=t("Lineages"), font=ctk.CTkFont(size=17, weight="bold")
         ).grid(row=0, column=0, padx=14, pady=(12, 4), sticky="w")
         ctk.CTkLabel(
             lineage_section,
-            text="Názvy a barvy linií (proužek na kartě, barva spojnic). Linie lze přidávat i odebírat.",
+            text=t(
+                "Lineage names and colors (card stripe and connector color). "
+                "Lineages can be added or removed."
+            ),
             wraplength=470,
             justify="left",
         ).grid(row=1, column=0, padx=14, pady=(0, 10), sticky="w")
         ctk.CTkButton(
-            lineage_section, text="Spravovat rodové linie…", command=self._open_lineage_manager
+            lineage_section,
+            text=t("Manage lineages…"),
+            command=self._open_lineage_manager,
         ).grid(row=2, column=0, padx=14, pady=(0, 12), sticky="ew")
 
         update_section = ctk.CTkFrame(content)
-        update_section.grid(row=5, column=0, padx=6, pady=6, sticky="ew")
+        update_section.grid(row=6, column=0, padx=6, pady=6, sticky="ew")
         update_section.grid_columnconfigure(0, weight=1)
         ctk.CTkLabel(
-            update_section, text="Aktualizace", font=ctk.CTkFont(size=17, weight="bold")
+            update_section, text=t("Updates"), font=ctk.CTkFont(size=17, weight="bold")
         ).grid(row=0, column=0, padx=14, pady=(12, 4), sticky="w")
         ctk.CTkLabel(
             update_section,
-            text=f"Aktuální verze aplikace: {APP_VERSION}",
+            text=t("Current application version: {version}", version=APP_VERSION),
             text_color="gray",
             anchor="w",
         ).grid(row=1, column=0, padx=14, pady=(0, 6), sticky="ew")
         auto_check_var = ctk.BooleanVar(value=load_auto_check_updates())
         ctk.CTkCheckBox(
             update_section,
-            text="Automaticky kontrolovat aktualizace při spuštění",
+            text=t("Automatically check for updates on startup"),
             variable=auto_check_var,
             command=lambda: save_auto_check_updates(auto_check_var.get()),
         ).grid(row=2, column=0, padx=14, pady=(0, 10), sticky="w")
         check_updates_btn = ctk.CTkButton(
             update_section,
-            text="Zkontrolovat aktualizace",
+            text=t("Check for updates"),
             command=lambda: self._start_update_check(
                 manual=True, parent=window, trigger_button=check_updates_btn
             ),
@@ -4242,7 +4499,7 @@ class GenealogyApp(ctk.CTk):
             return
         self._checking_updates = True
         if trigger_button is not None and trigger_button.winfo_exists():
-            trigger_button.configure(state="disabled", text="Kontroluji aktualizace…")
+            trigger_button.configure(state="disabled", text=t("Checking for updates…"))
 
         outcome: dict[str, Any] = {}
 
@@ -4263,20 +4520,23 @@ class GenealogyApp(ctk.CTk):
                 return
             self._checking_updates = False
             if trigger_button is not None and trigger_button.winfo_exists():
-                trigger_button.configure(state="normal", text="Zkontrolovat aktualizace")
+                trigger_button.configure(state="normal", text=t("Check for updates"))
             owner = parent if (parent is not None and parent.winfo_exists()) else self
             if "error" in outcome:
                 if manual:
                     messagebox.showerror(
-                        "Kontrola aktualizací", str(outcome["error"]), parent=owner
+                        t("Update check"), str(outcome["error"]), parent=owner
                     )
                 return
             release: ReleaseInfo | None = outcome.get("release")
             if release is None:
                 if manual:
                     messagebox.showinfo(
-                        "Aktualizace",
-                        f"Používáte nejnovější verzi aplikace ({APP_VERSION}).",
+                        t("Updates"),
+                        t(
+                            "You are using the latest version of the application ({version}).",
+                            version=APP_VERSION,
+                        ),
                         parent=owner,
                     )
                 return
@@ -4295,7 +4555,7 @@ class GenealogyApp(ctk.CTk):
         owner = parent if (parent is not None and parent.winfo_exists()) else self
         window = ctk.CTkToplevel(owner)
         self.update_window = window
-        window.title(f"Dostupná aktualizace — {release.version}")
+        window.title(t("Update available — {version}", version=release.version))
         window.geometry("540x430")
         window.minsize(460, 360)
         window.transient(owner)
@@ -4304,18 +4564,27 @@ class GenealogyApp(ctk.CTk):
 
         ctk.CTkLabel(
             window,
-            text=f"Je dostupná nová verze {APP_TITLE}",
+            text=t("A new version of {app} is available", app=app_title()),
             font=ctk.CTkFont(size=20, weight="bold"),
             anchor="w",
         ).grid(row=0, column=0, padx=20, pady=(18, 4), sticky="ew")
+        use_fedora_dnf = can_fedora_dnf_update() and bool(release.rpm_asset_url)
+        displayed_size = (
+            release.rpm_asset_size if use_fedora_dnf else release.asset_size
+        )
         size_mb = (
-            f" · {release.asset_size / (1024 * 1024):.1f} MB"
-            if release.asset_size > 0
+            f" · {displayed_size / (1024 * 1024):.1f} MB"
+            if displayed_size > 0
             else ""
         )
         ctk.CTkLabel(
             window,
-            text=f"Aktuální verze: {APP_VERSION}  →  Nová verze: {release.version}{size_mb}",
+            text=t(
+                "Current version: {current}  →  New version: {latest}{size}",
+                current=APP_VERSION,
+                latest=release.version,
+                size=size_mb,
+            ),
             text_color="gray",
             anchor="w",
         ).grid(row=1, column=0, padx=20, pady=(0, 10), sticky="ew")
@@ -4325,7 +4594,7 @@ class GenealogyApp(ctk.CTk):
         notes_box.insert(
             "1.0",
             release.notes
-            or "Podrobnosti o změnách najdete na stránce vydání na GitHubu.",
+            or t("See release details on the GitHub releases page."),
         )
         notes_box.configure(state="disabled")
 
@@ -4360,7 +4629,7 @@ class GenealogyApp(ctk.CTk):
 
         skip_btn = ctk.CTkButton(
             actions,
-            text="Přeskočit verzi",
+            text=t("Skip version"),
             width=120,
             fg_color="transparent",
             border_width=1,
@@ -4371,7 +4640,7 @@ class GenealogyApp(ctk.CTk):
 
         later_btn = ctk.CTkButton(
             actions,
-            text="Později",
+            text=t("Later"),
             width=86,
             fg_color="transparent",
             border_width=1,
@@ -4382,7 +4651,7 @@ class GenealogyApp(ctk.CTk):
 
         if can_self_update() and release.asset_url:
             install_btn = ctk.CTkButton(
-                actions, text="Stáhnout a aktualizovat", width=180
+                actions, text=t("Download and update"), width=180
             )
             install_btn.grid(row=0, column=3)
 
@@ -4391,11 +4660,11 @@ class GenealogyApp(ctk.CTk):
                     return
                 downloading["active"] = True
                 cancelled["flag"] = False
-                install_btn.configure(state="disabled", text="Stahuji…")
+                install_btn.configure(state="disabled", text=t("Downloading…"))
                 skip_btn.configure(state="disabled")
-                later_btn.configure(text="Zrušit")
+                later_btn.configure(text=t("Cancel"))
                 progress_frame.grid()
-                progress_label.configure(text="Stahuji aktualizaci…")
+                progress_label.configure(text=t("Downloading update…"))
                 progress_bar.set(0)
 
                 current_exe = Path(sys.executable).resolve()
@@ -4431,15 +4700,19 @@ class GenealogyApp(ctk.CTk):
                         fraction = min(1.0, downloaded / total)
                         progress_bar.set(fraction)
                         progress_label.configure(
-                            text=(
-                                f"Stahuji aktualizaci… "
-                                f"{downloaded / (1024 * 1024):.1f} / {total / (1024 * 1024):.1f} MB "
-                                f"({int(fraction * 100)} %)"
+                            text=t(
+                                "Downloading update… {downloaded:.1f} / {total:.1f} MB ({percent} %)",
+                                downloaded=downloaded / (1024 * 1024),
+                                total=total / (1024 * 1024),
+                                percent=int(fraction * 100),
                             )
                         )
                     else:
                         progress_label.configure(
-                            text=f"Stahuji aktualizaci… {downloaded / (1024 * 1024):.1f} MB"
+                            text=t(
+                                "Downloading update… {downloaded:.1f} MB",
+                                downloaded=downloaded / (1024 * 1024),
+                            )
                         )
                     if thread.is_alive():
                         window.after(80, poll_download)
@@ -4448,21 +4721,24 @@ class GenealogyApp(ctk.CTk):
                     if "error" in state:
                         progress_frame.grid_remove()
                         install_btn.configure(
-                            state="normal", text="Stáhnout a aktualizovat"
+                            state="normal", text=t("Download and update")
                         )
                         skip_btn.configure(state="normal")
-                        later_btn.configure(text="Později")
+                        later_btn.configure(text=t("Later"))
                         if not cancelled["flag"]:
                             if messagebox.askyesno(
-                                "Aktualizace se nezdařila",
-                                f"{state['error']}\n\nChcete místo toho otevřít stránku vydání v prohlížeči?",
+                                t("Update failed"),
+                                t(
+                                    "{error}\n\nWould you like to open the release page in your browser instead?",
+                                    error=state["error"],
+                                ),
                                 parent=window,
                             ):
                                 open_release_page()
                         return
 
                     progress_label.configure(
-                        text="Aktualizace stažena. Restartuji aplikaci…"
+                        text=t("Update downloaded. Restarting application…")
                     )
                     progress_bar.set(1.0)
                     window.update_idletasks()
@@ -4477,7 +4753,7 @@ class GenealogyApp(ctk.CTk):
                         )
                     except OSError as error:
                         messagebox.showerror(
-                            "Nelze spustit aktualizaci", str(error), parent=window
+                            t("Cannot start update"), str(error), parent=window
                         )
                         return
                     self._close()
@@ -4485,10 +4761,162 @@ class GenealogyApp(ctk.CTk):
                 window.after(80, poll_download)
 
             install_btn.configure(command=start_download)
+        elif use_fedora_dnf:
+            install_btn = ctk.CTkButton(
+                actions, text=t("Download and update (DNF)"), width=215
+            )
+            install_btn.grid(row=0, column=3)
+
+            def start_fedora_download() -> None:
+                if downloading["active"]:
+                    return
+                downloading["active"] = True
+                cancelled["flag"] = False
+                install_btn.configure(state="disabled", text=t("Downloading…"))
+                skip_btn.configure(state="disabled")
+                later_btn.configure(text=t("Cancel"))
+                progress_frame.grid()
+                progress_label.configure(text=t("Downloading RPM package…"))
+                progress_bar.configure(mode="determinate")
+                progress_bar.set(0)
+
+                rpm_filename = (
+                    release.rpm_asset_name
+                    or f"lineage-plus-{release.version}.rpm"
+                )
+                staged_rpm = Path(tempfile.gettempdir()) / rpm_filename
+                state: dict[str, Any] = {
+                    "downloaded": 0,
+                    "total": release.rpm_asset_size,
+                }
+
+                def on_progress(downloaded: int, total: int) -> None:
+                    state["downloaded"] = downloaded
+                    state["total"] = total
+
+                def worker() -> None:
+                    try:
+                        download_rpm_update(
+                            release,
+                            staged_rpm,
+                            on_progress=on_progress,
+                            should_cancel=lambda: cancelled["flag"],
+                        )
+                        state["done"] = True
+                    except Exception as error:
+                        state["error"] = error
+
+                thread = threading.Thread(target=worker, daemon=True)
+                thread.start()
+
+                def reset_controls() -> None:
+                    downloading["active"] = False
+                    progress_bar.stop()
+                    progress_bar.configure(mode="determinate")
+                    progress_frame.grid_remove()
+                    install_btn.configure(
+                        state="normal", text=t("Download and update (DNF)")
+                    )
+                    skip_btn.configure(state="normal")
+                    later_btn.configure(state="normal", text=t("Later"))
+
+                def poll_download() -> None:
+                    if not window.winfo_exists():
+                        cancelled["flag"] = True
+                        return
+                    downloaded = state["downloaded"]
+                    total = state["total"]
+                    if total > 0:
+                        fraction = min(1.0, downloaded / total)
+                        progress_bar.set(fraction)
+                        progress_label.configure(
+                            text=t(
+                                "Downloading RPM package… {downloaded:.1f} / {total:.1f} MB ({percent} %)",
+                                downloaded=downloaded / (1024 * 1024),
+                                total=total / (1024 * 1024),
+                                percent=int(fraction * 100),
+                            )
+                        )
+                    else:
+                        progress_label.configure(
+                            text=t(
+                                "Downloading RPM package… {downloaded:.1f} MB",
+                                downloaded=downloaded / (1024 * 1024),
+                            )
+                        )
+                    if thread.is_alive():
+                        window.after(80, poll_download)
+                        return
+                    if "error" in state:
+                        reset_controls()
+                        if not cancelled["flag"]:
+                            if messagebox.askyesno(
+                                t("Update failed"),
+                                t(
+                                    "{error}\n\nWould you like to open the release page in your browser instead?",
+                                    error=state["error"],
+                                ),
+                                parent=window,
+                            ):
+                                open_release_page()
+                        return
+
+                    self._flush_person_autosave()
+                    self._save_title()
+                    open_file = self.store.path if self.store is not None else None
+                    install_btn.configure(text=t("Installing…"))
+                    later_btn.configure(state="disabled")
+                    progress_label.configure(
+                        text=t("Installing update via DNF (confirm authorization)…")
+                    )
+                    progress_bar.configure(mode="indeterminate")
+                    progress_bar.start()
+
+                    install_state: dict[str, Any] = {}
+
+                    def install_worker() -> None:
+                        try:
+                            install_fedora_rpm_update(
+                                staged_rpm, reopen_file=open_file
+                            )
+                            install_state["done"] = True
+                        except Exception as error:
+                            install_state["error"] = error
+
+                    install_thread = threading.Thread(
+                        target=install_worker, daemon=True
+                    )
+                    install_thread.start()
+
+                    def poll_install() -> None:
+                        if install_thread.is_alive():
+                            if window.winfo_exists():
+                                window.after(120, poll_install)
+                            return
+                        if "error" in install_state:
+                            if window.winfo_exists():
+                                reset_controls()
+                                if messagebox.askyesno(
+                                    t("Update failed"),
+                                    t(
+                                        "{error}\n\nWould you like to open the release page in your browser instead?",
+                                        error=install_state["error"],
+                                    ),
+                                    parent=window,
+                                ):
+                                    open_release_page()
+                            return
+                        self._close()
+
+                    window.after(120, poll_install)
+
+                window.after(80, poll_download)
+
+            install_btn.configure(command=start_fedora_download)
         else:
             ctk.CTkButton(
                 actions,
-                text="Otevřít vydání na GitHubu",
+                text=t("Open release on GitHub"),
                 width=190,
                 command=open_release_page,
             ).grid(row=0, column=3)
@@ -4502,13 +4930,13 @@ class GenealogyApp(ctk.CTk):
             return
         window = ctk.CTkToplevel(self)
         self.lineage_window = window
-        window.title("Rodové linie")
+        window.title(t("Lineages"))
         window.geometry("560x520")
         window.transient(self)
         window.grid_columnconfigure(0, weight=1)
         window.grid_rowconfigure(1, weight=1)
         ctk.CTkLabel(
-            window, text="Rodové linie", font=ctk.CTkFont(size=22, weight="bold")
+            window, text=t("Lineages"), font=ctk.CTkFont(size=22, weight="bold")
         ).grid(row=0, column=0, padx=20, pady=(18, 8), sticky="w")
         rows = ctk.CTkScrollableFrame(window)
         rows.grid(row=1, column=0, padx=16, pady=8, sticky="nsew")
@@ -4519,14 +4947,16 @@ class GenealogyApp(ctk.CTk):
             fill()
 
         def fail(error: ValueError) -> None:
-            messagebox.showerror("Rodová linie", str(error), parent=window)
+            messagebox.showerror(t("Lineage"), str(error), parent=window)
             fill()
 
         def pick_color(item: dict[str, str]) -> None:
             from tkinter import colorchooser
 
             _rgb, color = colorchooser.askcolor(
-                item["color"], parent=window, title=f"Barva — {item['label']}"
+                item["color"],
+                parent=window,
+                title=t("Color — {label}", label=item["label"]),
             )
             if not color:
                 return
@@ -4550,8 +4980,11 @@ class GenealogyApp(ctk.CTk):
 
         def remove(item: dict[str, str]) -> None:
             if not messagebox.askyesno(
-                "Odebrat rodovou linii",
-                f"Odebrat linii „{item['label']}“? Osoby v ní přejdou do linie Ostatní.",
+                t("Remove lineage"),
+                t(
+                    'Remove lineage "{label}"? People assigned to it will be moved to Other.',
+                    label=item["label"],
+                ),
                 parent=window,
             ):
                 return
@@ -4563,7 +4996,7 @@ class GenealogyApp(ctk.CTk):
             changed()
 
         def add() -> None:
-            self.store.add_lineage("Nová linie", "#8a8f98")
+            self.store.add_lineage(t("New lineage"), "#8a8f98")
             changed()
 
         def fill() -> None:
@@ -4585,7 +5018,7 @@ class GenealogyApp(ctk.CTk):
                 entry.bind("<FocusOut>", lambda _e, item=item, entry=entry: rename(item, entry))
                 ctk.CTkButton(
                     rows,
-                    text="Odebrat",
+                    text=t("Remove"),
                     width=80,
                     fg_color="#a64242",
                     hover_color="#873737",
@@ -4593,7 +5026,7 @@ class GenealogyApp(ctk.CTk):
                     command=lambda item=item: remove(item),
                 ).grid(row=index, column=2, padx=(8, 6), pady=4)
 
-        ctk.CTkButton(window, text="+ Přidat linii", command=add).grid(
+        ctk.CTkButton(window, text=t("+ Add lineage"), command=add).grid(
             row=2, column=0, padx=18, pady=(8, 18), sticky="ew"
         )
         fill()
@@ -4609,7 +5042,7 @@ class GenealogyApp(ctk.CTk):
         self._draw_graph(preserve_view=True)
 
     def _on_appearance_mode_selected(self, label: str) -> None:
-        mode = "Dark" if label == "Tmavý" else "Light"
+        mode = "Dark" if label == t("Dark") else "Light"
         ctk.set_appearance_mode(mode)
         save_appearance_mode(mode)
         if self.store is not None:
@@ -4624,20 +5057,20 @@ class GenealogyApp(ctk.CTk):
             return
         window = ctk.CTkToplevel(self)
         self.photo_manager_window = window
-        window.title("Fotografie")
+        window.title(t("Photos"))
         window.geometry("760x620")
         window.transient(self)
         window.grid_columnconfigure(0, weight=1)
         window.grid_rowconfigure(1, weight=1)
         window.protocol("WM_DELETE_WINDOW", window.destroy)
         ctk.CTkLabel(
-            window, text="Fotografie v rodokmenu", font=ctk.CTkFont(size=22, weight="bold")
+            window, text=t("Photos in family tree"), font=ctk.CTkFont(size=22, weight="bold")
         ).grid(row=0, column=0, padx=20, pady=(18, 8), sticky="w")
         photo_list = ctk.CTkScrollableFrame(window)
         photo_list.grid(row=1, column=0, padx=16, pady=8, sticky="nsew")
         photo_list.grid_columnconfigure(0, weight=1)
         ctk.CTkButton(
-            window, text="Přidat fotografii…", command=lambda: self._upload_photo(photo_list)
+            window, text=t("Add photo…"), command=lambda: self._upload_photo(photo_list)
         ).grid(row=2, column=0, padx=18, pady=(8, 18), sticky="ew")
         self._refresh_photo_manager(photo_list)
 
@@ -4646,7 +5079,7 @@ class GenealogyApp(ctk.CTk):
             child.destroy()
         photos = self.store.list_photos()
         if not photos:
-            ctk.CTkLabel(photo_list, text="Zatím zde nejsou žádné fotografie.").grid(
+            ctk.CTkLabel(photo_list, text=t("There are no photos yet.")).grid(
                 row=0, column=0, padx=12, pady=20, sticky="w"
             )
             return
@@ -4655,7 +5088,9 @@ class GenealogyApp(ctk.CTk):
             card.grid(row=index, column=0, padx=5, pady=5, sticky="ew")
             card.grid_columnconfigure(0, weight=1)
             title = photo["title"] or photo["filename"]
-            detail = f"{photo['filename']} · označeno osob: {len(photo['people'])}"
+            detail = photo["filename"] + t(
+                " · tagged people: {count}", count=len(photo["people"])
+            )
             if photo["year"]:
                 detail = f"{photo['year']} · {detail}"
             ctk.CTkLabel(
@@ -4666,7 +5101,7 @@ class GenealogyApp(ctk.CTk):
             )
             ctk.CTkButton(
                 card,
-                text="Označit osoby",
+                text=t("Tag people"),
                 width=120,
                 command=lambda photo_id=photo["id"]: self._open_photo_editor(
                     photo_id, lambda: self._refresh_photo_manager_if_open(photo_list)
@@ -4674,7 +5109,7 @@ class GenealogyApp(ctk.CTk):
             ).grid(row=0, column=1, rowspan=2, padx=6, pady=8)
             ctk.CTkButton(
                 card,
-                text="Smazat",
+                text=t("Delete"),
                 width=76,
                 fg_color="#a64242",
                 hover_color="#873737",
@@ -4698,7 +5133,7 @@ class GenealogyApp(ctk.CTk):
         photos = self.store.list_photos()
         window = ctk.CTkToplevel(self)
         self.person_photo_picker_window = window
-        window.title(f"Přiřadit fotografii — {self._display_name(person)}")
+        window.title(t("Assign photo — {name}", name=self._display_name(person)))
         window.geometry("760x580")
         window.minsize(580, 420)
         window.transient(self)
@@ -4707,7 +5142,7 @@ class GenealogyApp(ctk.CTk):
         window.grid_rowconfigure(1, weight=1)
         ctk.CTkLabel(
             window,
-            text="Vyberte fotografii. V editoru pak označíte osobu rámečkem.",
+            text=t("Choose a photo. You can then draw a box around the person in the editor."),
             anchor="w",
             justify="left",
         ).grid(row=0, column=0, padx=18, pady=(16, 8), sticky="ew")
@@ -4734,7 +5169,7 @@ class GenealogyApp(ctk.CTk):
 
         if not photos:
             ctk.CTkLabel(
-                photo_grid, text="Zatím nejsou importovány žádné fotografie."
+                photo_grid, text=t("No photos have been imported yet.")
             ).grid(row=0, column=0, padx=12, pady=18, sticky="w")
         for index, photo_info in enumerate(photos):
             row, column = divmod(index, 3)
@@ -4764,7 +5199,7 @@ class GenealogyApp(ctk.CTk):
             )
             ctk.CTkButton(
                 card,
-                text="" if preview is not None else "Náhled nelze načíst",
+                text="" if preview is not None else t("Cannot load preview"),
                 image=preview,
                 compound="top",
                 width=174,
@@ -4776,9 +5211,9 @@ class GenealogyApp(ctk.CTk):
             ).grid(row=1, column=0, padx=6, pady=2, sticky="ew")
             ctk.CTkLabel(
                 card,
-                text="Již přiřazeno — klikněte pro zvětšení"
+                text=t("Already assigned — click to enlarge")
                 if already_marked
-                else "Klikněte na náhled pro přiřazení",
+                else t("Click preview to assign"),
                 text_color="gray",
                 wraplength=160,
                 justify="center",
@@ -4789,12 +5224,12 @@ class GenealogyApp(ctk.CTk):
         actions.grid_columnconfigure(0, weight=1)
         ctk.CTkButton(
             actions,
-            text="Nahrát novou fotografii…",
+            text=t("Upload new photo…"),
             command=lambda: upload_for_person(),
         ).grid(row=0, column=0, padx=(0, 8), sticky="ew")
         ctk.CTkButton(
             actions,
-            text="Zavřít",
+            text=t("Close"),
             fg_color="transparent",
             border_width=1,
             text_color=("gray10", "gray90"),
@@ -4808,11 +5243,11 @@ class GenealogyApp(ctk.CTk):
 
     def _import_photo(self, parent: tk.Misc) -> str | None:
         path = filedialog.askopenfilename(
-            title="Vyberte fotografii",
+            title=t("Select photo"),
             parent=parent,
             filetypes=[
-                ("Fotografie", "*.png *.jpg *.jpeg *.bmp *.gif *.webp *.tif *.tiff"),
-                ("Všechny soubory", "*.*"),
+                (t("Photos"), "*.png *.jpg *.jpeg *.bmp *.gif *.webp *.tif *.tiff"),
+                (t("All files"), "*.*"),
             ],
         )
         if not path:
@@ -4826,13 +5261,13 @@ class GenealogyApp(ctk.CTk):
                 image.verify()
             mime_type = Image.MIME.get(image_format or "")
             if not mime_type:
-                raise ValueError("Tento formát fotografie není podporován.")
+                raise ValueError(t("This image format is not supported."))
             return self.store.add_photo(
                 Path(path).name, image_data, mime_type, title=Path(path).stem
             )
         except (OSError, UnidentifiedImageError, ValueError, sqlite3.Error) as error:
             messagebox.showerror(
-                "Fotografii se nepodařilo přidat", str(error), parent=parent
+                t("Could not add photo"), str(error), parent=parent
             )
             return None
 
@@ -4858,8 +5293,8 @@ class GenealogyApp(ctk.CTk):
 
     def _delete_photo(self, photo_id: str, photo_list: ctk.CTkScrollableFrame) -> None:
         if not messagebox.askyesno(
-            "Smazat fotografii",
-            "Fotografie a její označení osob budou odstraněny.",
+            t("Delete photo"),
+            t("The photo and all its person tags will be deleted."),
             parent=self.photo_manager_window,
         ):
             return
@@ -4881,11 +5316,13 @@ class GenealogyApp(ctk.CTk):
             with Image.open(BytesIO(photo["imageData"])) as source:
                 original = source.convert("RGB")
         except (OSError, UnidentifiedImageError) as error:
-            messagebox.showerror("Fotografii nelze otevřít", str(error), parent=self)
+            messagebox.showerror(t("Cannot open photo"), str(error), parent=self)
             return
 
         window = ctk.CTkToplevel(self)
-        window.title(f"Označit osoby — {photo['title'] or photo['filename']}")
+        window.title(
+            t("Tag people — {filename}", filename=photo["title"] or photo["filename"])
+        )
         window.geometry("1120x760")
         window.minsize(850, 560)
         window.transient(self)
@@ -4901,11 +5338,14 @@ class GenealogyApp(ctk.CTk):
         controls.grid(row=0, column=1, padx=(6, 12), pady=12, sticky="nsew")
         controls.grid_columnconfigure(0, weight=1)
         ctk.CTkLabel(
-            controls, text="Označení osob", font=ctk.CTkFont(size=18, weight="bold")
+            controls, text=t("Tagging people"), font=ctk.CTkFont(size=18, weight="bold")
         ).grid(row=0, column=0, padx=14, pady=(14, 4), sticky="w")
         ctk.CTkLabel(
             controls,
-            text="Vyberte osobu a tažením myši obtáhněte její obličej. Rámeček se uloží automaticky.",
+            text=t(
+                "Select a person and drag on the photo to outline their face. "
+                "The box is saved automatically."
+            ),
             wraplength=260,
             justify="left",
         ).grid(row=1, column=0, padx=14, pady=(0, 12), sticky="w")
@@ -4921,11 +5361,11 @@ class GenealogyApp(ctk.CTk):
                 else (people[0]["id"] if people else None)
             ),
             allow_empty=False,
-            title="Vybrat osobu na fotografii",
+            title=t("Select person on photo"),
         )
         person_picker.grid(row=2, column=0, padx=14, pady=(0, 12), sticky="ew")
         ctk.CTkLabel(
-            controls, text="Označené osoby", font=ctk.CTkFont(size=15, weight="bold")
+            controls, text=t("Tagged people"), font=ctk.CTkFont(size=15, weight="bold")
         ).grid(row=3, column=0, padx=14, pady=(8, 4), sticky="w")
         tags_frame = ctk.CTkScrollableFrame(controls, height=300)
         tags_frame.grid(row=4, column=0, padx=8, pady=(0, 12), sticky="nsew")
@@ -4942,7 +5382,7 @@ class GenealogyApp(ctk.CTk):
             for item in tags_frame.winfo_children():
                 item.destroy()
             if not annotations:
-                ctk.CTkLabel(tags_frame, text="Zatím nikdo není označen.").grid(
+                ctk.CTkLabel(tags_frame, text=t("Nobody is tagged yet.")).grid(
                     row=0, column=0, padx=8, pady=8, sticky="w"
                 )
                 return
@@ -4958,7 +5398,7 @@ class GenealogyApp(ctk.CTk):
                 tag_row = ctk.CTkFrame(tags_frame)
                 tag_row.grid(row=index, column=0, padx=4, pady=3, sticky="ew")
                 tag_row.grid_columnconfigure(0, weight=1)
-                name = people_by_id.get(item["personId"], "Neznámá osoba")
+                name = people_by_id.get(item["personId"], t("Unknown person"))
                 ctk.CTkLabel(tag_row, text=f"■  {name}", text_color=color, anchor="w").grid(
                     row=0, column=0, padx=8, pady=6, sticky="ew"
                 )
@@ -5002,7 +5442,7 @@ class GenealogyApp(ctk.CTk):
                 x2 = left + item["x2"] * display_width
                 y2 = top + item["y2"] * display_height
                 canvas.create_rectangle(x1, y1, x2, y2, outline=color, width=3)
-                name = people_by_id.get(item["personId"], "Neznámá osoba")
+                name = people_by_id.get(item["personId"], t("Unknown person"))
                 canvas.create_text(
                     x1 + 4, y1 + 4, text=name, anchor="nw", fill=color,
                     font=("TkDefaultFont", 10, "bold"),
@@ -5066,7 +5506,7 @@ class GenealogyApp(ctk.CTk):
                 updated = self.store.get_photo(photo_id)
                 annotations[:] = updated["people"] if updated else []
             except (ValueError, sqlite3.Error) as error:
-                messagebox.showerror("Označení se nepodařilo uložit", str(error), parent=window)
+                messagebox.showerror(t("Could not save tag"), str(error), parent=window)
                 return
             redraw_tags()
             redraw_image()
@@ -5093,9 +5533,9 @@ class GenealogyApp(ctk.CTk):
     def _export_json(self, include_photos: bool = True) -> None:
         self._flush_person_autosave()
         path = filedialog.asksaveasfilename(
-            title="Exportovat rodokmen",
+            title=t("Export family tree"),
             defaultextension=".json",
-            initialfile="rodokmen-zaloha.json",
+            initialfile="family-tree-backup.json",
             filetypes=[("JSON", "*.json")],
         )
         if not path:
@@ -5109,20 +5549,20 @@ class GenealogyApp(ctk.CTk):
                     indent=2,
                 )
         except OSError as error:
-            messagebox.showerror("Export se nezdařil", str(error), parent=self)
+            messagebox.showerror(t("Export failed"), str(error), parent=self)
             return
-        contents = "včetně fotografií" if include_photos else "bez fotografií"
+        contents = t("including photos") if include_photos else t("without photos")
         messagebox.showinfo(
-            "Export dokončen",
-            f"Záloha rodokmenu byla uložena {contents}.",
+            t("Export complete"),
+            t("Family tree backup was saved ({mode}).", mode=contents),
             parent=self,
         )
 
     def _export_graph_pdf(self) -> None:
         self._flush_person_autosave()
-        filename = _safe_filename(self.store.title, "rodokmen")
+        filename = _safe_filename(self.store.title, "family-tree")
         path = filedialog.asksaveasfilename(
-            title="Exportovat graf do PDF",
+            title=t("Export graph to PDF"),
             defaultextension=".pdf",
             initialfile=f"{filename}.pdf",
             filetypes=[("PDF", "*.pdf")],
@@ -5141,25 +5581,27 @@ class GenealogyApp(ctk.CTk):
             )
 
         def done(_result: None) -> None:
-            messagebox.showinfo("Export dokončen", "Graf byl uložen do PDF.", parent=self)
+            messagebox.showinfo(
+                t("Export complete"), t("The graph was saved to PDF."), parent=self
+            )
 
         def failed(error: BaseException) -> None:
             if not isinstance(error, (OSError, RuntimeError, ValueError)):
                 raise error
-            messagebox.showerror("Export PDF se nezdařil", str(error), parent=self)
+            messagebox.showerror(t("PDF export failed"), str(error), parent=self)
 
-        self._run_in_background("Exportuji graf do PDF…", work, done, failed)
+        self._run_in_background(t("Exporting graph to PDF…"), work, done, failed)
 
     def _import_json(self) -> None:
         path = filedialog.askopenfilename(
-            title="Načíst rodokmen",
-            filetypes=[("JSON", "*.json"), ("Všechny soubory", "*.*")],
+            title=t("Import family tree"),
+            filetypes=[("JSON", "*.json"), (t("All files"), "*.*")],
         )
         if not path:
             return
         if self.store.count() and not messagebox.askyesno(
-            "Nahradit současný rodokmen",
-            "Import nahradí všechna současná data v aplikaci. Pokračovat?",
+            t("Replace current family tree"),
+            t("Importing will replace all current data in the application. Continue?"),
             parent=self,
         ):
             return
@@ -5168,7 +5610,7 @@ class GenealogyApp(ctk.CTk):
                 backup = json.load(file)
             self.store.import_backup(backup)
         except (OSError, json.JSONDecodeError, ValueError, sqlite3.Error) as error:
-            messagebox.showerror("Import se nezdařil", str(error), parent=self)
+            messagebox.showerror(t("Import failed"), str(error), parent=self)
             return
         self.title_entry.delete(0, "end")
         self.title_entry.insert(0, self.store.title)
@@ -5179,7 +5621,11 @@ class GenealogyApp(ctk.CTk):
         self._refresh_people()
         self._select_initial_person()
         self._draw_graph()
-        messagebox.showinfo("Import dokončen", "Rodokmen byl úspěšně načten.", parent=self)
+        messagebox.showinfo(
+            t("Import complete"),
+            t("The family tree was imported successfully."),
+            parent=self,
+        )
 
     def _close(self) -> None:
         self._flush_person_autosave()

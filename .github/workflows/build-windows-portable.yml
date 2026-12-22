@@ -54,28 +54,29 @@ jobs:
           --clean
           --onefile
           --windowed
-          --name RodokmenPlus
-          --icon assets/rodokmen_plus.ico
+          --name LineagePlus
+          --icon assets/lineage_plus.ico
           --collect-all customtkinter
           --hidden-import _graph_routing_cpp
-          --add-data "assets/rodokmen_plus.png;assets"
+          --add-data "assets/lineage_plus.png;assets"
+          --add-data "locales;locales"
           main.py
 
       - name: Verify build output
         shell: pwsh
         run: |
           $files = @(Get-ChildItem dist -File)
-          if ($files.Count -ne 1 -or $files[0].Name -ne "RodokmenPlus.exe") {
-            throw "Build must produce only dist/RodokmenPlus.exe."
+          if ($files.Count -ne 1 -or $files[0].Name -ne "LineagePlus.exe") {
+            throw "Build must produce only dist/LineagePlus.exe."
           }
           if ($files[0].Length -lt 1MB) {
-            throw "RodokmenPlus.exe is unexpectedly small."
+            throw "LineagePlus.exe is unexpectedly small."
           }
 
       - name: Upload portable executable
         uses: actions/upload-artifact@v4
         with:
-          name: RodokmenPlus-Windows-x64
-          path: dist/RodokmenPlus.exe
+          name: LineagePlus-Windows-x64
+          path: dist/LineagePlus.exe
           if-no-files-found: error
           retention-days: 14

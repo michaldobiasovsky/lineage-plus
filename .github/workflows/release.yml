@@ -16,26 +16,33 @@ permissions:
   contents: write
 
 jobs:
-  release:
-    runs-on: windows-latest
+  validate:
+    runs-on: ubuntu-latest
     steps:
       - name: Validate version
-        shell: pwsh
         run: |
-          if ("${{ inputs.version }}" -notmatch '^\d+\.\d+\.\d+([-.][0-9A-Za-z.]+)?$') {
-            throw "Version must look like 1.2.0."
-          }
+          if ! [[ "${{ inputs.version }}" =~ ^[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?$ ]]; then
+            echo "Version must look like 1.2.0." >&2
+            exit 1
+          fi
 
       - name: Check out source
         uses: actions/checkout@v4
 
       - name: Ensure tag does not exist
-        shell: pwsh
         run: |
           git fetch --tags
-          if (git tag -l "v${{ inputs.version }}") {
-            throw "Tag v${{ inputs.version }} already exists."
-          }
+          if git rev-parse -q --verify "refs/tags/v${{ inputs.version }}" >/dev/null; then
+            echo "Tag v${{ inputs.version }} already exists." >&2
+            exit 1
+          fi
+
+  build-windows:
+    needs: validate
+    runs-on: windows-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -68,33 +75,115 @@ jobs:
           --clean
           --onefile
           --windowed
-          --name RodokmenPlus
-          --icon assets/rodokmen_plus.ico
+          --name LineagePlus
+          --icon assets/lineage_plus.ico
           --collect-all customtkinter
           --hidden-import _graph_routing_cpp
-          --add-data "assets/rodokmen_plus.png;assets"
+          --add-data "assets/lineage_plus.png;assets"
+          --add-data "locales;locales"
           main.py
 
       - name: Name release asset and compute SHA-256
         shell: pwsh
         run: |
-          $asset = "dist/RodokmenPlus-${{ inputs.version }}-Windows-x64.exe"
-          Copy-Item dist/RodokmenPlus.exe $asset
+          $asset = "dist/LineagePlus-${{ inputs.version }}-Windows-x64.exe"
+          Copy-Item dist/LineagePlus.exe $asset
           $hash = (Get-FileHash -Path $asset -Algorithm SHA256).Hash.ToLowerInvariant()
-          Set-Content -Path "$asset.sha256" -Value "$hash  RodokmenPlus-${{ inputs.version }}-Windows-x64.exe" -Encoding ASCII
+          Set-Content -Path "$asset.sha256" -Value "$hash  LineagePlus-${{ inputs.version }}-Windows-x64.exe" -Encoding ASCII
+
+      - name: Upload Windows release assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-windows
+          path: |
+            dist/LineagePlus-${{ inputs.version }}-Windows-x64.exe
+            dist/LineagePlus-${{ inputs.version }}-Windows-x64.exe.sha256
+          if-no-files-found: error
+
+  build-fedora-rpm:
+    needs: validate
+    runs-on: ubuntu-latest
+    container:
+      image: fedora:42
+    steps:
+      - name: Install Fedora build dependencies
+        run: |
+          dnf install -y --setopt=install_weak_deps=False \
+            git gcc-c++ rpm-build \
+            python3 python3-devel python3-pip \
+            python3-tkinter python3-pillow python3-pillow-tk \
+            python3-reportlab python3-packaging
+
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Install vendored Python dependencies
+        run: |
+          python3 -m pip install --no-cache-dir --break-system-packages customtkinter darkdetect
+
+      - name: Build C++ routing extension (abi3)
+        run: |
+          python3 build_native.py
+          python3 -c "import graph_routing; assert graph_routing.USING_CPP_ROUTING, 'C++ routing extension failed to load'"
+
+      - name: Stamp release version
+        run: |
+          python3 -c '
+          import re
+          from pathlib import Path
+          p = Path("version.py")
+          p.write_text(
+              re.sub(r"APP_VERSION\s*=\s*\"[^\"]*\"", "APP_VERSION = \"${{ inputs.version }}\"", p.read_text(encoding="utf-8")),
+              encoding="utf-8",
+          )
+          '
+
+      - name: Run tests
+        run: python3 -m unittest discover -s tests -v
+
+      - name: Build Fedora RPM
+        run: |
+          python3 build_rpm.py --version "${{ inputs.version }}"
+          rpm -qlp dist/lineage-plus-${{ inputs.version }}-1.x86_64.rpm
+          rpm -qp --requires dist/lineage-plus-${{ inputs.version }}-1.x86_64.rpm
+
+      - name: Upload Fedora RPM release assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-fedora
+          path: |
+            dist/lineage-plus-${{ inputs.version }}-1.x86_64.rpm
+            dist/lineage-plus-${{ inputs.version }}-1.x86_64.rpm.sha256
+          if-no-files-found: error
+
+  publish-release:
+    needs: [build-windows, build-fedora-rpm]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Download release assets
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
 
       - name: Create tag and release
-        shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          $args = @(
-            "release", "create", "v${{ inputs.version }}",
-            "dist/RodokmenPlus-${{ inputs.version }}-Windows-x64.exe",
-            "dist/RodokmenPlus-${{ inputs.version }}-Windows-x64.exe.sha256",
-            "--target", "${{ github.sha }}",
-            "--title", "Rodokmen Plus ${{ inputs.version }}",
-            "--generate-notes"
+          args=(
+            release create "v${{ inputs.version }}"
+            "release-assets/LineagePlus-${{ inputs.version }}-Windows-x64.exe"
+            "release-assets/LineagePlus-${{ inputs.version }}-Windows-x64.exe.sha256"
+            "release-assets/lineage-plus-${{ inputs.version }}-1.x86_64.rpm"
+            "release-assets/lineage-plus-${{ inputs.version }}-1.x86_64.rpm.sha256"
+            --target "${{ github.sha }}"
+            --title "Lineage+ ${{ inputs.version }}"
+            --generate-notes
           )
-          if ("${{ inputs.prerelease }}" -eq "true") { $args += "--prerelease" }
-          gh @args
+          if [ "${{ inputs.prerelease }}" = "true" ]; then
+            args+=(--prerelease)
+          fi
+          gh "${args[@]}"

@@ -7,14 +7,15 @@ from typing import Any
 
 from PIL import Image, ImageDraw, UnidentifiedImageError
 
+from i18n import t
+
 
 AVATAR_SOURCE_SIZE = 160
-_LETTERS = set("ABCDEFGHIJKLMNOPQRSTUVWXYZÁČĎÉĚÍŇÓŘŠŤÚŮÝŽ")
 
 
 def person_initials(person: dict[str, Any]) -> str:
     def first_letter(value: Any) -> str:
-        return next((c for c in str(value or "") if c.upper() in _LETTERS), "")
+        return next((c for c in str(value or "") if c.isalpha()), "")
 
     initials = first_letter(person.get("firstName")) + first_letter(
         person.get("lastName")
@@ -23,12 +24,12 @@ def person_initials(person: dict[str, Any]) -> str:
 
 
 def maiden_name_line(person: dict[str, Any]) -> str:
-    """Return 'roz. X' only when the birth surname differs from the current one."""
+    """Return localized 'née X' / 'roz. X' only when birth surname differs."""
     maiden = str(person.get("maidenName") or "").strip()
     current = str(person.get("lastName") or "").strip()
     if not maiden or maiden.casefold() == current.casefold():
         return ""
-    return f"roz. {maiden}"
+    return t("née {maiden}", maiden=maiden)
 
 
 class AvatarCache:

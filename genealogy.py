@@ -17,9 +17,14 @@ from collections import defaultdict, deque
 from pathlib import Path
 from typing import Any
 
+from i18n import app_title, t
 
+
+LINEAGE_EXTENSION = ".lineage"
 RODOKMEN_EXTENSION = ".rodokmen"
+SUPPORTED_DATABASE_EXTENSIONS = (LINEAGE_EXTENSION, RODOKMEN_EXTENSION)
 RODOKMEN_APPLICATION_ID = 0x52444B4D  # 'RDKM'
+LINEAGE_APPLICATION_ID = RODOKMEN_APPLICATION_ID
 _SQLITE_HEADER = b"SQLite format 3\x00"
 
 
@@ -55,7 +60,7 @@ TEXT_FIELDS = {
     "avatar",
 }
 
-DEFAULT_LINEAGES = (("other", "Ostatní", "#7c7265"),)
+DEFAULT_LINEAGES = (("other", "Other", "#7c7265"),)
 FALLBACK_LINEAGE = "other"
 _HEX_COLOR = re.compile(r"^#[0-9a-fA-F]{6}$")
 
@@ -657,14 +662,18 @@ class GenealogyStore:
         if not path.exists():
             return
         if path.is_dir():
-            raise ValueError("Vybraná cesta je složka, nikoliv soubor rodokmenu.")
+            raise ValueError(t("The selected path is a folder, not a family tree file."))
         if path.stat().st_size == 0:
             return
         with path.open("rb") as file:
             header = file.read(len(_SQLITE_HEADER))
         if header != _SQLITE_HEADER:
             raise ValueError(
-                f"Soubor „{path.name}“ není platný soubor rodokmenu ({RODOKMEN_EXTENSION})."
+                t(
+                    'File "{name}" is not a valid family tree file ({ext}).',
+                    name=path.name,
+                    ext=LINEAGE_EXTENSION,
+                )
             )
 
     def _validate_database_contents(self) -> None:
@@ -684,16 +693,20 @@ class GenealogyStore:
             and "people" not in tables
         ):
             raise ValueError(
-                f"Soubor „{self.path.name}“ neobsahuje databázi aplikace Rodokmen+."
+                t(
+                    'File "{name}" does not contain a {app} database.',
+                    name=self.path.name,
+                    app=app_title(),
+                )
             )
 
     @classmethod
     def create_empty(cls, path: str | Path) -> "GenealogyStore":
-        """Create a brand new empty .rodokmen database, replacing any existing file."""
+        """Create a brand new empty .lineage database, replacing any existing file."""
         destination = Path(path)
         destination.parent.mkdir(parents=True, exist_ok=True)
         fd, raw_tmp = tempfile.mkstemp(
-            dir=destination.parent, prefix=".rodokmen-new-", suffix=".tmp"
+            dir=destination.parent, prefix=".lineage-new-", suffix=".tmp"
         )
         os.close(fd)
         tmp_path = Path(raw_tmp)
@@ -714,7 +727,7 @@ class GenealogyStore:
         if not self._is_memory and destination.resolve() == self.path.resolve():
             return destination
         fd, raw_tmp = tempfile.mkstemp(
-            dir=destination.parent, prefix=".rodokmen-save-", suffix=".tmp"
+            dir=destination.parent, prefix=".lineage-save-", suffix=".tmp"
         )
         os.close(fd)
         tmp_path = Path(raw_tmp)
@@ -901,7 +914,8 @@ class GenealogyStore:
 
     def _seed_metadata(self) -> None:
         self.connection.execute(
-            "INSERT OR IGNORE INTO metadata(key, value) VALUES ('title', 'Můj rodokmen')"
+            "INSERT OR IGNORE INTO metadata(key, value) VALUES ('title', ?)",
+            (t("My Family Tree"),),
         )
         self.connection.execute(
             "INSERT OR IGNORE INTO metadata(key, value) VALUES ('root_id', '')"
@@ -919,7 +933,7 @@ class GenealogyStore:
                 self.connection.execute(
                     "INSERT OR IGNORE INTO lineages(key, label, color, sort_order) "
                     "VALUES (?, ?, ?, ?)",
-                    (key, label, color, order),
+                    (key, t(label), color, order),
                 )
             self.connection.execute(
                 "INSERT INTO metadata(key, value) VALUES ('lineages_seeded', '1')"
@@ -929,14 +943,14 @@ class GenealogyStore:
     def _decode_image_data_url(data_url: str) -> tuple[str, bytes]:
         header, separator, payload = data_url.partition(",")
         if not separator or not header.startswith("data:image/") or ";base64" not in header:
-            raise ValueError("Fotografie v záloze nemá platný obrazový formát.")
+            raise ValueError(t("Photo in backup does not have a valid image format."))
         mime_type = header[5:].split(";", 1)[0].strip().lower()
         try:
             image_data = base64.b64decode("".join(payload.split()), validate=True)
         except ValueError as error:
-            raise ValueError("Fotografie v záloze obsahuje neplatná obrazová data.") from error
+            raise ValueError(t("Photo in backup contains invalid image data.")) from error
         if not image_data:
-            raise ValueError("Fotografie v záloze je prázdná.")
+            raise ValueError(t("Photo in backup is empty."))
         return mime_type, image_data
 
     def _migrate_legacy_photos(self) -> None:
@@ -945,7 +959,7 @@ class GenealogyStore:
 
         legacy_photos = json.loads(self._get_metadata("photos") or "[]")
         if not isinstance(legacy_photos, list):
-            raise ValueError("Archiv fotografií v databázi nemá platný formát.")
+            raise ValueError(t("Photo archive in database has an invalid format."))
 
         with self.connection:
             for photo in legacy_photos:
@@ -1076,11 +1090,11 @@ class GenealogyStore:
 
     @property
     def title(self) -> str:
-        return self._get_metadata("title") or "Můj rodokmen"
+        return self._get_metadata("title") or t("My Family Tree")
 
     @title.setter
     def title(self, value: str) -> None:
-        self._set_metadata("title", value.strip() or "Můj rodokmen")
+        self._set_metadata("title", value.strip() or t("My Family Tree"))
 
     @property
     def root_id(self) -> str | None:
@@ -1091,7 +1105,7 @@ class GenealogyStore:
         if value is not None and not self.connection.execute(
             "SELECT 1 FROM persons WHERE id = ?", (value,)
         ).fetchone():
-            raise ValueError("Kořenová osoba v rodokmenu neexistuje.")
+            raise ValueError(t("Root person does not exist in the family tree."))
         self._set_metadata("root_id", value or "")
 
     def _get_metadata(self, key: str) -> str:
@@ -1116,7 +1130,7 @@ class GenealogyStore:
     @appearance_mode.setter
     def appearance_mode(self, mode: str) -> None:
         if mode not in ("Light", "Dark"):
-            raise ValueError("Vzhled musí být světlý nebo tmavý.")
+            raise ValueError(t("Appearance mode must be Light or Dark."))
         self._set_metadata("appearance_mode", mode)
 
     def list_lineages(self) -> list[dict[str, str]]:
@@ -1134,9 +1148,9 @@ class GenealogyStore:
         label = str(label or "").strip()
         color = str(color or "").strip()
         if not label:
-            raise ValueError("Název rodové linie nesmí být prázdný.")
+            raise ValueError(t("Lineage name cannot be empty."))
         if not _HEX_COLOR.match(color):
-            raise ValueError("Barva rodové linie musí mít tvar #rrggbb.")
+            raise ValueError(t("Lineage color must have the format #rrggbb."))
         return label, color.lower()
 
     def add_lineage(self, label: str, color: str) -> str:
@@ -1170,12 +1184,12 @@ class GenealogyStore:
                 (label, color, key),
             )
         if cursor.rowcount == 0:
-            raise ValueError("Rodová linie neexistuje.")
+            raise ValueError(t("Lineage does not exist."))
 
     def delete_lineage(self, key: str) -> None:
         """Remove a lineage; its people fall back to the default lineage."""
         if key == FALLBACK_LINEAGE:
-            raise ValueError("Výchozí linii „Ostatní“ nelze odebrat.")
+            raise ValueError(t('The default "Other" lineage cannot be removed.'))
         with self.connection:
             self.connection.execute(
                 "UPDATE persons SET lineage = ? WHERE lineage = ?",
@@ -1195,9 +1209,9 @@ class GenealogyStore:
         photo_id: str | None = None,
     ) -> str:
         if not image_data:
-            raise ValueError("Fotografie je prázdná.")
+            raise ValueError(t("Photo is empty."))
         if not mime_type.startswith("image/"):
-            raise ValueError("Soubor není rozpoznán jako fotografie.")
+            raise ValueError(t("File is not recognized as an image."))
         self._validate_image_data(image_data)
         digest = hashlib.sha256(image_data).hexdigest()
         existing = self.connection.execute(
@@ -1229,7 +1243,7 @@ class GenealogyStore:
             "SELECT id FROM photos WHERE sha256 = ?", (digest,)
         ).fetchone()
         if row is None:
-            raise sqlite3.IntegrityError("Fotografii se nepodařilo uložit.")
+            raise sqlite3.IntegrityError(t("Could not save photo."))
         return str(row["id"])
 
     @staticmethod
@@ -1240,7 +1254,7 @@ class GenealogyStore:
             with Image.open(BytesIO(image_data)) as image:
                 image.verify()
         except (OSError, UnidentifiedImageError, ValueError) as error:
-            raise ValueError("Obrazová data fotografie jsou poškozená nebo neplatná.") from error
+            raise ValueError(t("Photo image data is corrupted or invalid.")) from error
 
     def list_photos(self) -> list[dict[str, Any]]:
         rows = self.connection.execute(
@@ -1276,7 +1290,7 @@ class GenealogyStore:
                             for value in (person["given_name"], person["current_surname"])
                             if value
                         )
-                        or "Nová osoba",
+                        or t("New person"),
                         "x1": person["x1"],
                         "y1": person["y1"],
                         "x2": person["x2"],
@@ -1363,14 +1377,14 @@ class GenealogyStore:
         try:
             coordinates = tuple(float(value) for value in (x1, y1, x2, y2))
         except (TypeError, ValueError) as error:
-            raise ValueError("Oblast osoby na fotografii nemá platné souřadnice.") from error
+            raise ValueError(t("Person region on photo has invalid coordinates.")) from error
         x1, y1, x2, y2 = coordinates
         if (
             not all(math.isfinite(value) for value in coordinates)
             or not (0 <= x1 < x2 <= 1)
             or not (0 <= y1 < y2 <= 1)
         ):
-            raise ValueError("Oblast osoby musí být uvnitř fotografie a mít nenulovou velikost.")
+            raise ValueError(t("Person region must lie inside the photo and have a non-zero size."))
         with self.connection:
             self.connection.execute(
                 """
@@ -1556,16 +1570,16 @@ class GenealogyStore:
         mother_id: str | None,
     ) -> None:
         if father_id == child_id or mother_id == child_id:
-            raise ValueError("Osoba nemůže být sama sobě rodičem.")
+            raise ValueError(t("A person cannot be their own parent."))
         if father_id and mother_id and father_id == mother_id:
-            raise ValueError("Otec a matka nemohou být stejnou osobou.")
+            raise ValueError(t("Father and mother cannot be the same person."))
         for parent_id in (father_id, mother_id):
             if parent_id and not self.connection.execute(
                 "SELECT 1 FROM persons WHERE id = ?", (parent_id,)
             ).fetchone():
-                raise ValueError("Vybraný rodič v rodokmenu neexistuje.")
+                raise ValueError(t("Selected parent does not exist in the family tree."))
             if parent_id and self._is_ancestor(child_id, parent_id):
-                raise ValueError("Nelze vytvořit cyklus v rodokmenu.")
+                raise ValueError(t("Cannot create a cycle in the family tree."))
 
         self.connection.execute(
             "DELETE FROM family_children WHERE child_id = ? AND is_primary = 1",
@@ -1690,15 +1704,15 @@ class GenealogyStore:
     def add_relative(self, person_id: str, relation: str, parent_role: str = "") -> str:
         anchor = self.get_person(person_id)
         if anchor is None:
-            raise ValueError("Vybraná osoba už v rodokmenu není.")
+            raise ValueError(t("Selected person is no longer in the family tree."))
         values = self._clean_person({})
         new_id = str(uuid.uuid4())
         with self.connection:
             if relation in ("father", "mother"):
                 field = "fatherId" if relation == "father" else "motherId"
                 if anchor[field]:
-                    raise ValueError("Tato osoba už má zadaného rodiče.")
-                values["firstName"] = "Nový otec" if relation == "father" else "Nová matka"
+                    raise ValueError(t("This person already has that parent assigned."))
+                values["firstName"] = t("New father") if relation == "father" else t("New mother")
                 values["lineage"] = anchor["lineage"] or "other"
                 values["gender"] = "male" if relation == "father" else "female"
             elif relation == "sibling":
@@ -1706,11 +1720,11 @@ class GenealogyStore:
                 values["motherId"] = anchor["motherId"]
             elif relation == "child":
                 if parent_role not in ("father", "mother"):
-                    raise ValueError("U potomka je potřeba určit roli rodiče.")
+                    raise ValueError(t("Parent role must be specified for a child."))
                 values["fatherId" if parent_role == "father" else "motherId"] = person_id
                 values["lineage"] = anchor["lineage"] or "other"
             else:
-                raise ValueError("Neznámý typ příbuzenského vztahu.")
+                raise ValueError(t("Unknown relationship type."))
 
             self._insert_person(new_id, values)
             if relation in ("father", "mother"):
@@ -1748,7 +1762,7 @@ class GenealogyStore:
     def save_person(self, person_id: str, values: dict[str, Any]) -> None:
         existing = self.get_person(person_id)
         if existing is None:
-            raise ValueError("Vybraná osoba už v rodokmenu není.")
+            raise ValueError(t("Selected person is no longer in the family tree."))
         cleaned = self._clean_person({**existing, **values})
         with self.connection:
             self.connection.execute(
@@ -1798,7 +1812,7 @@ class GenealogyStore:
             return ""
         return " ".join(
             part for part in (row["given_name"], row["current_surname"]) if part
-        ) or "Nová osoba"
+        ) or t("New person")
 
     def list_people(self) -> list[dict[str, Any]]:
         rows = self.connection.execute(
@@ -2043,20 +2057,20 @@ class GenealogyStore:
         kind: str = "union",
     ) -> str:
         if union_type not in UNION_TYPES:
-            raise ValueError("Neznámý typ svazku.")
+            raise ValueError(t("Unknown union type."))
         if partner1_role not in PARENT_ROLES or partner2_role not in PARENT_ROLES:
-            raise ValueError("Neznámá rodičovská role.")
+            raise ValueError(t("Unknown parent role."))
         if kind not in ("union", "sibling_group"):
-            raise ValueError("Neznámý typ rodinné skupiny.")
+            raise ValueError(t("Unknown family group type."))
         for partner_id in (partner1_id, partner2_id):
             if partner_id and not self.connection.execute(
                 "SELECT 1 FROM persons WHERE id = ?", (partner_id,)
             ).fetchone():
-                raise ValueError("Vybraný partner v rodokmenu neexistuje.")
+                raise ValueError(t("Selected partner does not exist in the family tree."))
         if partner1_id and partner1_id == partner2_id:
-            raise ValueError("Osoba nemůže být partnerem sama sobě.")
+            raise ValueError(t("A person cannot be their own partner."))
         if partner1_role == partner2_role and partner1_role != "parent":
-            raise ValueError("Partneři nemohou mít stejnou rodičovskou roli.")
+            raise ValueError(t("Partners cannot have the same parent role."))
         with self.connection:
             return self._create_family_row(
                 partner1_id,
@@ -2073,12 +2087,12 @@ class GenealogyStore:
             None,
         )
         if current is None:
-            raise ValueError("Vybraný svazek už neexistuje.")
+            raise ValueError(t("Selected union no longer exists."))
         family = {**current, **values}
         if family["unionType"] not in UNION_TYPES:
-            raise ValueError("Neznámý typ svazku.")
+            raise ValueError(t("Unknown union type."))
         if family["partner1Role"] not in PARENT_ROLES or family["partner2Role"] not in PARENT_ROLES:
-            raise ValueError("Neznámá rodičovská role.")
+            raise ValueError(t("Unknown parent role."))
         if (
             family["partner1Role"] == family["partner2Role"]
             and family["partner1Role"] != "parent"
@@ -2091,23 +2105,23 @@ class GenealogyStore:
             family["partner1Role"] == family["partner2Role"]
             and family["partner1Role"] != "parent"
         ):
-            raise ValueError("Partneři nemohou mít stejnou rodičovskou roli.")
+            raise ValueError(t("Partners cannot have the same parent role."))
         if family["partner1Id"] and family["partner1Id"] == family["partner2Id"]:
-            raise ValueError("Osoba nemůže být partnerem sama sobě.")
+            raise ValueError(t("A person cannot be their own partner."))
         for partner_id in (family["partner1Id"], family["partner2Id"]):
             if partner_id and not self.connection.execute(
                 "SELECT 1 FROM persons WHERE id = ?", (partner_id,)
             ).fetchone():
-                raise ValueError("Vybraný partner v rodokmenu neexistuje.")
+                raise ValueError(t("Selected partner does not exist in the family tree."))
         for child in family["children"]:
             child_id = child["childId"]
             for partner_id in (family["partner1Id"], family["partner2Id"]):
                 if not partner_id:
                     continue
                 if partner_id == child_id:
-                    raise ValueError("Osoba nemůže být sama sobě rodičem.")
+                    raise ValueError(t("A person cannot be their own parent."))
                 if self._is_ancestor(child_id, partner_id):
-                    raise ValueError("Nelze vytvořit cyklus v rodokmenu.")
+                    raise ValueError(t("Cannot create a cycle in the family tree."))
         kind = family["kind"]
         if kind == "sibling_group" and (family["partner1Id"] or family["partner2Id"]):
             kind = "union"
@@ -2145,13 +2159,13 @@ class GenealogyStore:
             None,
         )
         if family is None:
-            raise ValueError("Vybraný svazek už neexistuje.")
+            raise ValueError(t("Selected union no longer exists."))
         if relationship_type not in CHILD_RELATIONSHIP_TYPES:
-            raise ValueError("Neznámý typ vztahu dítěte.")
+            raise ValueError(t("Unknown child relationship type."))
         if not self.connection.execute(
             "SELECT 1 FROM persons WHERE id = ?", (child_id,)
         ).fetchone():
-            raise ValueError("Vybrané dítě v rodokmenu neexistuje.")
+            raise ValueError(t("Selected child does not exist in the family tree."))
         with self.connection:
             if is_primary:
                 father_id = (
@@ -2204,7 +2218,7 @@ class GenealogyStore:
     ) -> str:
         place_name = name.strip()
         if not place_name:
-            raise ValueError("Místo musí mít název.")
+            raise ValueError(t("Place must have a name."))
         place_id = str(uuid.uuid4())
         with self.connection:
             self.connection.execute(
@@ -2217,7 +2231,7 @@ class GenealogyStore:
     def save_place(self, place_id: str, values: dict[str, Any]) -> None:
         name = str(values.get("name", "")).strip()
         if not name:
-            raise ValueError("Místo musí mít název.")
+            raise ValueError(t("Place must have a name."))
         with self.connection:
             self.connection.execute(
                 """
@@ -2282,9 +2296,9 @@ class GenealogyStore:
         description: str = "",
     ) -> str:
         if event_type not in EVENT_TYPES:
-            raise ValueError("Neznámý typ události.")
+            raise ValueError(t("Unknown event type."))
         if bool(person_id) == bool(family_id):
-            raise ValueError("Událost musí patřit právě jedné osobě nebo svazku.")
+            raise ValueError(t("Event must belong to exactly one person or union."))
         event_id = str(uuid.uuid4())
         with self.connection:
             self._insert_event(
@@ -2302,11 +2316,11 @@ class GenealogyStore:
     def save_event(self, event_id: str, values: dict[str, Any]) -> None:
         event_type = values.get("eventType")
         if event_type not in EVENT_TYPES:
-            raise ValueError("Neznámý typ události.")
+            raise ValueError(t("Unknown event type."))
         person_id = values.get("personId")
         family_id = values.get("familyId")
         if bool(person_id) == bool(family_id):
-            raise ValueError("Událost musí patřit právě jedné osobě nebo svazku.")
+            raise ValueError(t("Event must belong to exactly one person or union."))
         with self.connection:
             self.connection.execute(
                 """
@@ -2338,7 +2352,7 @@ class GenealogyStore:
 
     def create_source(self, title: str, archive: str = "") -> str:
         if not title.strip():
-            raise ValueError("Zdroj musí mít název.")
+            raise ValueError(t("Source must have a name."))
         source_id = str(uuid.uuid4())
         with self.connection:
             self.connection.execute(
@@ -2349,7 +2363,7 @@ class GenealogyStore:
 
     def save_source(self, source_id: str, title: str, archive: str = "") -> None:
         if not title.strip():
-            raise ValueError("Zdroj musí mít název.")
+            raise ValueError(t("Source must have a name."))
         with self.connection:
             self.connection.execute(
                 "UPDATE sources SET title = ?, archive = ? WHERE id = ?",
@@ -2563,7 +2577,7 @@ class GenealogyStore:
         people: dict[str, dict[str, Any]],
     ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
         if not isinstance(raw_photos, list) or not isinstance(raw_photo_people, list):
-            raise ValueError("Seznam fotografií v záloze nemá platný formát.")
+            raise ValueError(t("Photo list in backup has an invalid format."))
 
         photos: list[dict[str, Any]] = []
         photo_id_map: dict[str, str] = {}
@@ -2571,12 +2585,12 @@ class GenealogyStore:
         digest_to_id: dict[str, str] = {}
         for raw in raw_photos:
             if not isinstance(raw, dict):
-                raise ValueError("Záloha obsahuje neplatný záznam fotografie.")
+                raise ValueError(t("Backup contains an invalid photo record."))
             source_id = str(raw.get("id") or "")
             if not source_id:
-                raise ValueError("Fotografie v záloze nemá identifikátor.")
+                raise ValueError(t("Photo in backup is missing an identifier."))
             if source_id in photo_id_map:
-                raise ValueError("Záloha obsahuje duplicitní identifikátor fotografie.")
+                raise ValueError(t("Backup contains a duplicate photo identifier."))
             if raw.get("dataUrl"):
                 mime_type, image_data = GenealogyStore._decode_image_data_url(
                     str(raw["dataUrl"])
@@ -2585,20 +2599,20 @@ class GenealogyStore:
                 mime_type = str(raw.get("mimeType") or "").lower()
                 encoded = raw.get("imageDataBase64")
                 if not isinstance(encoded, str):
-                    raise ValueError("Fotografie v záloze neobsahuje obrazová data.")
+                    raise ValueError(t("Photo in backup does not contain image data."))
                 try:
                     image_data = base64.b64decode(encoded, validate=True)
                 except ValueError as error:
-                    raise ValueError("Fotografie v záloze obsahuje neplatná obrazová data.") from error
+                    raise ValueError(t("Photo in backup contains invalid image data.")) from error
                 if not mime_type.startswith("image/") or not image_data:
-                    raise ValueError("Fotografie v záloze nemá platný obrazový formát.")
+                    raise ValueError(t("Photo in backup does not have a valid image format."))
             GenealogyStore._validate_image_data(image_data)
             digest = hashlib.sha256(image_data).hexdigest()
             photo_id = digest_to_id.get(digest)
             if photo_id is None:
                 photo_id = source_id
                 if photo_id in photo_ids:
-                    raise ValueError("Záloha obsahuje duplicitní identifikátor fotografie.")
+                    raise ValueError(t("Backup contains a duplicate photo identifier."))
                 photo_ids.add(photo_id)
                 digest_to_id[digest] = photo_id
                 photos.append(
@@ -2629,7 +2643,7 @@ class GenealogyStore:
             try:
                 coords = tuple(float(value) for value in (x1, y1, x2, y2))
             except (TypeError, ValueError) as error:
-                raise ValueError("Označení osoby na fotografii má neplatné souřadnice.") from error
+                raise ValueError(t("Person tag on photo has invalid coordinates.")) from error
             x1_value, y1_value, x2_value, y2_value = coords
             if (
                 photo_id not in photo_ids
@@ -2638,7 +2652,7 @@ class GenealogyStore:
                 or not (0 <= x1_value < x2_value <= 1)
                 or not (0 <= y1_value < y2_value <= 1)
             ):
-                raise ValueError("Označení osoby na fotografii odkazuje na neplatná data.")
+                raise ValueError(t("Person tag on photo references invalid data."))
             key = (photo_id, person_id)
             if key in link_keys:
                 return
@@ -2662,16 +2676,16 @@ class GenealogyStore:
             if tags is None:
                 tags = []
             if not isinstance(tags, list):
-                raise ValueError("Označení osob v záloze nemá platný formát.")
+                raise ValueError(t("Person tags in backup have an invalid format."))
             for tag in tags:
                 if not isinstance(tag, dict):
-                    raise ValueError("Záloha obsahuje neplatné označení osoby na fotografii.")
+                    raise ValueError(t("Backup contains an invalid person tag on a photo."))
                 try:
                     x = float(tag.get("x", 50))
                     y = float(tag.get("y", 50))
                 except (TypeError, ValueError) as error:
                     raise ValueError(
-                        "Označení osoby na fotografii má neplatnou polohu."
+                        t("Person tag on photo has an invalid position.")
                     ) from error
                 if x > 1 or y > 1:
                     x, y = x / 100, y / 100
@@ -2681,7 +2695,7 @@ class GenealogyStore:
                     or not (0 <= x <= 1)
                     or not (0 <= y <= 1)
                 ):
-                    raise ValueError("Označení osoby na fotografii má neplatnou polohu.")
+                    raise ValueError(t("Person tag on photo has an invalid position."))
                 half_width, half_height = 0.03, 0.04
                 x1 = max(0.0, min(1.0 - 2 * half_width, x - half_width))
                 y1 = max(0.0, min(1.0 - 2 * half_height, y - half_height))
@@ -2696,7 +2710,7 @@ class GenealogyStore:
 
         for raw in raw_photo_people:
             if not isinstance(raw, dict):
-                raise ValueError("Záloha obsahuje neplatnou vazbu osoby na fotografii.")
+                raise ValueError(t("Backup contains an invalid person-to-photo link."))
             source_photo_id = str(raw.get("photoId") or "")
             photo_id = photo_id_map.get(source_photo_id)
             append_link(
@@ -2711,20 +2725,20 @@ class GenealogyStore:
 
     def import_backup(self, data: Any) -> None:
         if not isinstance(data, dict) or not isinstance(data.get("people"), dict):
-            raise ValueError("Soubor neobsahuje platný seznam osob.")
+            raise ValueError(t("File does not contain a valid list of people."))
         incoming: dict[str, dict[str, Any]] = {}
         for key, raw_person in data["people"].items():
             if not isinstance(raw_person, dict):
-                raise ValueError("Záloha obsahuje neplatný záznam osoby.")
+                raise ValueError(t("Backup contains an invalid person record."))
             person_id = str(raw_person.get("id") or key)
             if not person_id or person_id in incoming:
-                raise ValueError("Záloha obsahuje duplicitní nebo prázdný identifikátor osoby.")
+                raise ValueError(t("Backup contains a duplicate or empty person identifier."))
             incoming[person_id] = self._clean_person(raw_person)
             sibling_ids = raw_person.get("siblingIds", [])
             if sibling_ids is None:
                 sibling_ids = []
             if not isinstance(sibling_ids, list):
-                raise ValueError("Seznam sourozenců v záloze nemá platný formát.")
+                raise ValueError(t("Siblings list in backup has an invalid format."))
             if raw_person.get("isSiblingOf"):
                 sibling_ids = [*sibling_ids, raw_person["isSiblingOf"]]
             incoming[person_id]["siblingIds"] = list(
@@ -2733,18 +2747,18 @@ class GenealogyStore:
 
         root_id = str(data["rootId"]) if data.get("rootId") else None
         if root_id is not None and root_id not in incoming:
-            raise ValueError("Kořenová osoba v záloze neexistuje.")
+            raise ValueError(t("Root person in backup does not exist."))
         for person in incoming.values():
             for field in ("fatherId", "motherId", "isSiblingOf"):
                 if person[field] and person[field] not in incoming:
-                    raise ValueError("Záloha odkazuje na neexistující osobu.")
+                    raise ValueError(t("Backup references a non-existent person."))
             if any(sibling_id not in incoming for sibling_id in person["siblingIds"]):
-                raise ValueError("Záloha odkazuje na neexistujícího sourozence.")
+                raise ValueError(t("Backup references a non-existent sibling."))
 
         raw_photos = data.get("photos", [])
         raw_photo_people = data.get("photoPeople", [])
         if not isinstance(raw_photos, list) or not isinstance(raw_photo_people, list):
-            raise ValueError("Archiv fotografií v záloze nemá platný formát.")
+            raise ValueError(t("Photo archive in backup has an invalid format."))
         raw_photos = list(raw_photos)
         raw_photo_people = list(raw_photo_people)
         for person_id, person in incoming.items():
@@ -2788,7 +2802,7 @@ class GenealogyStore:
         normalized_sources = data.get("sources", [])
         normalized_citations = data.get("citations", [])
         if not isinstance(normalized_sources, list) or not isinstance(normalized_citations, list):
-            raise ValueError("Seznam zdrojů nebo citací nemá platný formát.")
+            raise ValueError(t("Sources or citations list has an invalid format."))
         if normalized_places is None or normalized_events is None:
             places, events = self._legacy_events(incoming)
         else:
@@ -2807,7 +2821,7 @@ class GenealogyStore:
             lineages_in = []
             for raw in data["lineages"]:
                 if not isinstance(raw, dict) or not str(raw.get("key") or "").strip():
-                    raise ValueError("Záloha obsahuje neplatnou rodovou linii.")
+                    raise ValueError(t("Backup contains an invalid lineage."))
                 label, color = self._clean_lineage(
                     raw.get("label") or raw["key"], raw.get("color") or "#7c7265"
                 )
@@ -2836,8 +2850,8 @@ class GenealogyStore:
             if FALLBACK_LINEAGE not in known_keys:
                 self.connection.execute(
                     "INSERT INTO lineages(key, label, color, sort_order) "
-                    "VALUES (?, 'Ostatní', '#7c7265', 999)",
-                    (FALLBACK_LINEAGE,),
+                    "VALUES (?, ?, '#7c7265', 999)",
+                    (FALLBACK_LINEAGE, t("Other")),
                 )
             self.connection.execute("DELETE FROM citations")
             self.connection.execute("DELETE FROM events")
@@ -2943,7 +2957,7 @@ class GenealogyStore:
                 )
             self.connection.execute(
                 "UPDATE metadata SET value = ? WHERE key = 'title'",
-                (str(data.get("title") or "Můj rodokmen"),),
+                (str(data.get("title") or t("My Family Tree")),),
             )
             self.connection.execute(
                 "UPDATE metadata SET value = ? WHERE key = 'root_id'",
@@ -2962,12 +2976,12 @@ class GenealogyStore:
         people: dict[str, dict[str, Any]],
     ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
         if not isinstance(raw_families, list) or not isinstance(raw_children, list):
-            raise ValueError("Seznam svazků nebo dětí nemá platný formát.")
+            raise ValueError(t("Unions or children list has an invalid format."))
         families: list[dict[str, Any]] = []
         family_ids: set[str] = set()
         for raw in raw_families:
             if not isinstance(raw, dict):
-                raise ValueError("Záloha obsahuje neplatný svazek.")
+                raise ValueError(t("Backup contains an invalid union."))
             family_id = str(raw.get("id") or "")
             partner1 = raw.get("partner1Id") or None
             partner2 = raw.get("partner2Id") or None
@@ -2976,22 +2990,22 @@ class GenealogyStore:
             role2 = str(raw.get("partner2Role") or "parent")
             kind = str(raw.get("kind") or "union")
             if not family_id or family_id in family_ids:
-                raise ValueError("Záloha obsahuje duplicitní nebo prázdný svazek.")
+                raise ValueError(t("Backup contains a duplicate or empty union."))
             if union_type not in UNION_TYPES or role1 not in PARENT_ROLES or role2 not in PARENT_ROLES:
-                raise ValueError("Svazek obsahuje neplatný typ nebo rodičovskou roli.")
+                raise ValueError(t("Union contains an invalid type or parent role."))
             if role1 == role2 and role1 != "parent":
                 if partner2 is None:
                     role2 = "parent"
                 if partner1 is None:
                     role1 = "parent"
             if role1 == role2 and role1 != "parent":
-                raise ValueError("Partneři nemohou mít stejnou rodičovskou roli.")
+                raise ValueError(t("Partners cannot have the same parent role."))
             if kind not in ("union", "sibling_group"):
-                raise ValueError("Svazek obsahuje neplatný typ rodiny.")
+                raise ValueError(t("Union contains an invalid family type."))
             if partner1 and partner1 not in people or partner2 and partner2 not in people:
-                raise ValueError("Svazek odkazuje na neexistující osobu.")
+                raise ValueError(t("Union references a non-existent person."))
             if partner1 and partner1 == partner2:
-                raise ValueError("Osoba nemůže být partnerem sama sobě.")
+                raise ValueError(t("A person cannot be their own partner."))
             family_ids.add(family_id)
             families.append(
                 {
@@ -3008,17 +3022,17 @@ class GenealogyStore:
         child_keys: set[tuple[str, str]] = set()
         for raw in raw_children:
             if not isinstance(raw, dict):
-                raise ValueError("Záloha obsahuje neplatné propojení dítěte.")
+                raise ValueError(t("Backup contains an invalid child link."))
             family_id = str(raw.get("familyId") or "")
             child_id = str(raw.get("childId") or "")
             relation_type = str(raw.get("relationshipType") or "unknown")
             if family_id not in family_ids or child_id not in people:
-                raise ValueError("Propojení dítěte odkazuje na neexistující záznam.")
+                raise ValueError(t("Child link references a non-existent record."))
             if relation_type not in CHILD_RELATIONSHIP_TYPES:
-                raise ValueError("Propojení dítěte obsahuje neplatný typ vztahu.")
+                raise ValueError(t("Child link contains an invalid relationship type."))
             key = (family_id, child_id)
             if key in child_keys:
-                raise ValueError("Záloha obsahuje duplicitní propojení dítěte.")
+                raise ValueError(t("Backup contains a duplicate child link."))
             child_keys.add(key)
             children.append(
                 {
@@ -3112,17 +3126,17 @@ class GenealogyStore:
         families: list[dict[str, Any]],
     ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
         if not isinstance(raw_places, list) or not isinstance(raw_events, list):
-            raise ValueError("Seznam míst nebo událostí nemá platný formát.")
+            raise ValueError(t("Places or events list has an invalid format."))
         places: list[dict[str, Any]] = []
         place_ids: set[str] = set()
         for raw in raw_places:
             if not isinstance(raw, dict):
-                raise ValueError("Záloha obsahuje neplatné místo.")
+                raise ValueError(t("Backup contains an invalid place."))
             place_id = str(raw.get("id") or "")
             name = str(raw.get("name") or "").strip()
             parent_id = raw.get("parentPlaceId") or None
             if not place_id or place_id in place_ids or not name:
-                raise ValueError("Záloha obsahuje duplicitní nebo neúplné místo.")
+                raise ValueError(t("Backup contains a duplicate or incomplete place."))
             place_ids.add(place_id)
             places.append(
                 {
@@ -3134,27 +3148,27 @@ class GenealogyStore:
                 }
             )
         if any(place["parentPlaceId"] and place["parentPlaceId"] not in place_ids for place in places):
-            raise ValueError("Místo odkazuje na neexistující nadřazené místo.")
+            raise ValueError(t("Place references a non-existent parent place."))
 
         family_ids = {family["id"] for family in families}
         events: list[dict[str, Any]] = []
         event_ids: set[str] = set()
         for raw in raw_events:
             if not isinstance(raw, dict):
-                raise ValueError("Záloha obsahuje neplatnou událost.")
+                raise ValueError(t("Backup contains an invalid event."))
             event_id = str(raw.get("id") or "")
             event_type = str(raw.get("eventType") or "")
             person_id = raw.get("personId") or None
             family_id = raw.get("familyId") or None
             place_id = raw.get("placeId") or None
             if not event_id or event_id in event_ids or event_type not in EVENT_TYPES:
-                raise ValueError("Záloha obsahuje duplicitní nebo neplatnou událost.")
+                raise ValueError(t("Backup contains a duplicate or invalid event."))
             if bool(person_id) == bool(family_id):
-                raise ValueError("Událost musí patřit právě jedné osobě nebo svazku.")
+                raise ValueError(t("Event must belong to exactly one person or union."))
             if person_id and person_id not in people or family_id and family_id not in family_ids:
-                raise ValueError("Událost odkazuje na neexistující osobu nebo svazek.")
+                raise ValueError(t("Event references a non-existent person or union."))
             if place_id and place_id not in place_ids:
-                raise ValueError("Událost odkazuje na neexistující místo.")
+                raise ValueError(t("Event references a non-existent place."))
             event_ids.add(event_id)
             events.append(
                 {
@@ -3173,16 +3187,16 @@ class GenealogyStore:
     @staticmethod
     def _validate_sources(raw_sources: Any) -> list[dict[str, Any]]:
         if not isinstance(raw_sources, list):
-            raise ValueError("Seznam zdrojů nemá platný formát.")
+            raise ValueError(t("Sources list has an invalid format."))
         sources: list[dict[str, Any]] = []
         ids: set[str] = set()
         for raw in raw_sources:
             if not isinstance(raw, dict):
-                raise ValueError("Záloha obsahuje neplatný zdroj.")
+                raise ValueError(t("Backup contains an invalid source."))
             source_id = str(raw.get("id") or "")
             title = str(raw.get("title") or "").strip()
             if not source_id or source_id in ids or not title:
-                raise ValueError("Záloha obsahuje duplicitní nebo neúplný zdroj.")
+                raise ValueError(t("Backup contains a duplicate or incomplete source."))
             ids.add(source_id)
             sources.append(
                 {
@@ -3200,17 +3214,17 @@ class GenealogyStore:
         source_ids: set[str],
     ) -> list[dict[str, Any]]:
         if not isinstance(raw_citations, list):
-            raise ValueError("Seznam citací nemá platný formát.")
+            raise ValueError(t("Citations list has an invalid format."))
         citations: list[dict[str, Any]] = []
         ids: set[str] = set()
         for raw in raw_citations:
             if not isinstance(raw, dict):
-                raise ValueError("Záloha obsahuje neplatnou citaci.")
+                raise ValueError(t("Backup contains an invalid citation."))
             citation_id = str(raw.get("id") or "")
             source_id = str(raw.get("sourceId") or "")
             event_id = str(raw.get("eventId") or "")
             if not citation_id or citation_id in ids or source_id not in source_ids or event_id not in event_ids:
-                raise ValueError("Citace odkazuje na neexistující nebo duplicitní záznam.")
+                raise ValueError(t("Citation references a non-existent or duplicate record."))
             ids.add(citation_id)
             citations.append(
                 {

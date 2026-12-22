@@ -3,13 +3,17 @@ venv/
 build/
 dist/
 *.spec
+!packaging/fedora/*.spec
 *.pdf
+*.rpm
 *.so
 *.pyd
 *.egg-info/
 *.sqlite3
 *.sqlite3-*
+*.lineage
 *.rodokmen
+*.lineage
 *.rodokmen-*
 *.html
 *.json

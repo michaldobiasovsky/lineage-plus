@@ -1,0 +1,77 @@
+name: Build Fedora RPM package
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+  pull_request:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container:
+      image: fedora:42
+    steps:
+      - name: Install Fedora build dependencies
+        run: |
+          dnf install -y --setopt=install_weak_deps=False \
+            git gcc-c++ rpm-build \
+            python3 python3-devel python3-pip \
+            python3-tkinter python3-pillow python3-pillow-tk \
+            python3-reportlab python3-packaging
+
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Install vendored Python dependencies
+        run: |
+          python3 -m pip install --no-cache-dir --break-system-packages customtkinter darkdetect
+
+      - name: Build C++ routing extension (abi3)
+        run: |
+          python3 build_native.py
+          python3 -c "import graph_routing; assert graph_routing.USING_CPP_ROUTING, 'C++ routing extension failed to load'"
+
+      - name: Stamp tag version
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          python3 -c '
+          import os, re
+          from pathlib import Path
+          ver = os.environ["TAG_NAME"].lstrip("vV")
+          p = Path("version.py")
+          p.write_text(
+              re.sub(r"APP_VERSION\s*=\s*\"[^\"]*\"", f"APP_VERSION = \"{ver}\"", p.read_text(encoding="utf-8")),
+              encoding="utf-8",
+          )
+          '
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+
+      - name: Run tests
+        run: python3 -m unittest discover -s tests -v
+
+      - name: Build and verify Fedora RPM
+        run: |
+          python3 build_rpm.py
+          ls -lh dist/*.rpm dist/*.rpm.sha256
+          rpm -qlp dist/*.rpm
+          rpm -qp --requires dist/*.rpm
+
+      - name: Upload Fedora RPM
+        uses: actions/upload-artifact@v4
+        with:
+          name: LineagePlus-Fedora-x86_64-RPM
+          path: |
+            dist/*.rpm
+            dist/*.rpm.sha256
+          if-no-files-found: error
+          retention-days: 14

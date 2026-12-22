@@ -5,7 +5,13 @@ from pathlib import Path
 from unittest.mock import patch
 
 import file_support
-from genealogy import RODOKMEN_APPLICATION_ID, RODOKMEN_EXTENSION, GenealogyStore
+from genealogy import (
+    LINEAGE_EXTENSION,
+    RODOKMEN_APPLICATION_ID,
+    RODOKMEN_EXTENSION,
+    GenealogyStore,
+)
+from i18n import t
 
 
 class _FakeRegKey:
@@ -151,27 +157,31 @@ class RodokmenStoreFormatTests(unittest.TestCase):
             fresh = GenealogyStore.create_empty(copy_path)
             try:
                 self.assertEqual(fresh.count(), 0)
-                self.assertEqual(fresh.title, "Můj rodokmen")
+                self.assertEqual(fresh.title, t("My Family Tree"))
             finally:
                 fresh.close()
 
 
 class FileSupportTests(unittest.TestCase):
-    def test_ensure_rodokmen_extension(self):
+    def test_ensure_lineage_extension_and_legacy_rodokmen_compatibility(self):
         self.assertEqual(
-            file_support.ensure_rodokmen_extension("muj_rod"),
-            Path("muj_rod.rodokmen"),
+            file_support.ensure_lineage_extension("muj_rod"),
+            Path("muj_rod.lineage"),
         )
         self.assertEqual(
-            file_support.ensure_rodokmen_extension("rodina.2026"),
-            Path("rodina.2026.rodokmen"),
+            file_support.ensure_lineage_extension("rodina.2026"),
+            Path("rodina.2026.lineage"),
         )
         self.assertEqual(
-            file_support.ensure_rodokmen_extension("muj.rodokmen"),
+            file_support.ensure_lineage_extension("family.lineage"),
+            Path("family.lineage"),
+        )
+        self.assertEqual(
+            file_support.ensure_lineage_extension("muj.rodokmen"),
             Path("muj.rodokmen"),
         )
         self.assertEqual(
-            file_support.ensure_rodokmen_extension("MUJ.RODOKMEN"),
+            file_support.ensure_lineage_extension("MUJ.RODOKMEN"),
             Path("MUJ.RODOKMEN"),
         )
 
@@ -263,7 +273,11 @@ class FileSupportTests(unittest.TestCase):
                     file_support.is_windows_file_association_registered(reg=fake_reg)
                 )
                 self.assertEqual(
-                    fake_reg.keys[r"Software\Classes\.rodokmen"][""],
+                    fake_reg.keys[rf"Software\Classes\{LINEAGE_EXTENSION}"][""],
+                    file_support.PROG_ID,
+                )
+                self.assertEqual(
+                    fake_reg.keys[rf"Software\Classes\{RODOKMEN_EXTENSION}"][""],
                     file_support.PROG_ID,
                 )
                 self.assertEqual(

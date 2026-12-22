@@ -1,19 +1,26 @@
 import hashlib
 from io import BytesIO
 import json
+import re
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 from urllib.error import URLError
 
 import file_support
+from i18n import t
 import updater
 from updater import (
     ReleaseInfo,
     build_windows_update_script,
+    can_fedora_dnf_update,
     check_for_update,
     cleanup_stale_update_files,
+    download_rpm_update,
     download_update,
+    install_fedora_rpm_update,
     is_newer_version,
     launch_windows_self_update,
     parse_release_payload,
@@ -85,7 +92,12 @@ class UpdaterReleaseAndDownloadTests(unittest.TestCase):
         def failing_open(_req, timeout=10.0):
             raise URLError("offline")
 
-        with self.assertRaisesRegex(RuntimeError, "připojení k internetu"):
+        with self.assertRaisesRegex(
+            RuntimeError,
+            re.escape(
+                t("Could not connect to the update server. Check your internet connection.")
+            ),
+        ):
             check_for_update("0.0.3", opener=failing_open)
 
     def test_download_update_verifies_pe_header_and_sha256(self):
@@ -145,11 +157,17 @@ class UpdaterReleaseAndDownloadTests(unittest.TestCase):
                 if req.full_url.endswith(".sha256")
                 else _FakeHTTPResponse(b"<html>error</html>" * 200)
             )
-            with self.assertRaisesRegex(ValueError, "spustitelný soubor"):
+            with self.assertRaisesRegex(
+                ValueError,
+                re.escape(t("Downloaded file is not a valid Windows executable (.exe).")),
+            ):
                 download_update(release, dest2, min_bytes=1024, opener=bad_pe_open)
 
             # Cancellation aborts cleanly.
-            with self.assertRaisesRegex(RuntimeError, "zrušeno"):
+            with self.assertRaisesRegex(
+                RuntimeError,
+                re.escape(t("Update download was cancelled.")),
+            ):
                 download_update(
                     release,
                     dest2,
@@ -209,6 +227,124 @@ class UpdaterReleaseAndDownloadTests(unittest.TestCase):
             self.assertFalse(file_support.load_auto_check_updates(config))
             self.assertEqual(file_support.load_skipped_update_version(config), "0.2.0")
             self.assertEqual(file_support.load_recent_files(config), [sample.resolve()])
+
+    def test_fedora_rpm_parsing_download_and_dnf_install(self):
+        payload = {
+            "tag_name": "v0.2.0",
+            "name": "Rodokmen Plus 0.2.0",
+            "body": "Podpora Fedory.",
+            "html_url": "https://github.com/michaldobiasovsky/rodokmen/releases/tag/v0.2.0",
+            "assets": [
+                {
+                    "name": "RodokmenPlus-0.2.0-Windows-x64.exe",
+                    "browser_download_url": "https://github.com/michaldobiasovsky/rodokmen/releases/download/v0.2.0/RodokmenPlus-0.2.0-Windows-x64.exe",
+                    "size": 19_000_000,
+                },
+                {
+                    "name": "RodokmenPlus-0.2.0-Windows-x64.exe.sha256",
+                    "browser_download_url": "https://github.com/michaldobiasovsky/rodokmen/releases/download/v0.2.0/RodokmenPlus-0.2.0-Windows-x64.exe.sha256",
+                    "size": 104,
+                },
+                {
+                    "name": "rodokmen-plus-0.2.0-1.x86_64.rpm",
+                    "browser_download_url": "https://github.com/michaldobiasovsky/rodokmen/releases/download/v0.2.0/rodokmen-plus-0.2.0-1.x86_64.rpm",
+                    "size": 650_000,
+                },
+                {
+                    "name": "rodokmen-plus-0.2.0-1.x86_64.rpm.sha256",
+                    "browser_download_url": "https://github.com/michaldobiasovsky/rodokmen/releases/download/v0.2.0/rodokmen-plus-0.2.0-1.x86_64.rpm.sha256",
+                    "size": 99,
+                },
+            ],
+        }
+        info = parse_release_payload(payload)
+        self.assertEqual(info.rpm_asset_name, "rodokmen-plus-0.2.0-1.x86_64.rpm")
+        self.assertTrue(info.rpm_asset_url and info.rpm_asset_url.endswith(".rpm"))
+        self.assertTrue(
+            info.rpm_checksum_url and info.rpm_checksum_url.endswith(".rpm.sha256")
+        )
+        self.assertNotEqual(info.checksum_url, info.rpm_checksum_url)
+
+        rpm_bytes = b"\xed\xab\xee\xdb" + b"\x00" * 2044
+        rpm_digest = hashlib.sha256(rpm_bytes).hexdigest()
+        rpm_checksum_text = f"{rpm_digest}  rodokmen-plus-0.2.0-1.x86_64.rpm\n"
+
+        def fake_open(req, timeout=30.0):
+            if req.full_url.endswith(".rpm.sha256"):
+                return _FakeHTTPResponse(rpm_checksum_text.encode("utf-8"))
+            return _FakeHTTPResponse(rpm_bytes)
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            dest = root / "rodokmen-plus-0.2.0-1.x86_64.rpm"
+            saved = download_rpm_update(info, dest, min_bytes=512, opener=fake_open)
+            self.assertEqual(saved, dest)
+            self.assertEqual(dest.read_bytes(), rpm_bytes)
+
+            # Invalid RPM magic must be rejected.
+            bad_dest = root / "bad.rpm"
+            with self.assertRaisesRegex(ValueError, "RPM"):
+                download_rpm_update(
+                    info,
+                    bad_dest,
+                    min_bytes=512,
+                    opener=lambda req, timeout=30.0: (
+                        _FakeHTTPResponse(rpm_checksum_text.encode("utf-8"))
+                        if req.full_url.endswith(".rpm.sha256")
+                        else _FakeHTTPResponse(b"not-an-rpm" * 200)
+                    ),
+                )
+            self.assertFalse(bad_dest.exists())
+
+            # Successful DNF upgrade relaunches app with open file and cleans up RPM.
+            ran_cmds: list[list[str]] = []
+            spawned: list[list[str]] = []
+            doc = root / "muj.rodokmen"
+            doc.write_bytes(b"")
+            install_fedora_rpm_update(
+                dest,
+                reopen_file=doc,
+                runner=lambda cmd, **_kw: (
+                    ran_cmds.append(cmd),
+                    SimpleNamespace(returncode=0, stdout="OK", stderr=""),
+                )[1],
+                spawner=lambda cmd, **_kw: spawned.append(cmd),
+            )
+            self.assertEqual(ran_cmds[0], ["pkexec", "dnf", "upgrade", "-y", str(dest.resolve())])
+            self.assertEqual(spawned[0], ["/usr/bin/lineage-plus", str(doc.resolve())])
+            self.assertFalse(dest.exists())
+
+            # Polkit cancellation (code 126) raises user-friendly error.
+            dest.write_bytes(rpm_bytes)
+            with self.assertRaisesRegex(
+                RuntimeError,
+                re.escape(
+                    t("Update was cancelled (administrator permission was not granted).")
+                ),
+            ):
+                install_fedora_rpm_update(
+                    dest,
+                    runner=lambda _cmd, **_kw: SimpleNamespace(
+                        returncode=126, stdout="", stderr="dismissed"
+                    ),
+                )
+            self.assertFalse(dest.exists())
+
+    def test_can_fedora_dnf_update_and_default_user_dir(self):
+        with (
+            patch.object(updater.sys, "platform", "linux"),
+            patch.object(updater.shutil, "which", return_value="/usr/bin/tool"),
+        ):
+            self.assertTrue(
+                can_fedora_dnf_update(app_path=Path("/usr/lib64/rodokmen-plus/updater.py"))
+            )
+            self.assertFalse(
+                can_fedora_dnf_update(app_path=Path("/home/user/rodokmen/updater.py"))
+            )
+
+        with patch.object(file_support, "app_base_dir", return_value=Path("/usr/lib64/rodokmen-plus")):
+            with patch.object(file_support.os, "access", return_value=False):
+                self.assertEqual(file_support.default_user_dir(), Path.home())
 
 
 if __name__ == "__main__":

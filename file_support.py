@@ -1,4 +1,4 @@
-"""Helpers for .rodokmen files, recent history, CLI launch, and Windows association."""
+"""Helpers for .lineage / .rodokmen files, recent history, CLI launch, and Windows association."""
 
 from __future__ import annotations
 
@@ -10,29 +10,65 @@ import sqlite3
 import sys
 from typing import Any
 
-from genealogy import RODOKMEN_EXTENSION
+from genealogy import (
+    LINEAGE_EXTENSION,
+    RODOKMEN_EXTENSION,
+    SUPPORTED_DATABASE_EXTENSIONS,
+)
+from i18n import LANGUAGE_PREFERENCES, t
 
-PROG_ID = "RodokmenPlus.Document"
-DOCUMENT_TYPE_LABEL = "Soubor Rodokmen+"
-DEFAULT_FILENAME = f"rodokmen{RODOKMEN_EXTENSION}"
+PROG_ID = "LineagePlus.Document"
+LEGACY_PROG_ID = "RodokmenPlus.Document"
+DEFAULT_FILENAME = f"family-tree{LINEAGE_EXTENSION}"
 LEGACY_SQLITE_FILENAME = "rodokmen.sqlite3"
 
-RODOKMEN_OPEN_FILETYPES = [
-    (f"Soubory rodokmenu (*{RODOKMEN_EXTENSION})", f"*{RODOKMEN_EXTENSION}"),
-    ("Starší SQLite databáze", "*.sqlite3 *.db"),
-    ("Všechny soubory", "*.*"),
-]
-RODOKMEN_SAVE_FILETYPES = [
-    (f"Soubory rodokmenu (*{RODOKMEN_EXTENSION})", f"*{RODOKMEN_EXTENSION}"),
-]
+
+def document_type_label() -> str:
+    return t("Lineage+ Document")
 
 
-def ensure_rodokmen_extension(path: str | Path) -> Path:
-    """Return ``path`` guaranteed to end with the ``.rodokmen`` extension."""
+def open_filetypes() -> list[tuple[str, str]]:
+    return [
+        (
+            t(
+                "Lineage+ files (*{ext} *{legacy})",
+                ext=LINEAGE_EXTENSION,
+                legacy=RODOKMEN_EXTENSION,
+            ),
+            f"*{LINEAGE_EXTENSION} *{RODOKMEN_EXTENSION}",
+        ),
+        (t("Legacy SQLite databases"), "*.sqlite3 *.db"),
+        (t("All files"), "*.*"),
+    ]
+
+
+def save_filetypes() -> list[tuple[str, str]]:
+    return [
+        (
+            t("Lineage+ file (*{ext})", ext=LINEAGE_EXTENSION),
+            f"*{LINEAGE_EXTENSION}",
+        ),
+        (
+            t("Legacy Rodokmen+ file (*{legacy})", legacy=RODOKMEN_EXTENSION),
+            f"*{RODOKMEN_EXTENSION}",
+        ),
+    ]
+
+
+def ensure_lineage_extension(
+    path: str | Path, *, allow_legacy: bool = True
+) -> Path:
+    """Return ``path`` ending in ``.lineage`` (preserving ``.rodokmen`` if allowed)."""
     candidate = Path(path)
-    if candidate.suffix.lower() == RODOKMEN_EXTENSION:
+    suffix = candidate.suffix.lower()
+    if suffix == LINEAGE_EXTENSION:
         return candidate
-    return candidate.with_name(candidate.name + RODOKMEN_EXTENSION)
+    if allow_legacy and suffix == RODOKMEN_EXTENSION:
+        return candidate
+    return candidate.with_name(candidate.name + LINEAGE_EXTENSION)
+
+
+ensure_rodokmen_extension = ensure_lineage_extension
 
 
 def app_base_dir() -> Path:
@@ -42,13 +78,21 @@ def app_base_dir() -> Path:
     return Path(__file__).resolve().parent
 
 
+def default_user_dir() -> Path:
+    """Return a writable default directory for file dialogs."""
+    base = app_base_dir()
+    if base.is_dir() and os.access(base, os.W_OK):
+        return base
+    return Path.home()
+
+
 def default_database_path() -> Path:
-    """Return the default .rodokmen file path next to the application."""
+    """Return the default .lineage file path next to the application."""
     return app_base_dir() / DEFAULT_FILENAME
 
 
 def resolve_startup_file(argv: Sequence[str] | None = None) -> Path | None:
-    """Extract an optional .rodokmen file path passed on the command line."""
+    """Extract an optional family tree file path passed on the command line."""
     args = list(sys.argv[1:] if argv is None else argv)
     after_double_dash = False
     for raw in args:
@@ -64,7 +108,17 @@ def resolve_startup_file(argv: Sequence[str] | None = None) -> Path | None:
 
 
 def recent_files_config_path() -> Path:
-    """Return the per-user path storing recently opened .rodokmen files."""
+    """Return the per-user path storing recently opened files and app preferences."""
+    if sys.platform == "win32":
+        root = Path(os.environ.get("APPDATA") or (Path.home() / "AppData" / "Roaming"))
+        return root / "LineagePlus" / "recent.json"
+    if sys.platform == "darwin":
+        return Path.home() / "Library" / "Application Support" / "LineagePlus" / "recent.json"
+    root = Path(os.environ.get("XDG_CONFIG_HOME") or (Path.home() / ".config"))
+    return root / "lineage-plus" / "recent.json"
+
+
+def _legacy_recent_files_config_path() -> Path:
     if sys.platform == "win32":
         root = Path(os.environ.get("APPDATA") or (Path.home() / "AppData" / "Roaming"))
         return root / "RodokmenPlus" / "recent.json"
@@ -81,11 +135,17 @@ def _path_identity(path: Path) -> str:
 
 def _load_config_dict(config_path: Path | None = None) -> dict[str, Any]:
     target = config_path or recent_files_config_path()
-    try:
-        raw = json.loads(target.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return {}
-    return raw if isinstance(raw, dict) else {}
+    candidates = [target]
+    if config_path is None and not target.exists():
+        candidates.append(_legacy_recent_files_config_path())
+    for candidate in candidates:
+        try:
+            raw = json.loads(candidate.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if isinstance(raw, dict):
+            return raw
+    return {}
 
 
 def _save_config_dict(data: dict[str, Any], config_path: Path | None = None) -> None:
@@ -98,6 +158,24 @@ def _save_config_dict(data: dict[str, Any], config_path: Path | None = None) -> 
         )
     except OSError:
         pass
+
+
+def load_language_preference(config_path: Path | None = None) -> str:
+    """Return the stored language preference ('auto', 'en', or 'cs')."""
+    data = _load_config_dict(config_path)
+    value = data.get("language")
+    return value if value in LANGUAGE_PREFERENCES else "auto"
+
+
+def save_language_preference(
+    language: str, config_path: Path | None = None
+) -> None:
+    """Persist the user's interface language preference ('auto', 'en', or 'cs')."""
+    if language not in LANGUAGE_PREFERENCES:
+        return
+    data = _load_config_dict(config_path)
+    data["language"] = language
+    _save_config_dict(data, config_path)
 
 
 def load_appearance_mode(
@@ -232,19 +310,20 @@ def discover_startup_files(
     *,
     limit: int = 10,
 ) -> list[Path]:
-    """Combine recent existing files with nearby .rodokmen / legacy sqlite files."""
+    """Combine recent existing files with nearby .lineage / .rodokmen / legacy sqlite files."""
     found = load_recent_files(config_path, existing_only=True)
     seen = {_path_identity(path) for path in found}
     directory = search_dir or app_base_dir()
     if directory.is_dir():
         nearby: list[Path] = []
         try:
-            rodokmen_files = sorted(
-                (item for item in directory.glob(f"*{RODOKMEN_EXTENSION}") if item.is_file()),
-                key=lambda item: item.stat().st_mtime,
-                reverse=True,
-            )
-            nearby.extend(rodokmen_files)
+            db_files: list[Path] = []
+            for ext in SUPPORTED_DATABASE_EXTENSIONS:
+                db_files.extend(
+                    item for item in directory.glob(f"*{ext}") if item.is_file()
+                )
+            db_files.sort(key=lambda item: item.stat().st_mtime, reverse=True)
+            nearby.extend(db_files)
             legacy = directory / LEGACY_SQLITE_FILENAME
             if legacy.is_file():
                 nearby.append(legacy)
@@ -268,7 +347,7 @@ def _load_winreg(reg: Any = None) -> Any:
     if reg is not None:
         return reg
     if sys.platform != "win32":
-        raise RuntimeError("Asociace souborů ve Windows je dostupná pouze ve Windows.")
+        raise RuntimeError(t("Windows file associations are only available on Windows."))
     import winreg
 
     return winreg
@@ -295,19 +374,19 @@ def _windows_open_command(entry_script: Path | None = None) -> tuple[str, str]:
         if pythonw.exists():
             python_exe = pythonw
     script = (entry_script or Path(__file__).resolve().with_name("main.py")).resolve()
-    icon_file = script.parent / "assets" / "rodokmen_plus.ico"
+    icon_file = script.parent / "assets" / "lineage_plus.ico"
     icon_spec = f'"{icon_file}"' if icon_file.exists() else f'"{python_exe}",0'
     return f'"{python_exe}" "{script}" "%1"', icon_spec
 
 
 def is_windows_file_association_registered(*, reg: Any = None) -> bool:
-    """Return True if ``.rodokmen`` is registered for Rodokmen+ in HKCU."""
+    """Return True if ``.lineage`` is registered for Lineage+ in HKCU."""
     if reg is None and not supports_windows_file_association():
         return False
     winreg = _load_winreg(reg)
     try:
         with winreg.OpenKey(
-            winreg.HKEY_CURRENT_USER, rf"Software\Classes\{RODOKMEN_EXTENSION}"
+            winreg.HKEY_CURRENT_USER, rf"Software\Classes\{LINEAGE_EXTENSION}"
         ) as ext_key:
             prog_id, _kind = winreg.QueryValueEx(ext_key, "")
         if prog_id != PROG_ID:
@@ -328,12 +407,13 @@ def register_windows_file_association(
     reg: Any = None,
     notify: Callable[[], None] | None = None,
 ) -> str:
-    """Register ``.rodokmen`` for the current Windows user (no admin needed)."""
+    """Register ``.lineage`` and ``.rodokmen`` for the current Windows user."""
     winreg = _load_winreg(reg)
     command, icon_spec = _windows_open_command(entry_script)
     entries = (
+        (rf"Software\Classes\{LINEAGE_EXTENSION}", PROG_ID),
         (rf"Software\Classes\{RODOKMEN_EXTENSION}", PROG_ID),
-        (rf"Software\Classes\{PROG_ID}", DOCUMENT_TYPE_LABEL),
+        (rf"Software\Classes\{PROG_ID}", document_type_label()),
         (rf"Software\Classes\{PROG_ID}\DefaultIcon", icon_spec),
         (rf"Software\Classes\{PROG_ID}\shell\open\command", command),
     )
@@ -367,20 +447,22 @@ def unregister_windows_file_association(
     reg: Any = None,
     notify: Callable[[], None] | None = None,
 ) -> None:
-    """Remove the per-user ``.rodokmen`` file association from HKCU."""
+    """Remove per-user ``.lineage`` and ``.rodokmen`` file associations from HKCU."""
     winreg = _load_winreg(reg)
-    try:
-        with winreg.OpenKey(
-            winreg.HKEY_CURRENT_USER, rf"Software\Classes\{RODOKMEN_EXTENSION}"
-        ) as ext_key:
-            prog_id, _kind = winreg.QueryValueEx(ext_key, "")
-        if prog_id == PROG_ID:
-            _delete_registry_tree(
-                winreg, winreg.HKEY_CURRENT_USER, rf"Software\Classes\{RODOKMEN_EXTENSION}"
-            )
-    except OSError:
-        pass
-    _delete_registry_tree(
-        winreg, winreg.HKEY_CURRENT_USER, rf"Software\Classes\{PROG_ID}"
-    )
+    for ext in SUPPORTED_DATABASE_EXTENSIONS:
+        try:
+            with winreg.OpenKey(
+                winreg.HKEY_CURRENT_USER, rf"Software\Classes\{ext}"
+            ) as ext_key:
+                prog_id, _kind = winreg.QueryValueEx(ext_key, "")
+            if prog_id in (PROG_ID, LEGACY_PROG_ID):
+                _delete_registry_tree(
+                    winreg, winreg.HKEY_CURRENT_USER, rf"Software\Classes\{ext}"
+                )
+        except OSError:
+            pass
+    for prog_id in (PROG_ID, LEGACY_PROG_ID):
+        _delete_registry_tree(
+            winreg, winreg.HKEY_CURRENT_USER, rf"Software\Classes\{prog_id}"
+        )
     (notify or _notify_windows_shell)()

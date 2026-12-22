@@ -9,6 +9,8 @@ from math import ceil, floor
 from time import sleep
 from typing import Any
 
+from i18n import t
+
 try:
     import _graph_routing_cpp  # type: ignore[import-not-found]
 except ImportError:
@@ -156,7 +158,9 @@ def _route_family_connectors(
     if not positions:
         return []
     if grid_step <= 0 or clearance < 0:
-        raise ValueError("Mřížka trasování musí mít kladný krok a nezápornou mezeru.")
+        raise ValueError(
+            t("Routing grid must have a positive step and non-negative clearance.")
+        )
 
     grouped: dict[int, list[tuple[int, dict[str, Any], list[str], list[str]]]] = defaultdict(list)
     for index, family in enumerate(families):
@@ -403,8 +407,11 @@ def _route_family_connectors(
                         break
             if chosen_path is None or chosen_goal is None:
                 raise RuntimeError(
-                    f"Nepodařilo se bezpečně propojit osobu {person_id} "
-                    f"v rodinné vazbě {family_id}."
+                    t(
+                        "Could not safely route person {person_id} in family link {family_id}.",
+                        person_id=person_id,
+                        family_id=family_id,
+                    )
                 )
 
             points: list[Point] = [
@@ -533,8 +540,11 @@ def _route_with_cpp(
     if not succeeded:
         family_id, person_id = spoke_specs[payload][0], spoke_specs[payload][1]
         raise RuntimeError(
-            f"Nepodařilo se bezpečně propojit osobu {person_id} "
-            f"v rodinné vazbě {family_id}."
+            t(
+                "Could not safely route person {person_id} in family link {family_id}.",
+                person_id=person_id,
+                family_id=family_id,
+            )
         )
 
     routes_by_id: dict[str, FamilyRoute] = {}

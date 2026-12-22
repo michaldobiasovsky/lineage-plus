@@ -18,6 +18,7 @@ from reportlab.pdfgen.canvas import Canvas
 
 from genealogy import build_graph_layout, format_life_date, resolve_graph_genders
 from graph_routing import CARD_WIDTH, graph_routing_dimensions, route_family_connectors
+from i18n import app_title, t, tn
 
 
 def _font_candidates() -> list[Path]:
@@ -25,7 +26,9 @@ def _font_candidates() -> list[Path]:
     reportlab_fonts = Path(reportlab.__file__).parent / "fonts"
     return [
         customtkinter_fonts,
+        Path("/usr/share/fonts/dejavu-sans-fonts/DejaVuSans.ttf"),
         Path("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"),
+        Path("/usr/share/fonts/liberation-sans-fonts/LiberationSans-Regular.ttf"),
         Path("/usr/share/fonts/truetype/liberation2/LiberationSans-Regular.ttf"),
         Path("/Library/Fonts/Arial.ttf"),
         Path("/System/Library/Fonts/Supplemental/Arial.ttf"),
@@ -44,8 +47,10 @@ def _register_font(text: str) -> str:
             pdfmetrics.registerFont(font)
             return font_name
     raise RuntimeError(
-        "Nenašel se font podporující české znaky. Nainstalujte například "
-        "DejaVu Sans nebo Arial a zkuste export znovu."
+        t(
+            "No font supporting Unicode characters was found. Please install "
+            "DejaVu Sans or Arial and try exporting again."
+        )
     )
 
 
@@ -94,7 +99,7 @@ def export_graph_pdf(
     lineage_colors = lineage_colors or {}
     layout = build_graph_layout(people, root_id, families)
     if not people or not layout:
-        raise ValueError("Prázdný rodokmen nelze exportovat.")
+        raise ValueError(t("An empty family tree cannot be exported."))
     gender_by_id = resolve_graph_genders(people, families or [])
 
     min_generation = min(position[0] for position in layout.values())
@@ -124,23 +129,39 @@ def export_graph_pdf(
     offset_y = margin + footer_height + (available_height - graph_height * scale) / 2
 
     people_by_id = {person["id"]: person for person in people}
-    text_values = [title]
-    text_values.extend(
-        (
-            "Gen 0 · Kořen / další větve",
-            "Gen 1 · Rodiče",
-            "Gen 2 · Prarodiče",
-            "Gen 3 · Praprarodiče",
-            "Generace",
-            "Rodokmen · export grafu",
-            "osob · rodokmen v měřítku pro tisk na A0",
-            "Nová osoba",
-            "SŇ manželství PAR partnerství NES nesezdaní BIO biologický pár ? neupřesněno",
-            "Barvy: muž modře · žena růžově · pohlaví neurčeno šedě",
-            "* †",
-            "…",
-        )
+    people_count_label = tn("people_count", len(people))
+    subtitle = t(
+        "{people_count} · A0 · MAR marriage · PAR partnership · UNM unmarried · "
+        "BIO biological pair · ? unspecified · male blue · female pink · unknown gray",
+        people_count=people_count_label,
     )
+    generation_names = {
+        0: t("Gen 0 · Root / other branches"),
+        1: t("Gen 1 · Parents"),
+        2: t("Gen 2 · Grandparents"),
+        3: t("Gen 3 · Great-grandparents"),
+    }
+    union_codes = {
+        "marriage": t("MAR"),
+        "partnership": t("PAR"),
+        "unmarried": t("UNM"),
+        "biological": t("BIO"),
+        "unknown": "?",
+    }
+    footer_text = t("{app} · graph export", app=app_title())
+    fallback_person_name = t("New person")
+
+    text_values = [
+        title,
+        subtitle,
+        footer_text,
+        fallback_person_name,
+        t("Generation {generation}", generation=4),
+        *generation_names.values(),
+        *union_codes.values(),
+        "* †",
+        "…",
+    ]
     for person in people:
         text_values.extend(
             str(person.get(field) or "")
@@ -149,14 +170,14 @@ def export_graph_pdf(
     font_name = _register_font(" ".join(text_values))
     path = Path(destination)
     with tempfile.NamedTemporaryFile(
-        prefix=".rodokmen-", suffix=".pdf", dir=path.parent, delete=False
+        prefix=".lineage-", suffix=".pdf", dir=path.parent, delete=False
     ) as temporary:
         temporary_path = Path(temporary.name)
 
     try:
         pdf = Canvas(str(temporary_path), pagesize=page_size, pageCompression=1)
         pdf.setTitle(title)
-        pdf.setAuthor("Rodokmen")
+        pdf.setAuthor(app_title())
         pdf.setFillColor(white)
         pdf.rect(0, 0, page_width, page_height, fill=1, stroke=0)
 
@@ -168,9 +189,7 @@ def export_graph_pdf(
         pdf.drawString(
             margin,
             page_height - margin - 38,
-            f"{len(people)} osob · A0 · SŇ manželství · PAR partnerství · "
-            "NES nesezdaní · BIO biologický pár · ? neupřesněno · "
-            "muž modře · žena růžově · neznámé šedě",
+            subtitle,
         )
 
         def page_x(x: float) -> float:
@@ -200,13 +219,6 @@ def export_graph_pdf(
         )
         pdf.saveState()
         pdf.setLineCap(1)
-        union_codes = {
-            "marriage": "SŇ",
-            "partnership": "PAR",
-            "unmarried": "NES",
-            "biological": "BIO",
-            "unknown": "?",
-        }
         for route in routes:
             union_type = route.union_type
             dash = {
@@ -302,12 +314,6 @@ def export_graph_pdf(
                         )
                     pdf.drawPath(crossing, stroke=1, fill=0)
 
-        generation_names = {
-            0: "Gen 0 · Kořen / další větve",
-            1: "Gen 1 · Rodiče",
-            2: "Gen 2 · Prarodiče",
-            3: "Gen 3 · Praprarodiče",
-        }
         heading_size = max(5, 11 * scale)
         for generation, person_ids in generations.items():
             person_ids.sort(key=lambda person_id: layout[person_id][1])
@@ -319,7 +325,9 @@ def export_graph_pdf(
             pdf.drawCentredString(
                 page_x(heading_x),
                 page_y(18) - heading_size * 0.35,
-                generation_names.get(generation, f"Generace {generation}"),
+                generation_names.get(
+                    generation, t("Generation {generation}", generation=generation)
+                ),
             )
 
             for person_id in person_ids:
@@ -362,7 +370,7 @@ def export_graph_pdf(
                     part
                     for part in (person.get("firstName", ""), person.get("lastName", ""))
                     if part
-                ) or "Nová osoba"
+                ) or fallback_person_name
                 dates = " · ".join(
                     date
                     for date in (
@@ -392,7 +400,7 @@ def export_graph_pdf(
         pdf.drawRightString(
             page_width - margin,
             margin,
-            "Rodokmen · export grafu",
+            footer_text,
         )
         pdf.save()
         temporary_path.replace(path)

@@ -1,0 +1,14 @@
+[Desktop Entry]
+Type=Application
+Name=Lineage+
+Name[cs]=Rodokmen+
+GenericName=Family Tree Editor
+GenericName[cs]=Editor rodokmenů
+Comment=Local family tree editor and PDF exporter
+Comment[cs]=Lokální editor rodokmenů a export do PDF
+Exec=/usr/bin/lineage-plus %f
+Icon=lineage-plus
+Terminal=false
+Categories=Utility;Office;Education;
+MimeType=application/x-lineage-plus;application/x-rodokmen;
+StartupNotify=true

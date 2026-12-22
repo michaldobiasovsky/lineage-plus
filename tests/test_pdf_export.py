@@ -3,6 +3,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from i18n import t
 from pdf_export import export_graph_pdf
 
 
@@ -60,8 +61,8 @@ class GraphPdfExportTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "rodokmen.pdf"
 
-            with self.assertRaisesRegex(ValueError, "Prázdný rodokmen"):
-                export_graph_pdf(path, "Rodokmen", [], None)
+            with self.assertRaisesRegex(ValueError, re.escape(t("An empty family tree cannot be exported."))):
+                export_graph_pdf(path, "Family Tree", [], None)
 
             self.assertFalse(path.exists())
 
