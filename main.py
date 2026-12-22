@@ -669,6 +669,36 @@ def _theme_color(component: str, setting: str, dark: bool) -> str:
     return color[1 if dark else 0] if isinstance(color, (list, tuple)) else color
 
 
+def _apply_windows_app_icon(window: Any, ico_path: Path | None) -> None:
+    """Apply the Windows .ico to root and future CTkToplevel windows.
+
+    CustomTkinter schedules a 200 ms callback on Windows that overwrites the
+    titlebar icon with its default icon unless ``iconbitmap`` has been called.
+    """
+    if ico_path is not None and ico_path.is_file():
+        ico_str = str(ico_path)
+        try:
+            window.iconbitmap(default=ico_str)
+        except Exception:
+            pass
+        try:
+            window.iconbitmap(ico_str)
+        except Exception:
+            window._iconbitmap_method_called = True
+
+        def _set_toplevel_icon(toplevel: Any) -> None:
+            try:
+                if not getattr(toplevel, "_iconbitmap_method_called", False):
+                    toplevel.iconbitmap(ico_str)
+            except Exception:
+                pass
+
+        ctk.CTkToplevel._windows_set_titlebar_icon = _set_toplevel_icon  # type: ignore[method-assign]
+    else:
+        # Prevent CustomTkinter's 200 ms timer from replacing iconphoto().
+        window._iconbitmap_method_called = True
+
+
 class PersonPicker(ctk.CTkFrame):
     def __init__(
         self,
@@ -871,6 +901,15 @@ class PersonPicker(ctk.CTkFrame):
 
 class GenealogyApp(ctk.CTk):
     def __init__(self, initial_file: Path | None = None) -> None:
+        if sys.platform.startswith("win"):
+            try:
+                import ctypes
+
+                ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(
+                    "cz.lineageplus.app"
+                )
+            except Exception:
+                pass
         set_language(load_language_preference())
         ctk.set_appearance_mode(load_appearance_mode(fallback_db=initial_file))
         ctk.set_default_color_theme("blue")
@@ -961,6 +1000,9 @@ class GenealogyApp(ctk.CTk):
         icon_path = _resource_path("assets/lineage_plus.png")
         if not icon_path.is_file():
             icon_path = _resource_path("assets/rodokmen_plus.png")
+        ico_path = _resource_path("assets/lineage_plus.ico")
+        if not ico_path.is_file():
+            ico_path = _resource_path("assets/rodokmen_plus.ico")
         with Image.open(icon_path) as icon_source:
             icon = icon_source.resize((64, 64), Image.Resampling.LANCZOS)
             welcome_icon = icon_source.resize((72, 72), Image.Resampling.LANCZOS)
@@ -971,6 +1013,8 @@ class GenealogyApp(ctk.CTk):
                 size=(72, 72),
             )
         self.iconphoto(True, self._app_icon)
+        if sys.platform.startswith("win"):
+            _apply_windows_app_icon(self, ico_path if ico_path.is_file() else None)
         try:
             tk_dpi = float(self.winfo_fpixels("1i"))
         except tk.TclError:

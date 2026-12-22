@@ -59,6 +59,7 @@ jobs:
           --collect-all customtkinter
           --hidden-import _graph_routing_cpp
           --add-data "assets/lineage_plus.png;assets"
+          --add-data "assets/lineage_plus.ico;assets"
           --add-data "locales;locales"
           main.py
 

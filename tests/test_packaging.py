@@ -26,6 +26,62 @@ class DatabasePathTests(unittest.TestCase):
                 Path(main.__file__).resolve().with_name("family-tree.lineage"),
             )
 
+    def test_windows_ico_has_valid_bmp_frames_and_is_bundled_in_workflow(self):
+        import struct
+
+        repo_root = Path(main.__file__).resolve().parent
+        ico_path = repo_root / "assets" / "lineage_plus.ico"
+        data = ico_path.read_bytes()
+        reserved, ico_type, count = struct.unpack_from("<HHH", data, 0)
+        self.assertEqual((reserved, ico_type), (0, 1))
+        self.assertGreaterEqual(count, 6)
+        sizes_and_sigs = {}
+        for index in range(count):
+            w, h, _c, _r, planes, bpp, _size, offset = struct.unpack_from(
+                "<BBBBHHII", data, 6 + index * 16
+            )
+            self.assertEqual(planes, 1)
+            self.assertEqual(bpp, 32)
+            sizes_and_sigs[w or 256] = data[offset : offset + 4]
+        # Small/medium sizes must use BMP/DIB (BITMAPINFOHEADER = 40 bytes) for Tk/Win32.
+        for size in (16, 24, 32, 48, 64, 128):
+            self.assertEqual(sizes_and_sigs.get(size), b"(\x00\x00\x00")
+        self.assertEqual(sizes_and_sigs.get(256), b"\x89PNG")
+
+        workflow = (
+            repo_root / ".github" / "workflows" / "build-windows-portable.yml"
+        ).read_text(encoding="utf-8")
+        self.assertIn('--add-data "assets/lineage_plus.ico;assets"', workflow)
+        self.assertIn('--add-data "assets/lineage_plus.png;assets"', workflow)
+
+    def test_apply_windows_app_icon_sets_root_and_toplevel_hook(self):
+        import customtkinter as ctk
+
+        calls: list[tuple[tuple, dict]] = []
+
+        class FakeWindow:
+            _iconbitmap_method_called = False
+
+            def iconbitmap(self, *args, **kwargs):
+                self._iconbitmap_method_called = True
+                calls.append((args, kwargs))
+
+        ico_path = Path(main.__file__).resolve().parent / "assets" / "lineage_plus.ico"
+        orig_hook = ctk.CTkToplevel._windows_set_titlebar_icon
+        try:
+            win = FakeWindow()
+            main._apply_windows_app_icon(win, ico_path)
+            self.assertTrue(win._iconbitmap_method_called)
+            self.assertIn(((), {"default": str(ico_path)}), calls)
+            self.assertIn(((str(ico_path),), {}), calls)
+
+            dialog = FakeWindow()
+            ctk.CTkToplevel._windows_set_titlebar_icon(dialog)
+            self.assertTrue(dialog._iconbitmap_method_called)
+            self.assertEqual(calls[-1], ((str(ico_path),), {}))
+        finally:
+            ctk.CTkToplevel._windows_set_titlebar_icon = orig_hook
+
 
 if __name__ == "__main__":
     unittest.main()
