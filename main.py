@@ -168,6 +168,143 @@ def _safe_filename(value: str, fallback: str = "family-tree") -> str:
     return cleaned or fallback
 
 
+MINIMAP_WIDTH = 220
+MINIMAP_HEIGHT = 140
+MINIMAP_PADDING = 8.0
+MINIMAP_MARGIN = 12.0
+
+
+def _hex_to_rgb(color: str) -> tuple[int, int, int]:
+    cleaned = color.strip().lstrip("#")
+    if len(cleaned) != 6:
+        return (128, 128, 128)
+    try:
+        return (
+            int(cleaned[0:2], 16),
+            int(cleaned[2:4], 16),
+            int(cleaned[4:6], 16),
+        )
+    except ValueError:
+        return (128, 128, 128)
+
+
+def _blend_hex(fg: str, bg: str, alpha: float) -> str:
+    """Blend ``fg`` over ``bg`` hex colors using ``alpha`` in ``[0.0, 1.0]``."""
+    t_val = max(0.0, min(1.0, float(alpha)))
+    fr, fg_c, fb = _hex_to_rgb(fg)
+    br, bg_c, bb = _hex_to_rgb(bg)
+    r = round(br + (fr - br) * t_val)
+    g = round(bg_c + (fg_c - bg_c) * t_val)
+    b = round(bb + (fb - bb) * t_val)
+    return f"#{r:02x}{g:02x}{b:02x}"
+
+
+def _hex_to_rgba(color: str, alpha: int) -> tuple[int, int, int, int]:
+    r, g, b = _hex_to_rgb(color)
+    return (r, g, b, max(0, min(255, int(alpha))))
+
+
+def _minimap_local_coords(
+    event_x: float,
+    event_y: float,
+    canvas_height: float,
+    *,
+    width: float = MINIMAP_WIDTH,
+    height: float = MINIMAP_HEIGHT,
+    margin: float = MINIMAP_MARGIN,
+) -> tuple[float, float] | None:
+    """Return ``(mx, my)`` inside the bottom-left minimap box, or ``None`` if outside."""
+    if canvas_height <= height + margin:
+        return None
+    left = margin
+    top = canvas_height - margin - height
+    mx = float(event_x) - left
+    my = float(event_y) - top
+    if 0.0 <= mx <= width and 0.0 <= my <= height:
+        return mx, my
+    return None
+
+
+def _minimap_transform(
+    graph_width: float,
+    graph_height: float,
+    map_width: float = MINIMAP_WIDTH,
+    map_height: float = MINIMAP_HEIGHT,
+    padding: float = MINIMAP_PADDING,
+) -> tuple[float, float, float]:
+    """Return ``(scale, offset_x, offset_y)`` fitting the graph inside the minimap."""
+    safe_gw = max(1.0, float(graph_width))
+    safe_gh = max(1.0, float(graph_height))
+    avail_w = max(1.0, float(map_width) - 2.0 * padding)
+    avail_h = max(1.0, float(map_height) - 2.0 * padding)
+    scale = min(avail_w / safe_gw, avail_h / safe_gh)
+    drawn_w = safe_gw * scale
+    drawn_h = safe_gh * scale
+    offset_x = (float(map_width) - drawn_w) / 2.0
+    offset_y = (float(map_height) - drawn_h) / 2.0
+    return scale, offset_x, offset_y
+
+
+def _minimap_viewport_rect(
+    xview: tuple[float, float],
+    yview: tuple[float, float],
+    graph_width: float,
+    graph_height: float,
+    scale: float,
+    offset_x: float,
+    offset_y: float,
+    *,
+    min_size: float = 6.0,
+) -> tuple[float, float, float, float]:
+    """Project canvas ``xview`` / ``yview`` fractions into minimap coordinates."""
+    drawn_w = max(1.0, float(graph_width) * scale)
+    drawn_h = max(1.0, float(graph_height) * scale)
+    x0 = max(0.0, min(1.0, float(xview[0])))
+    x1 = max(x0, min(1.0, float(xview[1])))
+    y0 = max(0.0, min(1.0, float(yview[0])))
+    y1 = max(y0, min(1.0, float(yview[1])))
+
+    rx0 = offset_x + x0 * drawn_w
+    rx1 = offset_x + x1 * drawn_w
+    ry0 = offset_y + y0 * drawn_h
+    ry1 = offset_y + y1 * drawn_h
+
+    if rx1 - rx0 < min_size:
+        center_x = (rx0 + rx1) / 2.0
+        half = min(min_size / 2.0, drawn_w / 2.0)
+        rx0 = max(offset_x, min(offset_x + drawn_w - 2.0 * half, center_x - half))
+        rx1 = rx0 + 2.0 * half
+    if ry1 - ry0 < min_size:
+        center_y = (ry0 + ry1) / 2.0
+        half = min(min_size / 2.0, drawn_h / 2.0)
+        ry0 = max(offset_y, min(offset_y + drawn_h - 2.0 * half, center_y - half))
+        ry1 = ry0 + 2.0 * half
+    return rx0, ry0, rx1, ry1
+
+
+def _minimap_point_to_scroll(
+    mx: float,
+    my: float,
+    xview: tuple[float, float],
+    yview: tuple[float, float],
+    graph_width: float,
+    graph_height: float,
+    scale: float,
+    offset_x: float,
+    offset_y: float,
+) -> tuple[float, float]:
+    """Convert a minimap click/drag point to centered ``xview_moveto`` / ``yview_moveto``."""
+    drawn_w = max(1.0, float(graph_width) * scale)
+    drawn_h = max(1.0, float(graph_height) * scale)
+    span_x = max(0.0, min(1.0, float(xview[1]) - float(xview[0])))
+    span_y = max(0.0, min(1.0, float(yview[1]) - float(yview[0])))
+    center_x = (float(mx) - offset_x) / drawn_w
+    center_y = (float(my) - offset_y) / drawn_h
+    target_x = max(0.0, min(max(0.0, 1.0 - span_x), center_x - span_x / 2.0))
+    target_y = max(0.0, min(max(0.0, 1.0 - span_y), center_y - span_y / 2.0))
+    return target_x, target_y
+
+
 def _wrap_toolbar_rows(
     widths: Sequence[int], available_width: int, gap: int = 6
 ) -> list[list[int]]:
@@ -508,6 +645,12 @@ class GenealogyApp(ctk.CTk):
         self.graph_toolbar_flow: ctk.CTkFrame | None = None
         self.graph_toolbar_items: list[tuple[ctk.CTkBaseClass, int]] = []
         self._graph_toolbar_layout: tuple[list[list[int]], int, tuple[int, ...]] | None = None
+        self._minimap_image_id: int | None = None
+        self._minimap_viewport_rect_id: int | None = None
+        self._minimap_photos: dict[str, Any] = {}
+        self._minimap_state: dict[str, Any] | None = None
+        self._minimap_hovered = False
+        self._minimap_dragging = False
         self.lineage_menu: ctk.CTkOptionMenu | None = None
 
         self.title(app_title())
@@ -608,6 +751,12 @@ class GenealogyApp(ctk.CTk):
         self.header_frame = None
         self.workspace_frame = None
         self.busy_overlay = None
+        self._minimap_image_id = None
+        self._minimap_viewport_rect_id = None
+        self._minimap_photos.clear()
+        self._minimap_state = None
+        self._minimap_hovered = False
+        self._minimap_dragging = False
         self.workspace_built = False
 
         self._build_layout()
@@ -1116,8 +1265,19 @@ class GenealogyApp(ctk.CTk):
             surface, orientation="vertical", command=self.graph_canvas.yview
         )
         vertical.grid(row=0, column=1, sticky="ns")
+        def on_xscroll(first: str, last: str) -> None:
+            horizontal.set(first, last)
+            self._update_graph_minimap_viewport()
+
+        def on_yscroll(first: str, last: str) -> None:
+            vertical.set(first, last)
+            self._update_graph_minimap_viewport()
+
         self.graph_canvas.configure(
-            xscrollcommand=horizontal.set, yscrollcommand=vertical.set
+            xscrollcommand=on_xscroll, yscrollcommand=on_yscroll
+        )
+        self.graph_canvas.bind(
+            "<Configure>", lambda _event: self._update_graph_minimap_viewport(), add="+"
         )
         self.graph_canvas.bind("<MouseWheel>", self._graph_mousewheel)
         self.graph_canvas.bind("<Button-4>", self._graph_mousewheel_linux)
@@ -1128,6 +1288,12 @@ class GenealogyApp(ctk.CTk):
         self.graph_canvas.bind("<Double-Button-1>", self._on_graph_double_click)
         self.graph_canvas.bind("<Motion>", self._on_graph_motion)
         self.graph_canvas.bind("<Leave>", self._on_graph_leave)
+        self._minimap_image_id = None
+        self._minimap_viewport_rect_id = None
+        self._minimap_photos.clear()
+        self._minimap_state = None
+        self._minimap_hovered = False
+        self._minimap_dragging = False
 
         self.graph_tooltip = ctk.CTkToplevel(self)
         self.graph_tooltip.withdraw()
@@ -1774,6 +1940,7 @@ class GenealogyApp(ctk.CTk):
             )
             canvas.configure(scrollregion=(0, 0, 500, 300))
             self.graph_hint.configure(text=_people_count_text(0))
+            self._clear_graph_minimap()
             return
 
         generations: dict[int, list[str]] = {}
@@ -2076,12 +2243,280 @@ class GenealogyApp(ctk.CTk):
                 total=_people_count_text(all_people_count),
             )
         )
+        self._render_graph_minimap(
+            graph_width=width,
+            graph_height=height,
+            card_width=card_width,
+            card_height=card_height,
+            positions=positions,
+            routes=routes,
+            gender_by_id=gender_by_id,
+            people_by_id=people_by_id,
+            lineage_colors=lineage_colors,
+        )
         self._update_graph_selection()
         if preserve_view:
             canvas.xview_moveto(old_x)
             canvas.yview_moveto(old_y)
+            self._update_graph_minimap_viewport()
         else:
             self.after_idle(self._center_graph_root)
+
+    def _clear_graph_minimap(self) -> None:
+        self._minimap_state = None
+        self._minimap_image_id = None
+        self._minimap_viewport_rect_id = None
+        self._minimap_photos.clear()
+        self._minimap_hovered = False
+        self._minimap_dragging = False
+        if hasattr(self, "graph_canvas") and self.graph_canvas.winfo_exists():
+            self.graph_canvas.delete("minimap")
+
+    def _build_minimap_photo(self, state: dict[str, Any], *, active: bool) -> Any:
+        from PIL import Image, ImageDraw, ImageTk
+
+        dark = ctk.get_appearance_mode() == "Dark"
+        width = int(MINIMAP_WIDTH)
+        height = int(MINIMAP_HEIGHT)
+        image = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+        draw = ImageDraw.Draw(image)
+
+        canvas_bg = "#1c1e22" if dark else "#f5f3ed"
+        surface_hex = "#22262b" if dark else "#fbf9f4"
+        border_hex = "#58616c" if dark else "#b5ada0"
+        bg_alpha = 236 if active else 132
+        border_alpha = 225 if active else 115
+
+        draw.rounded_rectangle(
+            (0, 0, width - 1, height - 1),
+            radius=8,
+            fill=_hex_to_rgba(surface_hex, bg_alpha),
+            outline=_hex_to_rgba(border_hex, border_alpha),
+            width=1,
+        )
+
+        # Dim colors toward neutral surface when idle; full vivid colors when hovered.
+        color_mix = 1.0 if active else 0.42
+        line_alpha = 230 if active else 120
+        card_alpha = 250 if active else 155
+        outline_alpha = 240 if active else 135
+        mute_base = "#2d3238" if dark else "#e7e3da"
+
+        for coords, raw_color in state["lines"]:
+            color = _blend_hex(raw_color, mute_base, color_mix)
+            draw.line(coords, fill=_hex_to_rgba(color, line_alpha), width=1)
+
+        root_id = self.store.root_id if self.store is not None else None
+        for person_id, x0, y0, x1, y1, raw_fill in state["cards"]:
+            is_selected = person_id == self.selected_id
+            is_root = person_id == root_id
+            raw_outline = "#f1c96b" if is_selected else ("#d59b3c" if is_root else "#89939c")
+            fill = _blend_hex(raw_fill, canvas_bg if not active else surface_hex, color_mix)
+            outline = _blend_hex(raw_outline, mute_base, 0.65 if (not active and is_selected) else color_mix)
+            draw.rectangle(
+                (x0, y0, x1, y1),
+                fill=_hex_to_rgba(fill, card_alpha),
+                outline=_hex_to_rgba(outline, outline_alpha),
+                width=2 if (active and is_selected) else 1,
+            )
+
+        return ImageTk.PhotoImage(image)
+
+    def _rebuild_minimap_images(self) -> None:
+        state = self._minimap_state
+        if state is None or not hasattr(self, "graph_canvas") or not self.graph_canvas.winfo_exists():
+            return
+        self._minimap_photos = {
+            "idle": self._build_minimap_photo(state, active=False),
+            "active": self._build_minimap_photo(state, active=True),
+        }
+        self._apply_minimap_visual_state()
+
+    def _apply_minimap_visual_state(self) -> None:
+        if (
+            self._minimap_image_id is None
+            or self._minimap_viewport_rect_id is None
+            or not self._minimap_photos
+            or not hasattr(self, "graph_canvas")
+            or not self.graph_canvas.winfo_exists()
+        ):
+            return
+        active = self._minimap_hovered or self._minimap_dragging
+        dark = ctk.get_appearance_mode() == "Dark"
+        surface_hex = "#22262b" if dark else "#fbf9f4"
+        vivid_outline = "#6cb2f5" if dark else "#2b6cb0"
+        vivid_fill = "#5ea3e8" if dark else "#3182ce"
+
+        photo = self._minimap_photos["active" if active else "idle"]
+        self.graph_canvas.itemconfigure(self._minimap_image_id, image=photo)
+        self.graph_canvas.itemconfigure(
+            self._minimap_viewport_rect_id,
+            outline=vivid_outline if active else _blend_hex(vivid_outline, surface_hex, 0.52),
+            fill=vivid_fill if active else _blend_hex(vivid_fill, surface_hex, 0.45),
+            stipple="gray25" if active else "gray12",
+            width=2 if active else 1,
+        )
+
+    def _set_minimap_hovered(self, hovered: bool) -> None:
+        if hovered == self._minimap_hovered:
+            return
+        self._minimap_hovered = hovered
+        self._apply_minimap_visual_state()
+
+    def _render_graph_minimap(
+        self,
+        *,
+        graph_width: float,
+        graph_height: float,
+        card_width: float,
+        card_height: float,
+        positions: dict[str, tuple[float, float]],
+        routes: Sequence[Any],
+        gender_by_id: dict[str, str],
+        people_by_id: dict[str, dict[str, Any]],
+        lineage_colors: dict[str, str],
+    ) -> None:
+        if not hasattr(self, "graph_canvas") or not self.graph_canvas.winfo_exists():
+            return
+
+        dark = ctk.get_appearance_mode() == "Dark"
+        line_fallback = "#606a73" if dark else "#a7b0b8"
+        neutral_card = "#32373e" if dark else "#ffffff"
+        gender_cards = {
+            "male": "#2d4a62" if dark else "#cde2f2",
+            "female": "#5d3843" if dark else "#f3d5dc",
+        }
+
+        m_scale, off_x, off_y = _minimap_transform(
+            graph_width, graph_height, MINIMAP_WIDTH, MINIMAP_HEIGHT, MINIMAP_PADDING
+        )
+
+        def to_mini(px: float, py: float) -> tuple[float, float]:
+            return off_x + px * m_scale, off_y + py * m_scale
+
+        lines: list[tuple[list[tuple[float, float]], str]] = []
+        for route in routes:
+            for spoke in route.spokes:
+                if len(spoke.points) < 2:
+                    continue
+                pts = [to_mini(px, py) for px, py in spoke.points]
+                person = people_by_id.get(spoke.person_id)
+                color = (
+                    lineage_colors.get(person.get("lineage"), line_fallback)
+                    if person is not None
+                    else line_fallback
+                )
+                lines.append((pts, color))
+
+        half_w = max(2.0, card_width * m_scale / 2.0)
+        half_h = max(1.5, card_height * m_scale / 2.0)
+        cards: list[tuple[str, float, float, float, float, str]] = []
+        for person_id, (cx, cy) in positions.items():
+            mx, my = to_mini(cx, cy)
+            fill = gender_cards.get(gender_by_id.get(person_id), neutral_card)
+            cards.append((person_id, mx - half_w, my - half_h, mx + half_w, my + half_h, fill))
+
+        self._minimap_state = {
+            "graph_width": graph_width,
+            "graph_height": graph_height,
+            "scale": m_scale,
+            "offset_x": off_x,
+            "offset_y": off_y,
+            "lines": lines,
+            "cards": cards,
+        }
+        self._minimap_photos = {
+            "idle": self._build_minimap_photo(self._minimap_state, active=False),
+            "active": self._build_minimap_photo(self._minimap_state, active=True),
+        }
+
+        canvas = self.graph_canvas
+        canvas.delete("minimap")
+        self._minimap_image_id = canvas.create_image(
+            0,
+            0,
+            anchor="nw",
+            image=self._minimap_photos["active" if (self._minimap_hovered or self._minimap_dragging) else "idle"],
+            tags=("minimap", "minimap-bg"),
+        )
+        self._minimap_viewport_rect_id = canvas.create_rectangle(
+            0,
+            0,
+            1,
+            1,
+            tags=("minimap", "minimap-viewport"),
+        )
+        self._apply_minimap_visual_state()
+        self._update_graph_minimap_viewport()
+
+    def _update_graph_minimap_viewport(self) -> None:
+        state = self._minimap_state
+        img_id = self._minimap_image_id
+        rect_id = self._minimap_viewport_rect_id
+        if (
+            state is None
+            or img_id is None
+            or rect_id is None
+            or not hasattr(self, "graph_canvas")
+            or not self.graph_canvas.winfo_exists()
+        ):
+            return
+        canvas = self.graph_canvas
+        view_w = canvas.winfo_width()
+        view_h = canvas.winfo_height()
+        if view_w <= 1 or view_h <= 1:
+            return
+        origin_x = canvas.canvasx(MINIMAP_MARGIN)
+        origin_y = canvas.canvasy(view_h - MINIMAP_MARGIN) - MINIMAP_HEIGHT
+        canvas.coords(img_id, origin_x, origin_y)
+
+        rx0, ry0, rx1, ry1 = _minimap_viewport_rect(
+            canvas.xview(),
+            canvas.yview(),
+            state["graph_width"],
+            state["graph_height"],
+            state["scale"],
+            state["offset_x"],
+            state["offset_y"],
+        )
+        canvas.coords(
+            rect_id,
+            origin_x + rx0,
+            origin_y + ry0,
+            origin_x + rx1,
+            origin_y + ry1,
+        )
+        canvas.tag_raise("minimap")
+
+    def _pan_graph_from_minimap(self, mx: float, my: float) -> None:
+        state = self._minimap_state
+        if (
+            state is None
+            or not hasattr(self, "graph_canvas")
+            or not self.graph_canvas.winfo_exists()
+        ):
+            return
+        target_x, target_y = _minimap_point_to_scroll(
+            mx,
+            my,
+            self.graph_canvas.xview(),
+            self.graph_canvas.yview(),
+            state["graph_width"],
+            state["graph_height"],
+            state["scale"],
+            state["offset_x"],
+            state["offset_y"],
+        )
+        self.graph_canvas.xview_moveto(target_x)
+        self.graph_canvas.yview_moveto(target_y)
+        self._update_graph_minimap_viewport()
+
+    def _minimap_hit(self, event: tk.Event) -> tuple[float, float] | None:
+        if self._minimap_state is None or not self.graph_canvas.winfo_exists():
+            return None
+        return _minimap_local_coords(
+            event.x, event.y, self.graph_canvas.winfo_height()
+        )
 
     def _update_graph_selection(self, person_ids: set[str] | None = None) -> None:
         if not hasattr(self, "graph_canvas") or not self.graph_canvas.winfo_exists():
@@ -2099,6 +2534,8 @@ class GenealogyApp(ctk.CTk):
                 outline=outline,
                 width=3 if is_selected else (2 if is_root else 1),
             )
+        if self._minimap_state is not None:
+            self._rebuild_minimap_images()
 
     def _select_person_from_graph(self, person_id: str) -> None:
         self._select_person(person_id)
@@ -2183,12 +2620,25 @@ class GenealogyApp(ctk.CTk):
 
     def _start_graph_drag(self, event: tk.Event) -> str:
         self._hide_graph_tooltip()
+        hit = self._minimap_hit(event)
+        if hit is not None:
+            self._minimap_dragging = True
+            self._set_minimap_hovered(True)
+            self.graph_canvas.configure(cursor="fleur")
+            self._pan_graph_from_minimap(*hit)
+            return "break"
         self.graph_drag_start = (event.x, event.y)
         self.graph_dragged = False
         self.graph_canvas.scan_mark(event.x, event.y)
         return "break"
 
     def _drag_graph(self, event: tk.Event) -> str:
+        if self._minimap_dragging:
+            view_h = self.graph_canvas.winfo_height()
+            mx = float(event.x) - MINIMAP_MARGIN
+            my = float(event.y) - (view_h - MINIMAP_MARGIN - MINIMAP_HEIGHT)
+            self._pan_graph_from_minimap(mx, my)
+            return "break"
         if self.graph_drag_start is None:
             return "break"
         start_x, start_y = self.graph_drag_start
@@ -2198,6 +2648,7 @@ class GenealogyApp(ctk.CTk):
         if self.graph_dragged:
             self._hide_graph_tooltip()
             self.graph_canvas.scan_dragto(event.x, event.y, gain=1)
+            self._update_graph_minimap_viewport()
         return "break"
 
     def _graph_branch_at(
@@ -2294,6 +2745,13 @@ class GenealogyApp(ctk.CTk):
         return None
 
     def _finish_graph_drag(self, event: tk.Event) -> str:
+        if self._minimap_dragging:
+            self._minimap_dragging = False
+            over_minimap = self._minimap_hit(event) is not None
+            self._set_minimap_hovered(over_minimap)
+            self._apply_minimap_visual_state()
+            self.graph_canvas.configure(cursor="hand2" if over_minimap else "")
+            return "break"
         if self.graph_drag_start is None:
             return "break"
         was_dragged = self.graph_dragged
@@ -2315,6 +2773,8 @@ class GenealogyApp(ctk.CTk):
         return "break"
 
     def _on_graph_double_click(self, event: tk.Event) -> str:
+        if self._minimap_hit(event) is not None:
+            return "break"
         x = self.graph_canvas.canvasx(event.x)
         y = self.graph_canvas.canvasy(event.y)
         if self._graph_branch_at(x, y) is not None:
@@ -2330,8 +2790,14 @@ class GenealogyApp(ctk.CTk):
         return "break"
 
     def _on_graph_motion(self, event: tk.Event) -> None:
-        if self.graph_drag_start is not None:
+        if self.graph_drag_start is not None or self._minimap_dragging:
             return
+        if self._minimap_hit(event) is not None:
+            self._hide_graph_tooltip()
+            self._set_minimap_hovered(True)
+            self.graph_canvas.configure(cursor="hand2")
+            return
+        self._set_minimap_hovered(False)
         x = self.graph_canvas.canvasx(event.x)
         y = self.graph_canvas.canvasy(event.y)
         branch = self._graph_branch_at(x, y)
@@ -2368,6 +2834,8 @@ class GenealogyApp(ctk.CTk):
             )
 
     def _on_graph_leave(self, _event: tk.Event) -> None:
+        if not self._minimap_dragging:
+            self._set_minimap_hovered(False)
         self.graph_canvas.configure(cursor="")
         self._hide_graph_tooltip()
 
