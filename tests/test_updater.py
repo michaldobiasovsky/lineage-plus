@@ -336,13 +336,13 @@ class UpdaterReleaseAndDownloadTests(unittest.TestCase):
             patch.object(updater.shutil, "which", return_value="/usr/bin/tool"),
         ):
             self.assertTrue(
-                can_fedora_dnf_update(app_path=Path("/usr/lib64/rodokmen-plus/updater.py"))
+                can_fedora_dnf_update(app_path=Path("/usr/lib64/lineage-plus/updater.py"))
             )
             self.assertFalse(
-                can_fedora_dnf_update(app_path=Path("/home/user/rodokmen/updater.py"))
+                can_fedora_dnf_update(app_path=Path("/home/user/lineage-plus/updater.py"))
             )
 
-        with patch.object(file_support, "app_base_dir", return_value=Path("/usr/lib64/rodokmen-plus")):
+        with patch.object(file_support, "app_base_dir", return_value=Path("/usr/lib64/lineage-plus")):
             with patch.object(file_support.os, "access", return_value=False):
                 self.assertEqual(file_support.default_user_dir(), Path.home())
 

@@ -87,7 +87,7 @@ def can_fedora_dnf_update(*, app_path: Path | None = None) -> bool:
         return False
     target = (app_path or Path(__file__)).resolve()
     try:
-        in_usr = target.is_relative_to(Path("/usr"))
+        in_usr = target.is_relative_to(Path("/usr").resolve())
     except ValueError:
         in_usr = False
     return bool(in_usr and shutil.which("dnf") and shutil.which("pkexec"))
