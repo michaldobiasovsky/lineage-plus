@@ -329,6 +329,26 @@ class CppGraphRoutingParityTests(unittest.TestCase):
         for result in results:
             self.assertEqual(result, expected)
 
+    def test_paged_cpp_router_handles_huge_grids_beyond_16m_cells(self):
+        import _graph_routing_cpp
+
+        # 40,000,000 cells (flat coarse directory) and 10,000,000,000 cells (sparse hash directory)
+        for bounds in ((0, 0, 10_000, 4_000), (0, 0, 100_000, 100_000)):
+            blocked_rects = [(15, 5, 25, 15)]
+            tasks = [((10, 10), 0, [(30, 10)])]
+            raw = _graph_routing_cpp.route_spokes(
+                bounds, blocked_rects, [], tasks, False
+            )
+            self.assertIsNotNone(raw, f"C++ router fell back for bounds {bounds}")
+            ok, payload = raw
+            self.assertTrue(ok)
+            path, bridges = payload[0]
+            self.assertEqual(path[0], (10, 10))
+            self.assertEqual(path[-1], (30, 10))
+            self.assertEqual(bridges, [])
+            for x, y in path:
+                self.assertFalse(15 <= x <= 25 and 5 <= y <= 15)
+
 
 if __name__ == "__main__":
     unittest.main()

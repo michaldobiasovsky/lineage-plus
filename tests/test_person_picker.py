@@ -642,6 +642,155 @@ class UiScalingTests(unittest.TestCase):
         finally:
             ctk.CTkToplevel._set_scaling = orig
 
+    def test_scale_graph_data_and_instant_zoom_skip_rerouting(self):
+        from graph_routing import BridgeCrossing, FamilyRoute, FamilySpoke
+        from main import _scale_graph_data
+
+        base = {
+            "people": [{"id": "p1"}],
+            "families": [],
+            "layout": {"p1": (0, 0.0)},
+            "gender_by_id": {"p1": "male"},
+            "branch_controls": {},
+            "all_people_count": 1,
+            "full_max_generation": 0,
+            "scale": 1.0,
+            "margin": 48.0,
+            "card_width": 270.0,
+            "card_height": 118.0,
+            "column_step": 534.0,
+            "row_step": 142.0,
+            "width": 366.0,
+            "height": 238.0,
+            "graph_base_size": (366, 238),
+            "positions": {"p1": (183.0, 107.0)},
+            "routes": [
+                FamilyRoute(
+                    family_id="f1",
+                    union_type="marriage",
+                    family_kind="union",
+                    hub=(200.0, 100.0),
+                    hub_radius=12.0,
+                    spokes=(
+                        FamilySpoke(
+                            person_id="p1",
+                            role="partner",
+                            points=((100.0, 100.0), (200.0, 100.0)),
+                            bridges=(BridgeCrossing((150.0, 100.0), "horizontal"),),
+                        ),
+                    ),
+                )
+            ],
+        }
+        scaled = _scale_graph_data(base, 0.5)
+        self.assertEqual(scaled["width"], 183.0)
+        self.assertEqual(scaled["positions"]["p1"], (91.5, 53.5))
+        self.assertEqual(scaled["routes"][0].hub, (100.0, 50.0))
+        self.assertEqual(scaled["routes"][0].hub_radius, 6.0)
+        self.assertEqual(scaled["routes"][0].spokes[0].points, ((50.0, 50.0), (100.0, 50.0)))
+        self.assertEqual(
+            scaled["routes"][0].spokes[0].bridges[0].point, (75.0, 50.0)
+        )
+
+        # Verify _zoom_graph scales existing canvas items in place and schedules
+        # a single debounced crisp render without calling _draw_graph.
+        scale_calls: list[tuple] = []
+        scheduled: list[tuple] = []
+        cancelled: list[str] = []
+        rendered_flags: list[bool] = []
+        draw_called = False
+
+        class FakeCanvas:
+            def winfo_exists(self):
+                return True
+
+            def winfo_width(self):
+                return 800
+
+            def winfo_height(self):
+                return 600
+
+            def canvasx(self, x):
+                return float(x)
+
+            def canvasy(self, y):
+                return float(y)
+
+            def scale(self, tag, x0, y0, sx, sy):
+                scale_calls.append((tag, x0, y0, sx, sy))
+
+            def configure(self, **_kwargs):
+                pass
+
+            def xview(self):
+                return (0.1, 0.9)
+
+            def yview(self):
+                return (0.1, 0.9)
+
+            def xview_moveto(self, _v):
+                pass
+
+            def yview_moveto(self, _v):
+                pass
+
+        app = object.__new__(GenealogyApp)
+        app.graph_canvas = FakeCanvas()
+        app.graph_scale = 1.0
+        app._rendered_canvas_scale = 1.0
+        app._cached_graph_base = base
+        app.graph_positions = {"p1": (183.0, 107.0)}
+        app._minimap_state = {
+            "graph_width": 366.0,
+            "graph_height": 238.0,
+            "map_width": 200,
+            "map_height": 140,
+            "scale": 0.5,
+            "offset_x": 8.0,
+            "offset_y": 8.0,
+        }
+        app._zoom_redraw_job = None
+        app.graph_drag_start = None
+        app._minimap_dragging = False
+        app._effective_display_scale = lambda: 1.0
+        app._hide_graph_tooltip = lambda: None
+        app._update_graph_minimap_viewport = lambda: None
+
+        def fake_after(delay, fn):
+            job_id = f"job-{len(scheduled) + 1}"
+            scheduled.append((delay, fn, job_id))
+            return job_id
+
+        app.after = fake_after
+        app.after_cancel = lambda jid: cancelled.append(jid)
+
+        def fake_draw(**_kwargs):
+            nonlocal draw_called
+            draw_called = True
+
+        app._draw_graph = fake_draw
+        app._render_graph = lambda data, preserve_view, old_x, old_y, reuse_minimap=False: (
+            rendered_flags.append(reuse_minimap)
+        )
+
+        # Two rapid wheel zooms: second cancels first deferred render; zero _draw_graph calls.
+        class FakeEvent:
+            x = 200
+            y = 150
+
+        app._zoom_graph(1.12, FakeEvent())
+        app._zoom_graph(1.12, FakeEvent())
+        self.assertFalse(draw_called)
+        self.assertEqual(len(scale_calls), 2)
+        self.assertEqual(scale_calls[0][0], "graph-item")
+        self.assertEqual(cancelled, ["job-1"])
+        self.assertEqual(len(scheduled), 2)
+        self.assertAlmostEqual(app.graph_positions["p1"][0], 183.0 * 1.12 * 1.12, places=3)
+
+        # Running the debounced callback reuses minimap without re-routing.
+        scheduled[-1][1]()
+        self.assertEqual(rendered_flags, [True])
+
 
 if __name__ == "__main__":
     unittest.main()

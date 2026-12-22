@@ -38,12 +38,19 @@ class AvatarCache:
     def __init__(self, store: Any):
         self.store = store
         self._images: dict[tuple[Any, ...], Image.Image | None] = {}
+        self._person_photo_info: dict[str, dict[str, Any] | None] = {}
+
+    def refresh_index(self) -> None:
+        """Clear cached per-person photo lookups so edits are picked up on next redraw."""
+        self._person_photo_info.clear()
 
     def get(self, person_id: str) -> Image.Image | None:
-        photos = self.store.list_person_photos(person_id)
-        if not photos:
+        if person_id not in self._person_photo_info:
+            photos = self.store.list_person_photos(person_id)
+            self._person_photo_info[person_id] = photos[0] if photos else None
+        info = self._person_photo_info[person_id]
+        if info is None:
             return None
-        info = photos[0]
         key = (info["id"], info["x1"], info["y1"], info["x2"], info["y2"])
         if key not in self._images:
             self._images[key] = self._build(info)

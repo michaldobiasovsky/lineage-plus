@@ -61,7 +61,14 @@ from genealogy import (
     format_life_date,
     resolve_graph_genders,
 )
-from graph_routing import CARD_WIDTH, graph_routing_dimensions, route_family_connectors
+from graph_routing import (
+    CARD_WIDTH,
+    BridgeCrossing,
+    FamilyRoute,
+    FamilySpoke,
+    graph_routing_dimensions,
+    route_family_connectors,
+)
 from graph_cards import AvatarCache, maiden_name_line, person_initials
 from i18n import (
     LANGUAGE_NATIVE_NAMES,
@@ -471,6 +478,56 @@ def _bridge_arch_points(
         bx,
         by + radius,
     )
+
+
+def _scale_graph_data(base_data: dict[str, Any], scale: float) -> dict[str, Any]:
+    """Scale unscaled (scale=1.0) graph layout and routes without re-routing."""
+    if not base_data.get("people"):
+        return {**base_data, "scale": scale}
+    if abs(scale - 1.0) < 1e-9:
+        return {**base_data, "scale": 1.0}
+    scaled_positions = {
+        pid: (x * scale, y * scale)
+        for pid, (x, y) in base_data["positions"].items()
+    }
+    scaled_routes = [
+        FamilyRoute(
+            family_id=route.family_id,
+            union_type=route.union_type,
+            family_kind=route.family_kind,
+            hub=(route.hub[0] * scale, route.hub[1] * scale),
+            hub_radius=route.hub_radius * scale,
+            spokes=tuple(
+                FamilySpoke(
+                    person_id=spoke.person_id,
+                    role=spoke.role,
+                    points=tuple((px * scale, py * scale) for px, py in spoke.points),
+                    bridges=tuple(
+                        BridgeCrossing(
+                            point=(b.point[0] * scale, b.point[1] * scale),
+                            orientation=b.orientation,
+                        )
+                        for b in spoke.bridges
+                    ),
+                )
+                for spoke in route.spokes
+            ),
+        )
+        for route in base_data["routes"]
+    ]
+    return {
+        **base_data,
+        "scale": scale,
+        "margin": base_data["margin"] * scale,
+        "card_width": base_data["card_width"] * scale,
+        "card_height": base_data["card_height"] * scale,
+        "column_step": base_data["column_step"] * scale,
+        "row_step": base_data["row_step"] * scale,
+        "width": base_data["width"] * scale,
+        "height": base_data["height"] * scale,
+        "positions": scaled_positions,
+        "routes": scaled_routes,
+    }
 
 
 def _hex_to_rgb(color: str) -> tuple[int, int, int]:
@@ -1122,7 +1179,11 @@ class GenealogyApp(ctk.CTk):
         self._busy_show_job: str | None = None
         self.busy_overlay: ctk.CTkFrame | None = None
         self.graph_avatar_photos: list[Any] = []
+        self._avatar_photo_cache: dict[tuple[int, int], Any] = {}
         self.avatar_cache: AvatarCache | None = None
+        self._cached_graph_base: dict[str, Any] | None = None
+        self._rendered_canvas_scale: float = 0.0
+        self._zoom_redraw_job: str | None = None
         self.graph_show_siblings = False
         self.graph_show_side_branches = False
         self.graph_toolbar: ctk.CTkFrame | None = None
@@ -1135,6 +1196,7 @@ class GenealogyApp(ctk.CTk):
         self._minimap_state: dict[str, Any] | None = None
         self._minimap_hovered = False
         self._minimap_dragging = False
+        self._minimap_last_coords: tuple[float, float, float, float, float, float] | None = None
         self._canvas_fonts: dict[tuple[int, str], tkfont.Font] = {}
         self._resolved_canvas_font_family: str | None = None
         self._detail_scroll_bound = False
@@ -1425,12 +1487,17 @@ class GenealogyApp(ctk.CTk):
         self._graph_toolbar_layout = None
         self.graph_positions.clear()
         self.graph_avatar_photos.clear()
+        self._avatar_photo_cache.clear()
+        self._cancel_zoom_redraw()
+        self._cached_graph_base = None
+        self._rendered_canvas_scale = 0.0
         self._minimap_image_id = None
         self._minimap_viewport_rect_id = None
         self._minimap_photos.clear()
         self._minimap_state = None
         self._minimap_hovered = False
         self._minimap_dragging = False
+        self._minimap_last_coords = None
         self.workspace_built = False
 
         if new_ui_scale is not None:
@@ -1695,6 +1762,10 @@ class GenealogyApp(ctk.CTk):
             self.store.close()
         self.store = new_store
         self.avatar_cache = AvatarCache(self.store)
+        self._avatar_photo_cache.clear()
+        self._cancel_zoom_redraw()
+        self._cached_graph_base = None
+        self._rendered_canvas_scale = 0.0
 
         if self.welcome_frame is not None and self.welcome_frame.winfo_exists():
             self.welcome_frame.destroy()
@@ -2095,16 +2166,25 @@ class GenealogyApp(ctk.CTk):
             surface,
             background="#1c1e22" if dark else "#f5f3ed",
             highlightthickness=0,
-            xscrollincrement=40,
-            yscrollincrement=40,
+            xscrollincrement=1,
+            yscrollincrement=1,
         )
         self.graph_canvas.grid(row=0, column=0, sticky="nsew")
+
+        def scroll_graph_x(*args: Any) -> None:
+            self.graph_canvas.xview(*args)
+            self._update_graph_minimap_viewport()
+
+        def scroll_graph_y(*args: Any) -> None:
+            self.graph_canvas.yview(*args)
+            self._update_graph_minimap_viewport()
+
         horizontal = ctk.CTkScrollbar(
-            surface, orientation="horizontal", command=self.graph_canvas.xview
+            surface, orientation="horizontal", command=scroll_graph_x
         )
         horizontal.grid(row=1, column=0, sticky="ew")
         vertical = ctk.CTkScrollbar(
-            surface, orientation="vertical", command=self.graph_canvas.yview
+            surface, orientation="vertical", command=scroll_graph_y
         )
         vertical.grid(row=0, column=1, sticky="ns")
         def on_xscroll(first: str, last: str) -> None:
@@ -2124,6 +2204,8 @@ class GenealogyApp(ctk.CTk):
         self.graph_canvas.bind("<MouseWheel>", self._graph_mousewheel)
         self.graph_canvas.bind("<Button-4>", self._graph_mousewheel_linux)
         self.graph_canvas.bind("<Button-5>", self._graph_mousewheel_linux)
+        self.graph_canvas.bind("<Button-6>", self._graph_mousewheel_linux)
+        self.graph_canvas.bind("<Button-7>", self._graph_mousewheel_linux)
         self.graph_canvas.bind("<ButtonPress-1>", self._start_graph_drag)
         self.graph_canvas.bind("<B1-Motion>", self._drag_graph)
         self.graph_canvas.bind("<ButtonRelease-1>", self._finish_graph_drag)
@@ -2139,6 +2221,7 @@ class GenealogyApp(ctk.CTk):
         self._minimap_state = None
         self._minimap_hovered = False
         self._minimap_dragging = False
+        self._minimap_last_coords = None
 
         self.graph_tooltip = ctk.CTkToplevel(self)
         self.graph_tooltip.withdraw()
@@ -2708,6 +2791,29 @@ class GenealogyApp(ctk.CTk):
             self.busy_bar.stop()
             self.busy_overlay.place_forget()
 
+    def _cancel_zoom_redraw(self) -> None:
+        if self._zoom_redraw_job is not None:
+            try:
+                self.after_cancel(self._zoom_redraw_job)
+            except tk.TclError:
+                pass
+            self._zoom_redraw_job = None
+
+    def _get_scaled_avatar_photo(self, avatar: Any, size: int) -> Any:
+        from PIL import Image, ImageTk
+
+        key = (id(avatar), size)
+        cached = self._avatar_photo_cache.get(key)
+        if cached is not None:
+            return cached
+        if len(self._avatar_photo_cache) > 1500:
+            self._avatar_photo_cache.clear()
+        photo = ImageTk.PhotoImage(
+            avatar.resize((size, size), Image.Resampling.LANCZOS)
+        )
+        self._avatar_photo_cache[key] = photo
+        return photo
+
     def _draw_graph(
         self,
         preserve_view: bool = False,
@@ -2715,7 +2821,10 @@ class GenealogyApp(ctk.CTk):
     ) -> None:
         if not hasattr(self, "graph_canvas") or not self.graph_canvas.winfo_exists():
             return
+        self._cancel_zoom_redraw()
         self._hide_graph_tooltip()
+        if self.avatar_cache is not None:
+            self.avatar_cache.refresh_index()
         canvas = self.graph_canvas
         old_x = canvas.xview()[0] if preserve_view else 1.0
         old_y = canvas.yview()[0] if preserve_view else 0.0
@@ -2732,8 +2841,6 @@ class GenealogyApp(ctk.CTk):
         collapsed_siblings = set(self.collapsed_siblings)
         expanded_siblings = set(self.expanded_siblings)
         hidden_lineages = set(self.hidden_lineages)
-        display_scale = self._effective_display_scale()
-        scale = self.graph_scale * display_scale
         self._graph_job += 1
         job = self._graph_job
 
@@ -2744,7 +2851,7 @@ class GenealogyApp(ctk.CTk):
                 root_id,
                 depth,
                 show_siblings,
-                scale,
+                1.0,
                 show_side_branches,
                 collapsed_ancestors=collapsed_ancestors,
                 expanded_ancestors=expanded_ancestors,
@@ -2755,10 +2862,14 @@ class GenealogyApp(ctk.CTk):
                 hidden_lineages=hidden_lineages,
             )
 
-        def done(data: dict[str, Any]) -> None:
+        def done(base_data: dict[str, Any]) -> None:
             if job != self._graph_job or not canvas.winfo_exists():
                 return
-            self._render_graph(data, preserve_view, old_x, old_y)
+            self._cached_graph_base = base_data
+            scale = self.graph_scale * self._effective_display_scale()
+            self._render_graph(
+                _scale_graph_data(base_data, scale), preserve_view, old_x, old_y
+            )
             if on_drawn is not None:
                 on_drawn()
 
@@ -2861,11 +2972,11 @@ class GenealogyApp(ctk.CTk):
         base_column_step, base_card_height, base_row_step = graph_routing_dimensions(
             layout, families
         )
-        margin = 48 * scale
-        card_width = CARD_WIDTH * scale
-        card_height = base_card_height * scale
-        column_step = base_column_step * scale
-        row_step = base_row_step * scale
+        margin = 48.0
+        card_width = float(CARD_WIDTH)
+        card_height = float(base_card_height)
+        column_step = float(base_column_step)
+        row_step = float(base_row_step)
         max_rows = ceil(max(row for _generation, row in layout.values()) + 1)
         max_generation = max(generations)
         positions = {
@@ -2876,6 +2987,7 @@ class GenealogyApp(ctk.CTk):
             for person_id, (generation, row) in layout.items()
         }
         data.update(
+            scale=1.0,
             margin=margin,
             card_width=card_width,
             card_height=card_height,
@@ -2895,17 +3007,21 @@ class GenealogyApp(ctk.CTk):
                 card_width=card_width,
                 card_height=card_height,
                 column_step=column_step,
-                grid_step=8 * scale,
-                clearance=10 * scale,
+                grid_step=8.0,
+                clearance=10.0,
             ),
         )
-        return data
+        return _scale_graph_data(data, scale) if abs(scale - 1.0) >= 1e-9 else data
 
     def _render_graph(
-        self, data: dict[str, Any], preserve_view: bool, old_x: float, old_y: float
+        self,
+        data: dict[str, Any],
+        preserve_view: bool,
+        old_x: float,
+        old_y: float,
+        *,
+        reuse_minimap: bool = False,
     ) -> None:
-        from PIL import Image, ImageTk
-
         canvas = self.graph_canvas
         people = data["people"]
         layout = data["layout"]
@@ -2920,6 +3036,7 @@ class GenealogyApp(ctk.CTk):
             dark = ctk.get_appearance_mode() == "Dark"
             canvas.delete("all")
             canvas.configure(background="#1c1e22" if dark else "#f5f3ed")
+            self._rendered_canvas_scale = 0.0
             self.graph_gender_by_id = gender_by_id
             self.graph_positions.clear()
             empty_message = (
@@ -2972,6 +3089,7 @@ class GenealogyApp(ctk.CTk):
 
         canvas.delete("all")
         canvas.configure(background="#1c1e22" if dark else "#f5f3ed")
+        self._rendered_canvas_scale = scale
         self.graph_base_size = graph_base_size
         self.graph_gender_by_id = gender_by_id
         self.graph_branch_controls = data.get("branch_controls", {})
@@ -2988,7 +3106,7 @@ class GenealogyApp(ctk.CTk):
         bridge_r = _bridge_radius(scale)
         bridge_arches: list[tuple[tuple[float, ...], str]] = []
         for route in routes:
-            tags = ("family-link", f"family:{route.family_id}")
+            tags = ("graph-item", "family-link", f"family:{route.family_id}")
             union_type = route.union_type
             dash = {
                 "partnership": (max(4, round(8 * scale)), max(3, round(4 * scale))),
@@ -3059,7 +3177,7 @@ class GenealogyApp(ctk.CTk):
                 width=halo_width,
                 capstyle=tk.ROUND,
                 smooth=True,
-                tags=("family-link", "bridge"),
+                tags=("graph-item", "family-link", "bridge"),
             )
             canvas.create_line(
                 *arch_points,
@@ -3067,7 +3185,7 @@ class GenealogyApp(ctk.CTk):
                 width=arch_width,
                 capstyle=tk.ROUND,
                 smooth=True,
-                tags=("family-link", "bridge"),
+                tags=("graph-item", "family-link", "bridge"),
             )
 
         generation_names = {
@@ -3087,7 +3205,7 @@ class GenealogyApp(ctk.CTk):
                 ),
                 fill=muted_color,
                 font=self._canvas_font(font_sizes["generation"], "bold"),
-                tags=("generation-label",),
+                tags=("graph-item", "generation-label"),
             )
             for person_id in ids:
                 person = people_by_id[person_id]
@@ -3109,7 +3227,7 @@ class GenealogyApp(ctk.CTk):
                     fill=person_color,
                     outline=lineage_color,
                     width=max(1, round(2 * scale)),
-                    tags=(person_tag, f"card:{person_id}"),
+                    tags=("graph-item", person_tag, f"card:{person_id}"),
                 )
                 canvas.create_rectangle(
                     left,
@@ -3119,7 +3237,7 @@ class GenealogyApp(ctk.CTk):
                     fill=lineage_color,
                     outline=lineage_color,
                     width=0,
-                    tags=(person_tag,),
+                    tags=("graph-item", person_tag),
                 )
                 name = self._display_name(person)
                 dates = " · ".join(
@@ -3144,18 +3262,19 @@ class GenealogyApp(ctk.CTk):
                 avatar = self.avatar_cache.get(person_id)
                 if avatar is not None:
                     size = max(8, round(diameter))
-                    photo = ImageTk.PhotoImage(
-                        avatar.resize((size, size), Image.Resampling.LANCZOS)
-                    )
+                    photo = self._get_scaled_avatar_photo(avatar, size)
                     self.graph_avatar_photos.append(photo)
                     canvas.create_image(
-                        avatar_x, center_y, image=photo, tags=(person_tag,)
+                        avatar_x,
+                        center_y,
+                        image=photo,
+                        tags=("graph-item", person_tag),
                     )
                     canvas.create_oval(
                         *avatar_box,
                         outline=avatar_border,
                         width=max(1, round(1.5 * scale)),
-                        tags=(person_tag,),
+                        tags=("graph-item", person_tag),
                     )
                 else:
                     canvas.create_oval(
@@ -3163,7 +3282,7 @@ class GenealogyApp(ctk.CTk):
                         fill=avatar_fill,
                         outline=avatar_border,
                         width=max(1, round(1.5 * scale)),
-                        tags=(person_tag,),
+                        tags=("graph-item", person_tag),
                     )
                     canvas.create_text(
                         avatar_x,
@@ -3171,7 +3290,7 @@ class GenealogyApp(ctk.CTk):
                         text=person_initials(person),
                         fill=muted_color,
                         font=self._canvas_font(font_sizes["initials"], "bold"),
-                        tags=(person_tag,),
+                        tags=("graph-item", person_tag),
                     )
                 text_x = avatar_box[2] + 8 * scale
                 canvas.create_text(
@@ -3183,7 +3302,7 @@ class GenealogyApp(ctk.CTk):
                     fill=text_color,
                     justify="left",
                     font=self._canvas_font(font_sizes["card"]),
-                    tags=(person_tag,),
+                    tags=("graph-item", person_tag),
                 )
 
         btn_radius = max(7.0, 10.5 * scale)
@@ -3207,7 +3326,7 @@ class GenealogyApp(ctk.CTk):
                 if direction not in anchors:
                     continue
                 bx, by = anchors[direction]
-                btn_tags = ("branch-toggle", f"branch:{direction}:{person_id}")
+                btn_tags = ("graph-item", "branch-toggle", f"branch:{direction}:{person_id}")
                 canvas.create_oval(
                     bx - btn_radius,
                     by - btn_radius,
@@ -3234,21 +3353,25 @@ class GenealogyApp(ctk.CTk):
                 total=_people_count_text(all_people_count),
             )
         )
-        self._render_graph_minimap(
-            graph_width=width,
-            graph_height=height,
-            card_width=card_width,
-            card_height=card_height,
-            positions=positions,
-            routes=routes,
-            gender_by_id=gender_by_id,
-            people_by_id=people_by_id,
-            lineage_colors=lineage_colors,
-        )
-        self._update_graph_selection()
         if preserve_view:
             canvas.xview_moveto(old_x)
             canvas.yview_moveto(old_y)
+        if reuse_minimap and self._minimap_state is not None and self._minimap_photos:
+            self._reattach_graph_minimap(width, height)
+        else:
+            self._render_graph_minimap(
+                graph_width=width,
+                graph_height=height,
+                card_width=card_width,
+                card_height=card_height,
+                positions=positions,
+                routes=routes,
+                gender_by_id=gender_by_id,
+                people_by_id=people_by_id,
+                lineage_colors=lineage_colors,
+            )
+        self._update_graph_selection(refresh_minimap=not reuse_minimap)
+        if preserve_view:
             self._update_graph_minimap_viewport()
         else:
             self.after_idle(self._center_graph_root)
@@ -3260,6 +3383,7 @@ class GenealogyApp(ctk.CTk):
         self._minimap_photos.clear()
         self._minimap_hovered = False
         self._minimap_dragging = False
+        self._minimap_last_coords = None
         if hasattr(self, "graph_canvas") and self.graph_canvas.winfo_exists():
             self.graph_canvas.delete("minimap")
 
@@ -3441,6 +3565,8 @@ class GenealogyApp(ctk.CTk):
             1,
             tags=("minimap", "minimap-viewport"),
         )
+        self._minimap_last_coords = None
+        canvas.tag_raise("minimap")
         self._apply_minimap_visual_state()
         self._update_graph_minimap_viewport()
 
@@ -3464,7 +3590,6 @@ class GenealogyApp(ctk.CTk):
         margin = MINIMAP_MARGIN * self._effective_display_scale()
         origin_x = canvas.canvasx(margin)
         origin_y = canvas.canvasy(view_h - margin) - state["map_height"]
-        canvas.coords(img_id, origin_x, origin_y)
 
         rx0, ry0, rx1, ry1 = _minimap_viewport_rect(
             canvas.xview(),
@@ -3475,6 +3600,11 @@ class GenealogyApp(ctk.CTk):
             state["offset_x"],
             state["offset_y"],
         )
+        coords_key = (origin_x, origin_y, rx0, ry0, rx1, ry1)
+        if coords_key == self._minimap_last_coords:
+            return
+        self._minimap_last_coords = coords_key
+        canvas.coords(img_id, origin_x, origin_y)
         canvas.coords(
             rect_id,
             origin_x + rx0,
@@ -3482,7 +3612,6 @@ class GenealogyApp(ctk.CTk):
             origin_x + rx1,
             origin_y + ry1,
         )
-        canvas.tag_raise("minimap")
 
     def _pan_graph_from_minimap(self, mx: float, my: float) -> None:
         state = self._minimap_state
@@ -3520,7 +3649,59 @@ class GenealogyApp(ctk.CTk):
             margin=MINIMAP_MARGIN * self._effective_display_scale(),
         )
 
-    def _update_graph_selection(self, person_ids: set[str] | None = None) -> None:
+    def _reattach_graph_minimap(self, graph_width: float, graph_height: float) -> None:
+        """Re-attach cached minimap images after a zoom-only canvas redraw."""
+        state = self._minimap_state
+        if (
+            state is None
+            or not self._minimap_photos
+            or not hasattr(self, "graph_canvas")
+            or not self.graph_canvas.winfo_exists()
+        ):
+            return
+        display_scale = self._effective_display_scale()
+        m_scale, off_x, off_y = _minimap_transform(
+            graph_width,
+            graph_height,
+            state["map_width"],
+            state["map_height"],
+            MINIMAP_PADDING * display_scale,
+        )
+        state["graph_width"] = graph_width
+        state["graph_height"] = graph_height
+        state["scale"] = m_scale
+        state["offset_x"] = off_x
+        state["offset_y"] = off_y
+
+        canvas = self.graph_canvas
+        canvas.delete("minimap")
+        self._minimap_image_id = canvas.create_image(
+            0,
+            0,
+            anchor="nw",
+            image=self._minimap_photos[
+                "active" if (self._minimap_hovered or self._minimap_dragging) else "idle"
+            ],
+            tags=("minimap", "minimap-bg"),
+        )
+        self._minimap_viewport_rect_id = canvas.create_rectangle(
+            0,
+            0,
+            1,
+            1,
+            tags=("minimap", "minimap-viewport"),
+        )
+        self._minimap_last_coords = None
+        canvas.tag_raise("minimap")
+        self._apply_minimap_visual_state()
+        self._update_graph_minimap_viewport()
+
+    def _update_graph_selection(
+        self,
+        person_ids: set[str] | None = None,
+        *,
+        refresh_minimap: bool = True,
+    ) -> None:
         if not hasattr(self, "graph_canvas") or not self.graph_canvas.winfo_exists():
             return
         for person_id in person_ids or self.graph_positions:
@@ -3536,7 +3717,7 @@ class GenealogyApp(ctk.CTk):
                 outline=outline,
                 width=3 if is_selected else (2 if is_root else 1),
             )
-        if self._minimap_state is not None:
+        if refresh_minimap and self._minimap_state is not None:
             self._rebuild_minimap_images()
 
     def _select_person_from_graph(self, person_id: str) -> None:
@@ -3568,17 +3749,101 @@ class GenealogyApp(ctk.CTk):
         view_height = max(1, canvas.winfo_height())
         canvas.xview_moveto(max(0, min(1, (x - view_width / 2) / max(1, width))))
         canvas.yview_moveto(max(0, min(1, (y - view_height / 2) / max(1, height))))
+        self._update_graph_minimap_viewport()
+
+    def _finish_deferred_zoom_render(self) -> None:
+        self._zoom_redraw_job = None
+        if (
+            self._cached_graph_base is None
+            or not hasattr(self, "graph_canvas")
+            or not self.graph_canvas.winfo_exists()
+        ):
+            return
+        if self.graph_drag_start is not None or self._minimap_dragging:
+            self._zoom_redraw_job = self.after(
+                80, self._finish_deferred_zoom_render
+            )
+            return
+        canvas = self.graph_canvas
+        old_x = canvas.xview()[0]
+        old_y = canvas.yview()[0]
+        effective_scale = self.graph_scale * self._effective_display_scale()
+        self._render_graph(
+            _scale_graph_data(self._cached_graph_base, effective_scale),
+            preserve_view=True,
+            old_x=old_x,
+            old_y=old_y,
+            reuse_minimap=True,
+        )
 
     def _zoom_graph(self, factor: float, event: tk.Event | None = None) -> None:
         canvas = self.graph_canvas
+        self._hide_graph_tooltip()
+        old_scale = self.graph_scale
+        new_scale = max(0.45, min(1.6, old_scale * factor))
+        if abs(new_scale - old_scale) < 1e-6:
+            return
+        self.graph_scale = new_scale
+        effective_scale = self.graph_scale * self._effective_display_scale()
+
+        base = self._cached_graph_base
+        if (
+            base is not None
+            and base.get("people")
+            and self._rendered_canvas_scale > 0
+        ):
+            if event is not None:
+                screen_x = float(event.x)
+                screen_y = float(event.y)
+            else:
+                screen_x = max(1.0, canvas.winfo_width() / 2.0)
+                screen_y = max(1.0, canvas.winfo_height() / 2.0)
+            anchor_x = canvas.canvasx(screen_x)
+            anchor_y = canvas.canvasy(screen_y)
+
+            ratio = effective_scale / self._rendered_canvas_scale
+            canvas.scale("graph-item", 0, 0, ratio, ratio)
+            self._rendered_canvas_scale = effective_scale
+            new_width = base["width"] * effective_scale
+            new_height = base["height"] * effective_scale
+            canvas.configure(scrollregion=(0, 0, new_width, new_height))
+            for pid, (px, py) in list(self.graph_positions.items()):
+                self.graph_positions[pid] = (px * ratio, py * ratio)
+
+            if self._minimap_state is not None:
+                display_scale = self._effective_display_scale()
+                m_scale, off_x, off_y = _minimap_transform(
+                    new_width,
+                    new_height,
+                    self._minimap_state["map_width"],
+                    self._minimap_state["map_height"],
+                    MINIMAP_PADDING * display_scale,
+                )
+                self._minimap_state["graph_width"] = new_width
+                self._minimap_state["graph_height"] = new_height
+                self._minimap_state["scale"] = m_scale
+                self._minimap_state["offset_x"] = off_x
+                self._minimap_state["offset_y"] = off_y
+
+            target_x = max(0.0, anchor_x * ratio - screen_x)
+            target_y = max(0.0, anchor_y * ratio - screen_y)
+            canvas.xview_moveto(min(1.0, target_x / max(1.0, new_width)))
+            canvas.yview_moveto(min(1.0, target_y / max(1.0, new_height)))
+            self._update_graph_minimap_viewport()
+
+            self._cancel_zoom_redraw()
+            delay_ms = 110 if event is not None else 60
+            self._zoom_redraw_job = self.after(
+                delay_ms, self._finish_deferred_zoom_render
+            )
+            return
+
         if event is None:
             x_view = canvas.xview()[0]
             y_view = canvas.yview()[0]
         else:
             anchor_x = canvas.canvasx(event.x)
             anchor_y = canvas.canvasy(event.y)
-        old_scale = self.graph_scale
-        self.graph_scale = max(0.45, min(1.6, self.graph_scale * factor))
 
         def restore_view() -> None:
             if event is None:
@@ -3602,6 +3867,17 @@ class GenealogyApp(ctk.CTk):
         self.graph_scale = max(
             0.45, min(1.35, width / (base_width * display_scale))
         )
+        if self._cached_graph_base is not None:
+            self._cancel_zoom_redraw()
+            effective_scale = self.graph_scale * display_scale
+            self._render_graph(
+                _scale_graph_data(self._cached_graph_base, effective_scale),
+                preserve_view=False,
+                old_x=1.0,
+                old_y=0.0,
+                reuse_minimap=True,
+            )
+            return
         self._draw_graph()
 
     def _graph_mousewheel(self, event: tk.Event) -> str:
@@ -3609,22 +3885,30 @@ class GenealogyApp(ctk.CTk):
             factor = 1.12 if event.delta > 0 else 1 / 1.12
             self._zoom_graph(factor, event)
         else:
-            steps = max(1, round(abs(event.delta) / 120))
-            direction = -steps if event.delta > 0 else steps
+            pixels = max(1, round(abs(event.delta) / 120 * 48))
+            delta = -pixels if event.delta > 0 else pixels
             if event.state & 0x0001:
-                self.graph_canvas.xview_scroll(direction, "units")
+                self.graph_canvas.xview_scroll(delta, "units")
             else:
-                self.graph_canvas.yview_scroll(direction, "units")
+                self.graph_canvas.yview_scroll(delta, "units")
+            self._update_graph_minimap_viewport()
         return "break"
 
     def _graph_mousewheel_linux(self, event: tk.Event) -> str:
+        if event.num in (6, 7):
+            delta = -60 if event.num == 6 else 60
+            self.graph_canvas.xview_scroll(delta, "units")
+            self._update_graph_minimap_viewport()
+            return "break"
         direction = -1 if event.num == 4 else 1
         if event.state & 0x0004:
             self._zoom_graph(1.12 if direction < 0 else 1 / 1.12, event)
         elif event.state & 0x0001:
-            self.graph_canvas.xview_scroll(direction * 3, "units")
+            self.graph_canvas.xview_scroll(direction * 60, "units")
+            self._update_graph_minimap_viewport()
         else:
-            self.graph_canvas.yview_scroll(direction * 3, "units")
+            self.graph_canvas.yview_scroll(direction * 60, "units")
+            self._update_graph_minimap_viewport()
         return "break"
 
     def _start_graph_drag(self, event: tk.Event) -> str:
@@ -3731,6 +4015,7 @@ class GenealogyApp(ctk.CTk):
             target_y = max(0.0, new_py - anchor_offset[1])
             canvas.xview_moveto(min(1.0, target_x / max(1.0, new_w)))
             canvas.yview_moveto(min(1.0, target_y / max(1.0, new_h)))
+            self._update_graph_minimap_viewport()
 
         self._draw_graph(preserve_view=True, on_drawn=keep_card_in_place)
 
@@ -6896,7 +7181,23 @@ class GenealogyApp(ctk.CTk):
             self.store.appearance_mode = mode
         if self.workspace_built:
             self._apply_people_list_theme()
-            self._draw_graph(preserve_view=True)
+            if (
+                self._cached_graph_base is not None
+                and hasattr(self, "graph_canvas")
+                and self.graph_canvas.winfo_exists()
+            ):
+                self._cancel_zoom_redraw()
+                canvas = self.graph_canvas
+                effective_scale = self.graph_scale * self._effective_display_scale()
+                self._render_graph(
+                    _scale_graph_data(self._cached_graph_base, effective_scale),
+                    preserve_view=True,
+                    old_x=canvas.xview()[0],
+                    old_y=canvas.yview()[0],
+                    reuse_minimap=False,
+                )
+            else:
+                self._draw_graph(preserve_view=True)
 
     def _open_photo_manager(self) -> None:
         if self.photo_manager_window and self.photo_manager_window.winfo_exists():

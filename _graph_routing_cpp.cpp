@@ -5,9 +5,11 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <mutex>
 #include <new>
 #include <queue>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -26,7 +28,26 @@ constexpr int32_t STEP_COST = 1;
 constexpr int32_t BEND_COST = 2;
 constexpr int32_t CROSSING_COST = 36;
 constexpr int32_t STRICT_DETOUR_BUDGET = 96;
-constexpr int64_t MAX_GRID_CELLS = 16000000;
+
+// Persistent tile dimensions: 32x32 = 1024 cells per tile.
+constexpr int32_t PTILE_SHIFT = 5;
+constexpr int32_t PTILE_SIZE = 1 << PTILE_SHIFT;
+constexpr int32_t PTILE_MASK = PTILE_SIZE - 1;
+constexpr size_t PTILE_CELLS = static_cast<size_t>(PTILE_SIZE) * static_cast<size_t>(PTILE_SIZE);
+
+// Per-spoke A* search tile dimensions: 16x16 = 256 cells (1024 directed states) per tile.
+constexpr int32_t STILE_SHIFT = 4;
+constexpr int32_t STILE_SIZE = 1 << STILE_SHIFT;
+constexpr int32_t STILE_MASK = STILE_SIZE - 1;
+constexpr size_t STILE_CELLS = static_cast<size_t>(STILE_SIZE) * static_cast<size_t>(STILE_SIZE);
+constexpr size_t STILE_STATES = STILE_CELLS * 4;
+
+// Flat coarse directory ceiling (4M int32 entries = 16 MB covers >4 billion cells
+// for persistent tiles and >1 billion cells for search tiles). Larger grids fall
+// back seamlessly to an unordered_map without ever rejecting the routing request.
+constexpr int64_t MAX_FLAT_COARSE_SLOTS = 4000000;
+
+constexpr uint32_t START_STATE_ID = std::numeric_limits<uint32_t>::max();
 
 struct Cell {
     int32_t x;
@@ -63,7 +84,7 @@ struct QueueNode {
     int32_t x;
     int32_t y;
     int8_t dir;
-    int32_t state_id;
+    uint32_t state_id;
 };
 
 struct QueueNodeGreater {
@@ -76,43 +97,119 @@ struct QueueNodeGreater {
     }
 };
 
+struct PersistentTile {
+    uint8_t flags[PTILE_CELLS];
+    uint8_t crossing_axis[PTILE_CELLS];
+};
+
+struct SearchTile {
+    uint32_t seen_stamp[STILE_STATES];
+    int32_t best_cost[STILE_STATES];
+    int8_t prev_dir[STILE_STATES];
+};
+
+inline uint64_t pack_tile_key(int32_t tx, int32_t ty) noexcept {
+    return (static_cast<uint64_t>(static_cast<uint32_t>(tx)) << 32) |
+           static_cast<uint64_t>(static_cast<uint32_t>(ty));
+}
+
+// Reusable coarse tile directory: O(1) flat array for grids up to billions of cells,
+// with automatic sparse hash-map fallback for astronomically large grids.
+struct TileDirectory {
+    bool use_flat = true;
+    int32_t coarse_w = 0;
+    int32_t coarse_h = 0;
+    std::vector<int32_t> flat;
+    std::vector<size_t> touched_slots;
+    std::unordered_map<uint64_t, int32_t> sparse;
+
+    void prepare(int32_t w, int32_t h) {
+        clear();
+        coarse_w = w;
+        coarse_h = h;
+        int64_t total = static_cast<int64_t>(w) * static_cast<int64_t>(h);
+        if (total > 0 && total <= MAX_FLAT_COARSE_SLOTS) {
+            use_flat = true;
+            if (flat.size() < static_cast<size_t>(total)) {
+                flat.resize(static_cast<size_t>(total), -1);
+            }
+        } else {
+            use_flat = false;
+        }
+    }
+
+    void clear() noexcept {
+        if (use_flat) {
+            for (size_t slot : touched_slots) {
+                flat[slot] = -1;
+            }
+            touched_slots.clear();
+        } else {
+            sparse.clear();
+        }
+    }
+
+    inline int32_t find(int32_t tx, int32_t ty) const noexcept {
+        if (use_flat) {
+            return flat[static_cast<size_t>(ty) * static_cast<size_t>(coarse_w) +
+                        static_cast<size_t>(tx)];
+        }
+        auto it = sparse.find(pack_tile_key(tx, ty));
+        return (it == sparse.end()) ? -1 : it->second;
+    }
+
+    inline void insert(int32_t tx, int32_t ty, int32_t tid) {
+        if (use_flat) {
+            size_t slot = static_cast<size_t>(ty) * static_cast<size_t>(coarse_w) +
+                          static_cast<size_t>(tx);
+            if (flat[slot] < 0) {
+                touched_slots.push_back(slot);
+            }
+            flat[slot] = tid;
+        } else {
+            sparse.emplace(pack_tile_key(tx, ty), tid);
+        }
+    }
+};
+
 struct RouterWorkspace {
-    uint32_t goal_stamp_gen = 0;
     uint32_t search_stamp_gen = 0;
-    std::vector<uint8_t> flags;
-    std::vector<uint8_t> crossing_axis;
-    std::vector<uint32_t> goal_stamp;
-    std::vector<uint32_t> seen_stamp;
-    std::vector<int32_t> best_cost;
-    std::vector<int8_t> prev_dir;
+    TileDirectory persistent_dir;
+    std::vector<PersistentTile> persistent_tiles;
+    size_t active_persistent_tiles = 0;
+
+    TileDirectory search_dir;
+    std::vector<SearchTile> search_tiles;
+    size_t active_search_tiles = 0;
+
     std::vector<QueueNode> pending_storage;
 
-    void prepare(size_t num_cells, bool allow_crossings) {
-        size_t num_states = num_cells * 4 + 1;
-        if (flags.size() < num_cells) {
-            flags.resize(num_cells, 0);
-        }
-        std::memset(flags.data(), 0, num_cells);
+    void prepare(int64_t width, int64_t height) {
+        int32_t p_coarse_w = static_cast<int32_t>((width + PTILE_SIZE - 1) >> PTILE_SHIFT);
+        int32_t p_coarse_h = static_cast<int32_t>((height + PTILE_SIZE - 1) >> PTILE_SHIFT);
+        persistent_dir.prepare(p_coarse_w, p_coarse_h);
+        active_persistent_tiles = 0;
 
-        if (allow_crossings) {
-            if (crossing_axis.size() < num_cells) {
-                crossing_axis.resize(num_cells, AXIS_NONE);
+        int32_t s_coarse_w = static_cast<int32_t>((width + STILE_SIZE - 1) >> STILE_SHIFT);
+        int32_t s_coarse_h = static_cast<int32_t>((height + STILE_SIZE - 1) >> STILE_SHIFT);
+        search_dir.prepare(s_coarse_w, s_coarse_h);
+        active_search_tiles = 0;
+    }
+
+    void reset_search() noexcept {
+        search_dir.clear();
+        active_search_tiles = 0;
+    }
+
+    uint32_t next_search_generation() {
+        ++search_stamp_gen;
+        if (search_stamp_gen == 0) {
+            for (SearchTile& tile : search_tiles) {
+                std::memset(tile.seen_stamp, 0, sizeof(tile.seen_stamp));
             }
-            std::memset(crossing_axis.data(), AXIS_NONE, num_cells);
+            search_stamp_gen = 1;
         }
-
-        if (goal_stamp.size() < num_cells) {
-            goal_stamp.resize(num_cells, 0);
-        }
-        if (seen_stamp.size() < num_states) {
-            seen_stamp.resize(num_states, 0);
-        }
-        if (best_cost.size() < num_states) {
-            best_cost.resize(num_states);
-        }
-        if (prev_dir.size() < num_states) {
-            prev_dir.resize(num_states);
-        }
+        return search_stamp_gen;
     }
 };
 
@@ -146,42 +243,124 @@ public:
           min_y_(min_y),
           max_x_(max_x),
           max_y_(max_y),
-          width_(max_x - min_x + 1),
-          height_(max_y - min_y + 1),
-          num_cells_(static_cast<size_t>(width_) * static_cast<size_t>(height_)),
-          start_state_id_(static_cast<int32_t>(num_cells_ * 4)) {
-        ws_.prepare(num_cells_, allow_crossings);
+          allow_crossings_(allow_crossings) {
+        int64_t width = static_cast<int64_t>(max_x) - static_cast<int64_t>(min_x) + 1;
+        int64_t height = static_cast<int64_t>(max_y) - static_cast<int64_t>(min_y) + 1;
+        ws_.prepare(width, height);
     }
 
     inline bool in_bounds(int32_t x, int32_t y) const noexcept {
         return x >= min_x_ && x <= max_x_ && y >= min_y_ && y <= max_y_;
     }
 
-    inline size_t cell_index(int32_t x, int32_t y) const noexcept {
-        return static_cast<size_t>(y - min_y_) * static_cast<size_t>(width_) +
-               static_cast<size_t>(x - min_x_);
+    inline int32_t find_persistent_tile(int32_t tx, int32_t ty) const noexcept {
+        return ws_.persistent_dir.find(tx, ty);
     }
 
-    void mark_blocked(int32_t x, int32_t y) noexcept {
+    inline int32_t get_or_create_persistent_tile(int32_t tx, int32_t ty) {
+        int32_t tid = ws_.persistent_dir.find(tx, ty);
+        if (tid >= 0) {
+            return tid;
+        }
+        size_t idx = ws_.active_persistent_tiles++;
+        if (idx >= ws_.persistent_tiles.size()) {
+            ws_.persistent_tiles.emplace_back();
+        }
+        PersistentTile& tile = ws_.persistent_tiles[idx];
+        std::memset(tile.flags, 0, sizeof(tile.flags));
+        if (allow_crossings_) {
+            std::memset(tile.crossing_axis, AXIS_NONE, sizeof(tile.crossing_axis));
+        }
+        tid = static_cast<int32_t>(idx);
+        ws_.persistent_dir.insert(tx, ty, tid);
+        return tid;
+    }
+
+    inline uint8_t read_flags(int32_t x, int32_t y) const noexcept {
+        int32_t lx = x - min_x_;
+        int32_t ly = y - min_y_;
+        int32_t tid = find_persistent_tile(lx >> PTILE_SHIFT, ly >> PTILE_SHIFT);
+        if (tid < 0) return 0;
+        size_t lidx = (static_cast<size_t>(ly & PTILE_MASK) << PTILE_SHIFT) |
+                      static_cast<size_t>(lx & PTILE_MASK);
+        return ws_.persistent_tiles[static_cast<size_t>(tid)].flags[lidx];
+    }
+
+    inline void read_cell_state(
+        int32_t x, int32_t y, uint8_t& out_flags, uint8_t& out_axis
+    ) const noexcept {
+        int32_t lx = x - min_x_;
+        int32_t ly = y - min_y_;
+        int32_t tid = find_persistent_tile(lx >> PTILE_SHIFT, ly >> PTILE_SHIFT);
+        if (tid < 0) {
+            out_flags = 0;
+            out_axis = AXIS_NONE;
+            return;
+        }
+        size_t lidx = (static_cast<size_t>(ly & PTILE_MASK) << PTILE_SHIFT) |
+                      static_cast<size_t>(lx & PTILE_MASK);
+        const PersistentTile& tile = ws_.persistent_tiles[static_cast<size_t>(tid)];
+        out_flags = tile.flags[lidx];
+        out_axis = allow_crossings_ ? tile.crossing_axis[lidx] : AXIS_NONE;
+    }
+
+    inline uint8_t& write_flags(int32_t x, int32_t y) {
+        int32_t lx = x - min_x_;
+        int32_t ly = y - min_y_;
+        int32_t tid = get_or_create_persistent_tile(lx >> PTILE_SHIFT, ly >> PTILE_SHIFT);
+        size_t lidx = (static_cast<size_t>(ly & PTILE_MASK) << PTILE_SHIFT) |
+                      static_cast<size_t>(lx & PTILE_MASK);
+        return ws_.persistent_tiles[static_cast<size_t>(tid)].flags[lidx];
+    }
+
+    inline uint8_t& write_crossing_axis(int32_t x, int32_t y) {
+        int32_t lx = x - min_x_;
+        int32_t ly = y - min_y_;
+        int32_t tid = get_or_create_persistent_tile(lx >> PTILE_SHIFT, ly >> PTILE_SHIFT);
+        size_t lidx = (static_cast<size_t>(ly & PTILE_MASK) << PTILE_SHIFT) |
+                      static_cast<size_t>(lx & PTILE_MASK);
+        return ws_.persistent_tiles[static_cast<size_t>(tid)].crossing_axis[lidx];
+    }
+
+    void mark_blocked(int32_t x, int32_t y) {
         if (in_bounds(x, y)) {
-            ws_.flags[cell_index(x, y)] |= FLAG_BLOCKED;
+            write_flags(x, y) |= FLAG_BLOCKED;
         }
     }
 
-    void mark_blocked_rect(Rect r) noexcept {
+    void mark_blocked_rect(Rect r) {
         int32_t x0 = std::max(r.x0, min_x_);
         int32_t x1 = std::min(r.x1, max_x_);
         int32_t y0 = std::max(r.y0, min_y_);
         int32_t y1 = std::min(r.y1, max_y_);
         if (x0 > x1 || y0 > y1) return;
-        uint8_t* flags = ws_.flags.data();
-        const size_t w = static_cast<size_t>(width_);
-        const size_t span = static_cast<size_t>(x1 - x0 + 1);
-        for (int32_t y = y0; y <= y1; ++y) {
-            uint8_t* row = flags + static_cast<size_t>(y - min_y_) * w +
-                           static_cast<size_t>(x0 - min_x_);
-            for (size_t i = 0; i < span; ++i) {
-                row[i] |= FLAG_BLOCKED;
+
+        int32_t lx0 = x0 - min_x_;
+        int32_t lx1 = x1 - min_x_;
+        int32_t ly0 = y0 - min_y_;
+        int32_t ly1 = y1 - min_y_;
+
+        int32_t tx0 = lx0 >> PTILE_SHIFT;
+        int32_t tx1 = lx1 >> PTILE_SHIFT;
+        int32_t ty0 = ly0 >> PTILE_SHIFT;
+        int32_t ty1 = ly1 >> PTILE_SHIFT;
+
+        for (int32_t ty = ty0; ty <= ty1; ++ty) {
+            int32_t tile_y_start = ty << PTILE_SHIFT;
+            int32_t local_y0 = std::max(0, ly0 - tile_y_start);
+            int32_t local_y1 = std::min(PTILE_MASK, ly1 - tile_y_start);
+            for (int32_t tx = tx0; tx <= tx1; ++tx) {
+                int32_t tile_x_start = tx << PTILE_SHIFT;
+                int32_t local_x0 = std::max(0, lx0 - tile_x_start);
+                int32_t local_x1 = std::min(PTILE_MASK, lx1 - tile_x_start);
+                int32_t tid = get_or_create_persistent_tile(tx, ty);
+                uint8_t* flags = ws_.persistent_tiles[static_cast<size_t>(tid)].flags;
+                for (int32_t ly = local_y0; ly <= local_y1; ++ly) {
+                    uint8_t* row = flags + (static_cast<size_t>(ly) << PTILE_SHIFT);
+                    for (int32_t lx = local_x0; lx <= local_x1; ++lx) {
+                        row[lx] |= FLAG_BLOCKED;
+                    }
+                }
             }
         }
     }
@@ -189,15 +368,12 @@ public:
     // Returns -1 on success, or the failing task index on failure.
     int32_t route_all(
         const std::vector<SpokeTask>& tasks,
-        bool allow_crossings,
         std::vector<SpokeResult>& out_results
     ) {
         out_results.clear();
         out_results.reserve(tasks.size());
         std::vector<Cell> goals;
         std::vector<Cell> path;
-        uint8_t* flags = ws_.flags.data();
-        uint8_t* crossing_axis = allow_crossings ? ws_.crossing_axis.data() : nullptr;
 
         for (size_t task_idx = 0; task_idx < tasks.size(); ++task_idx) {
             const SpokeTask& task = tasks[task_idx];
@@ -211,13 +387,13 @@ public:
             goals.clear();
             for (Cell port : task.candidate_ports) {
                 if (in_bounds(port.x, port.y) &&
-                    !(flags[cell_index(port.x, port.y)] & FLAG_OCCUPIED)) {
+                    !(read_flags(port.x, port.y) & FLAG_OCCUPIED)) {
                     goals.push_back(port);
                 }
             }
 
             if (!goals.empty()) {
-                if (allow_crossings) {
+                if (allow_crossings_) {
                     found = a_star(
                         task.start,
                         task.initial_dir,
@@ -228,7 +404,6 @@ public:
                         max_y_,
                         500000,
                         -1,
-                        true,
                         path
                     );
                 } else {
@@ -257,7 +432,6 @@ public:
                         lmax_y,
                         60000,
                         STRICT_DETOUR_BUDGET,
-                        false,
                         path
                     );
                 }
@@ -268,16 +442,17 @@ public:
             }
 
             SpokeResult result;
-            if (allow_crossings) {
+            if (allow_crossings_) {
                 for (size_t i = 1; i + 1 < path.size(); ++i) {
-                    size_t cidx = cell_index(path[i].x, path[i].y);
-                    uint8_t existing_axis = crossing_axis[cidx];
+                    uint8_t cflags = 0;
+                    uint8_t existing_axis = AXIS_NONE;
+                    read_cell_state(path[i].x, path[i].y, cflags, existing_axis);
                     uint8_t new_axis = cell_axis(path[i - 1], path[i]);
                     if ((existing_axis == 1 || existing_axis == 2) &&
                         new_axis != existing_axis &&
                         new_axis == cell_axis(path[i], path[i + 1])) {
                         result.bridges.push_back(Bridge{path[i].x, path[i].y, new_axis});
-                        flags[cidx] |= FLAG_CROSSED;
+                        write_flags(path[i].x, path[i].y) |= FLAG_CROSSED;
                     }
                 }
 
@@ -285,31 +460,30 @@ public:
                     mark_occupied_edge(path[i], path[i + 1]);
                 }
 
-                size_t first_idx = cell_index(path.front().x, path.front().y);
-                if (crossing_axis[first_idx] == AXIS_NONE) {
-                    crossing_axis[first_idx] = 0;
+                uint8_t& first_axis = write_crossing_axis(path.front().x, path.front().y);
+                if (first_axis == AXIS_NONE) {
+                    first_axis = 0;
                 }
-                size_t last_idx = cell_index(path.back().x, path.back().y);
-                if (crossing_axis[last_idx] == AXIS_NONE) {
-                    crossing_axis[last_idx] = 0;
+                uint8_t& last_axis = write_crossing_axis(path.back().x, path.back().y);
+                if (last_axis == AXIS_NONE) {
+                    last_axis = 0;
                 }
                 for (size_t i = 1; i + 1 < path.size(); ++i) {
-                    size_t cidx = cell_index(path[i].x, path[i].y);
                     uint8_t before_axis = cell_axis(path[i - 1], path[i]);
                     uint8_t after_axis = cell_axis(path[i], path[i + 1]);
-                    uint8_t existing_axis = crossing_axis[cidx];
+                    uint8_t& existing_axis = write_crossing_axis(path[i].x, path[i].y);
                     if ((existing_axis == 1 || existing_axis == 2) &&
                         before_axis == after_axis) {
-                        crossing_axis[cidx] = static_cast<uint8_t>(existing_axis | before_axis);
+                        existing_axis = static_cast<uint8_t>(existing_axis | before_axis);
                     } else if (existing_axis == AXIS_NONE) {
-                        crossing_axis[cidx] = (before_axis == after_axis) ? before_axis : 0;
+                        existing_axis = (before_axis == after_axis) ? before_axis : 0;
                     }
                 }
             }
 
             for (Cell cell : path) {
-                size_t cidx = cell_index(cell.x, cell.y);
-                flags[cidx] |= static_cast<uint8_t>(FLAG_OCCUPIED | FLAG_BLOCKED);
+                write_flags(cell.x, cell.y) |=
+                    static_cast<uint8_t>(FLAG_OCCUPIED | FLAG_BLOCKED);
             }
             result.path = path;
             out_results.push_back(std::move(result));
@@ -319,30 +493,65 @@ public:
     }
 
 private:
-    inline void mark_occupied_edge(Cell a, Cell b) noexcept {
-        uint8_t* flags = ws_.flags.data();
+    inline void mark_occupied_edge(Cell a, Cell b) {
         if (a.y == b.y) {
             int32_t lx = std::min(a.x, b.x);
-            flags[cell_index(lx, a.y)] |= FLAG_EDGE_RIGHT;
+            write_flags(lx, a.y) |= FLAG_EDGE_RIGHT;
         } else {
             int32_t ty = std::min(a.y, b.y);
-            flags[cell_index(a.x, ty)] |= FLAG_EDGE_DOWN;
+            write_flags(a.x, ty) |= FLAG_EDGE_DOWN;
         }
     }
 
-    inline bool is_edge_occupied(
-        const uint8_t* flags, size_t cidx, size_t nidx, int8_t dir
-    ) const noexcept {
+    static inline bool is_edge_occupied(
+        uint8_t cur_flags, uint8_t next_flags, int8_t dir
+    ) noexcept {
         switch (dir) {
             case 0:
-                return (flags[cidx] & FLAG_EDGE_RIGHT) != 0;
+                return (cur_flags & FLAG_EDGE_RIGHT) != 0;
             case 1:
-                return (flags[cidx] & FLAG_EDGE_DOWN) != 0;
+                return (cur_flags & FLAG_EDGE_DOWN) != 0;
             case 2:
-                return (flags[nidx] & FLAG_EDGE_RIGHT) != 0;
+                return (next_flags & FLAG_EDGE_RIGHT) != 0;
             default:
-                return (flags[nidx] & FLAG_EDGE_DOWN) != 0;
+                return (next_flags & FLAG_EDGE_DOWN) != 0;
         }
+    }
+
+    inline int32_t find_search_tile(int32_t x, int32_t y) const noexcept {
+        int32_t lx = x - min_x_;
+        int32_t ly = y - min_y_;
+        return ws_.search_dir.find(lx >> STILE_SHIFT, ly >> STILE_SHIFT);
+    }
+
+    inline int32_t get_or_create_search_tile(int32_t x, int32_t y) {
+        int32_t lx = x - min_x_;
+        int32_t ly = y - min_y_;
+        int32_t stx = lx >> STILE_SHIFT;
+        int32_t sty = ly >> STILE_SHIFT;
+        int32_t stid = ws_.search_dir.find(stx, sty);
+        if (stid >= 0) {
+            return stid;
+        }
+        size_t idx = ws_.active_search_tiles++;
+        if (idx >= ws_.search_tiles.size()) {
+            ws_.search_tiles.emplace_back();
+            std::memset(
+                ws_.search_tiles.back().seen_stamp,
+                0,
+                sizeof(ws_.search_tiles.back().seen_stamp)
+            );
+        }
+        stid = static_cast<int32_t>(idx);
+        ws_.search_dir.insert(stx, sty, stid);
+        return stid;
+    }
+
+    inline uint32_t search_state_offset(int32_t x, int32_t y, int8_t dir) const noexcept {
+        uint32_t lx = static_cast<uint32_t>(x - min_x_) & STILE_MASK;
+        uint32_t ly = static_cast<uint32_t>(y - min_y_) & STILE_MASK;
+        uint32_t local_cell = (ly << STILE_SHIFT) | lx;
+        return (local_cell << 2) | static_cast<uint32_t>(dir);
     }
 
     bool a_star(
@@ -355,39 +564,53 @@ private:
         int32_t lmax_y,
         int32_t max_expansions,
         int32_t detour_budget,
-        bool allow_crossings,
         std::vector<Cell>& out_path
     ) {
         out_path.clear();
-        ++ws_.goal_stamp_gen;
-        if (ws_.goal_stamp_gen == 0) {
-            std::fill(ws_.goal_stamp.begin(), ws_.goal_stamp.end(), 0);
-            ws_.goal_stamp_gen = 1;
-        }
-        const uint32_t cur_goal_gen = ws_.goal_stamp_gen;
-        uint32_t* goal_stamp = ws_.goal_stamp.data();
 
         int32_t goal_min_x = goals[0].x;
         int32_t goal_max_x = goals[0].x;
         int32_t goal_min_y = goals[0].y;
         int32_t goal_max_y = goals[0].y;
         for (Cell goal : goals) {
-            goal_stamp[cell_index(goal.x, goal.y)] = cur_goal_gen;
             if (goal.x < goal_min_x) goal_min_x = goal.x;
             if (goal.x > goal_max_x) goal_max_x = goal.x;
             if (goal.y < goal_min_y) goal_min_y = goal.y;
             if (goal.y > goal_max_y) goal_max_y = goal.y;
         }
 
-        size_t start_cidx = cell_index(start.x, start.y);
-        if (goal_stamp[start_cidx] == cur_goal_gen) {
+        // Stack-resident goal bitmap for fast O(1) membership test.
+        const bool compact_goals =
+            (goal_max_x - goal_min_x) < 16 && (goal_max_y - goal_min_y) < 16;
+        uint8_t goal_grid[256];
+        if (compact_goals) {
+            std::memset(goal_grid, 0, sizeof(goal_grid));
+            for (Cell goal : goals) {
+                goal_grid[((goal.y - goal_min_y) << 4) | (goal.x - goal_min_x)] = 1;
+            }
+        }
+
+        const size_t goal_count = goals.size();
+        const Cell* goal_ptr = goals.data();
+        auto is_goal_cell = [&](int32_t x, int32_t y) -> bool {
+            if (x < goal_min_x || x > goal_max_x || y < goal_min_y || y > goal_max_y) {
+                return false;
+            }
+            if (compact_goals) {
+                return goal_grid[((y - goal_min_y) << 4) | (x - goal_min_x)] != 0;
+            }
+            for (size_t i = 0; i < goal_count; ++i) {
+                if (goal_ptr[i].x == x && goal_ptr[i].y == y) return true;
+            }
+            return false;
+        };
+
+        if (is_goal_cell(start.x, start.y)) {
             out_path.push_back(start);
             return true;
         }
 
-        const bool use_bbox_heuristic = goals.size() > 4;
-        const size_t goal_count = goals.size();
-        const Cell* goal_ptr = goals.data();
+        const bool use_bbox_heuristic = goal_count > 4;
         auto heuristic = [&](int32_t x, int32_t y) -> int32_t {
             if (use_bbox_heuristic) {
                 int32_t dx = 0;
@@ -406,18 +629,8 @@ private:
             return best;
         };
 
-        ++ws_.search_stamp_gen;
-        if (ws_.search_stamp_gen == 0) {
-            std::fill(ws_.seen_stamp.begin(), ws_.seen_stamp.end(), 0);
-            ws_.search_stamp_gen = 1;
-        }
-        const uint32_t cur_search_gen = ws_.search_stamp_gen;
-
-        const uint8_t* flags = ws_.flags.data();
-        const uint8_t* crossing_axis = allow_crossings ? ws_.crossing_axis.data() : nullptr;
-        uint32_t* seen_stamp = ws_.seen_stamp.data();
-        int32_t* best_cost = ws_.best_cost.data();
-        int8_t* prev_dir = ws_.prev_dir.data();
+        ws_.reset_search();
+        const uint32_t cur_search_gen = ws_.next_search_generation();
 
         ws_.pending_storage.clear();
         std::priority_queue<QueueNode, std::vector<QueueNode>, QueueNodeGreater> pending(
@@ -428,15 +641,15 @@ private:
         const bool has_max_cost = detour_budget >= 0;
         const int32_t max_cost = has_max_cost ? (start_heuristic + detour_budget) : 0;
 
-        seen_stamp[start_state_id_] = cur_search_gen;
-        best_cost[start_state_id_] = 0;
-        prev_dir[start_state_id_] = -1;
         if (initial_dir >= 0 && initial_dir < 4) {
-            size_t alias_state = start_cidx * 4 + static_cast<size_t>(initial_dir);
-            seen_stamp[alias_state] = cur_search_gen;
-            best_cost[alias_state] = 0;
-            prev_dir[alias_state] = -1;
+            int32_t stid = get_or_create_search_tile(start.x, start.y);
+            uint32_t sidx = search_state_offset(start.x, start.y, initial_dir);
+            SearchTile& st = ws_.search_tiles[static_cast<size_t>(stid)];
+            st.seen_stamp[sidx] = cur_search_gen;
+            st.best_cost[sidx] = 0;
+            st.prev_dir[sidx] = -1;
         }
+
         pending.push(
             QueueNode{
                 start_heuristic,
@@ -444,7 +657,7 @@ private:
                 start.x,
                 start.y,
                 initial_dir,
-                start_state_id_,
+                START_STATE_ID,
             }
         );
 
@@ -458,28 +671,35 @@ private:
             QueueNode node = pending.top();
             pending.pop();
 
-            size_t cidx = cell_index(node.x, node.y);
-            if (goal_stamp[cidx] == cur_goal_gen) {
+            if (is_goal_cell(node.x, node.y)) {
                 found = true;
                 final_x = node.x;
                 final_y = node.y;
                 final_dir = node.dir;
                 break;
             }
-            if (seen_stamp[node.state_id] != cur_search_gen ||
-                node.cost != best_cost[node.state_id]) {
-                continue;
+            if (node.state_id != START_STATE_ID) {
+                const SearchTile& st = ws_.search_tiles[node.state_id >> 10];
+                const uint32_t sidx = node.state_id & 1023u;
+                if (st.seen_stamp[sidx] != cur_search_gen ||
+                    node.cost != st.best_cost[sidx]) {
+                    continue;
+                }
             }
             ++expansions;
             if (expansions > max_expansions) {
                 break;
             }
 
-            const uint8_t cur_axis = allow_crossings ? crossing_axis[cidx] : AXIS_NONE;
-            const bool cur_has_axis = allow_crossings && (cur_axis != AXIS_NONE);
+            uint8_t cur_flags = 0;
+            uint8_t cur_axis = AXIS_NONE;
+            if (allow_crossings_) {
+                read_cell_state(node.x, node.y, cur_flags, cur_axis);
+            }
+            const bool cur_has_axis = allow_crossings_ && (cur_axis != AXIS_NONE);
             const uint8_t cur_crossing_dir =
                 (cur_axis == 1) ? 2 : (cur_axis == 2 ? 1 : 0);
-            const bool cur_crossed = (flags[cidx] & FLAG_CROSSED) != 0;
+            const bool cur_crossed = (cur_flags & FLAG_CROSSED) != 0;
 
             for (int8_t dir = 0; dir < 4; ++dir) {
                 int32_t nx = node.x + DX[dir];
@@ -487,19 +707,24 @@ private:
                 if (nx < lmin_x || nx > lmax_x || ny < lmin_y || ny > lmax_y) {
                     continue;
                 }
-                size_t nidx = cell_index(nx, ny);
-                if (allow_crossings && is_edge_occupied(flags, cidx, nidx, dir)) {
-                    continue;
-                }
-                const bool is_goal = (goal_stamp[nidx] == cur_goal_gen);
-                const bool is_crossing = ((flags[nidx] & FLAG_BLOCKED) != 0) && !is_goal;
-                if (is_crossing) {
-                    if (!allow_crossings) {
+                uint8_t next_flags = 0;
+                uint8_t next_axis = AXIS_NONE;
+                if (allow_crossings_) {
+                    read_cell_state(nx, ny, next_flags, next_axis);
+                    if (is_edge_occupied(cur_flags, next_flags, dir)) {
                         continue;
                     }
-                    uint8_t next_axis = crossing_axis[nidx];
+                } else {
+                    next_flags = read_flags(nx, ny);
+                }
+                const bool is_goal = is_goal_cell(nx, ny);
+                const bool is_crossing = ((next_flags & FLAG_BLOCKED) != 0) && !is_goal;
+                if (is_crossing) {
+                    if (!allow_crossings_) {
+                        continue;
+                    }
                     if ((next_axis != 1 && next_axis != 2) ||
-                        (flags[nidx] & FLAG_CROSSED)) {
+                        (next_flags & FLAG_CROSSED)) {
                         continue;
                     }
                 }
@@ -523,15 +748,19 @@ private:
                 if (has_max_cost && next_priority > max_cost) {
                     continue;
                 }
-                int32_t next_state = static_cast<int32_t>(nidx * 4 + static_cast<size_t>(dir));
-                if (seen_stamp[next_state] == cur_search_gen &&
-                    next_cost >= best_cost[next_state]) {
+                int32_t nstid = get_or_create_search_tile(nx, ny);
+                uint32_t nsidx = search_state_offset(nx, ny, dir);
+                SearchTile& nst = ws_.search_tiles[static_cast<size_t>(nstid)];
+                if (nst.seen_stamp[nsidx] == cur_search_gen &&
+                    next_cost >= nst.best_cost[nsidx]) {
                     continue;
                 }
-                seen_stamp[next_state] = cur_search_gen;
-                best_cost[next_state] = next_cost;
-                prev_dir[next_state] =
-                    (node.state_id == start_state_id_) ? -1 : node.dir;
+                nst.seen_stamp[nsidx] = cur_search_gen;
+                nst.best_cost[nsidx] = next_cost;
+                nst.prev_dir[nsidx] =
+                    (node.state_id == START_STATE_ID) ? -1 : node.dir;
+                uint32_t next_state =
+                    (static_cast<uint32_t>(nstid) << 10) | nsidx;
                 pending.push(
                     QueueNode{
                         next_priority,
@@ -566,8 +795,9 @@ private:
             if (cdir < 0) {
                 break;
             }
-            size_t state = cell_index(cx, cy) * 4 + static_cast<size_t>(cdir);
-            int8_t pdir = prev_dir[state];
+            int32_t stid = find_search_tile(cx, cy);
+            uint32_t sidx = search_state_offset(cx, cy, cdir);
+            int8_t pdir = ws_.search_tiles[static_cast<size_t>(stid)].prev_dir[sidx];
             cx -= DX[cdir];
             cy -= DY[cdir];
             cdir = pdir;
@@ -581,10 +811,7 @@ private:
     int32_t min_y_;
     int32_t max_x_;
     int32_t max_y_;
-    int32_t width_;
-    int32_t height_;
-    size_t num_cells_;
-    int32_t start_state_id_;
+    bool allow_crossings_;
 };
 
 bool parse_cell(PyObject* item, Cell& out) {
@@ -657,7 +884,7 @@ PyObject* py_route_spokes(PyObject* /*self*/, PyObject* args) {
 
     int64_t width = static_cast<int64_t>(max_x) - static_cast<int64_t>(min_x) + 1;
     int64_t height = static_cast<int64_t>(max_y) - static_cast<int64_t>(min_y) + 1;
-    if (width <= 0 || height <= 0 || width * height > MAX_GRID_CELLS) {
+    if (width <= 0 || height <= 0) {
         Py_RETURN_NONE;
     }
 
@@ -787,7 +1014,7 @@ PyObject* py_route_spokes(PyObject* /*self*/, PyObject* args) {
         for (Cell cell : blocked_cells) {
             router.mark_blocked(cell.x, cell.y);
         }
-        failed_index = router.route_all(tasks, allow_crossings, results);
+        failed_index = router.route_all(tasks, results);
     } catch (const std::bad_alloc&) {
         alloc_failed = true;
     }
@@ -878,7 +1105,7 @@ PyMethodDef module_methods[] = {
         "route_spokes",
         py_route_spokes,
         METH_VARARGS,
-        "Route all family spokes on a 2D orthogonal grid using C++17 A*.",
+        "Route all family spokes on a 2D orthogonal grid using paged C++17 A*.",
     },
     {nullptr, nullptr, 0, nullptr},
 };
@@ -886,7 +1113,7 @@ PyMethodDef module_methods[] = {
 PyModuleDef module_def = {
     PyModuleDef_HEAD_INIT,
     "_graph_routing_cpp",
-    "C++17 accelerator for orthogonal family graph connector routing.",
+    "C++17 paged-grid accelerator for orthogonal family graph connector routing.",
     -1,
     module_methods,
     nullptr,
