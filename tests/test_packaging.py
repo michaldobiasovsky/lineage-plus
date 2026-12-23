@@ -57,30 +57,81 @@ class DatabasePathTests(unittest.TestCase):
     def test_apply_windows_app_icon_sets_root_and_toplevel_hook(self):
         import customtkinter as ctk
 
-        calls: list[tuple[tuple, dict]] = []
+        calls: list[tuple[str, tuple, dict]] = []
 
         class FakeWindow:
             _iconbitmap_method_called = False
 
+            def winfo_exists(self):
+                return True
+
             def iconbitmap(self, *args, **kwargs):
                 self._iconbitmap_method_called = True
-                calls.append((args, kwargs))
+                calls.append(("iconbitmap", args, kwargs))
+
+            def iconphoto(self, *args, **kwargs):
+                calls.append(("iconphoto", args, kwargs))
+
+            def after(self, delay, fn):
+                calls.append(("after", (delay,), {}))
+
+            def bind(self, seq, fn, add=None):
+                calls.append(("bind", (seq,), {"add": add}))
+
+            def resizable(self, w, h):
+                pass
+
+            def protocol(self, name, fn):
+                pass
+
+            def transient(self, owner):
+                pass
+
+            def destroy(self):
+                pass
 
         ico_path = Path(main.__file__).resolve().parent / "assets" / "lineage_plus.ico"
-        orig_hook = ctk.CTkToplevel._windows_set_titlebar_icon
+        orig_root_hook = ctk.CTk._windows_set_titlebar_icon
+        orig_top_hook = ctk.CTkToplevel._windows_set_titlebar_icon
+        orig_ico_state = main._APP_WINDOWS_ICO_PATH
+        orig_photos = main._APP_ICON_PHOTOS
         try:
             win = FakeWindow()
-            main._apply_windows_app_icon(win, ico_path)
+            main._apply_windows_app_icon(win, ico_path, app_icons=("photo16", "photo32"))
             self.assertTrue(win._iconbitmap_method_called)
-            self.assertIn(((), {"default": str(ico_path)}), calls)
-            self.assertIn(((str(ico_path),), {}), calls)
+            self.assertIn(("iconbitmap", (), {"default": str(ico_path)}), calls)
+            self.assertIn(("iconbitmap", (str(ico_path),), {}), calls)
 
+            # Hook re-applies icon on toplevels even if called again after transient/theme toggle.
             dialog = FakeWindow()
             ctk.CTkToplevel._windows_set_titlebar_icon(dialog)
             self.assertTrue(dialog._iconbitmap_method_called)
-            self.assertEqual(calls[-1], ((str(ico_path),), {}))
+            self.assertEqual(calls[-1], ("iconbitmap", (str(ico_path),), {}))
+            ctk.CTkToplevel._windows_set_titlebar_icon(dialog)
+            self.assertEqual(calls[-1], ("iconbitmap", (str(ico_path),), {}))
+
+            # _prepare_dialog_window applies icon + <Map> hook + delayed refresh on Windows.
+            calls.clear()
+            with patch.object(main.sys, "platform", "win32"):
+                main._prepare_dialog_window(dialog, win)
+            self.assertIn(("iconbitmap", (str(ico_path),), {}), calls)
+            self.assertIn(("bind", ("<Map>",), {"add": "+"}), calls)
+            self.assertIn(("after", (30,), {}), calls)
+
+            # Even without .ico, CTkToplevel hook blocks CustomTkinter's default cube icon
+            # and falls back to the in-memory app_icons via iconphoto.
+            calls.clear()
+            fallback_win = FakeWindow()
+            main._apply_windows_app_icon(fallback_win, None, app_icons=("photo16", "photo32"))
+            fallback_dialog = FakeWindow()
+            ctk.CTkToplevel._windows_set_titlebar_icon(fallback_dialog)
+            self.assertTrue(fallback_dialog._iconbitmap_method_called)
+            self.assertIn(("iconphoto", (False, "photo16", "photo32"), {}), calls)
         finally:
-            ctk.CTkToplevel._windows_set_titlebar_icon = orig_hook
+            ctk.CTk._windows_set_titlebar_icon = orig_root_hook
+            ctk.CTkToplevel._windows_set_titlebar_icon = orig_top_hook
+            main._APP_WINDOWS_ICO_PATH = orig_ico_state
+            main._APP_ICON_PHOTOS = orig_photos
 
     def test_fedora_desktop_entry_sets_startup_wm_class_and_linux_process_name(self):
         import sys

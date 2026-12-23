@@ -751,6 +751,124 @@ def _format_window_title(
     return f"{prefix}{label[:budget].rstrip()}…"
 
 
+_APP_WINDOWS_ICO_PATH: str | None = None
+_APP_ICON_PHOTOS: tuple[Any, ...] = ()
+_WIN32_HICON_CACHE: dict[str, tuple[int, int]] = {}
+
+
+def _load_win32_hicons(ico_str: str) -> tuple[int, int] | None:
+    """Load and cache small/big Win32 HICON handles from an .ico file via LoadImageW."""
+    if not sys.platform.startswith("win"):
+        return None
+    cached = _WIN32_HICON_CACHE.get(ico_str)
+    if cached is not None:
+        return cached
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        user32 = ctypes.windll.user32
+        user32.GetSystemMetrics.argtypes = [ctypes.c_int]
+        user32.GetSystemMetrics.restype = ctypes.c_int
+        user32.LoadImageW.argtypes = [
+            wintypes.HINSTANCE,
+            wintypes.LPCWSTR,
+            wintypes.UINT,
+            ctypes.c_int,
+            ctypes.c_int,
+            wintypes.UINT,
+        ]
+        user32.LoadImageW.restype = wintypes.HANDLE
+
+        image_icon = 1
+        lr_loadfromfile = 0x0010
+        sm_cx = user32.GetSystemMetrics(49) or 16
+        sm_cy = user32.GetSystemMetrics(50) or 16
+        big_cx = user32.GetSystemMetrics(11) or 32
+        big_cy = user32.GetSystemMetrics(12) or 32
+
+        h_small = user32.LoadImageW(
+            None, ico_str, image_icon, sm_cx, sm_cy, lr_loadfromfile
+        )
+        h_big = user32.LoadImageW(
+            None, ico_str, image_icon, big_cx, big_cy, lr_loadfromfile
+        )
+        if h_small or h_big:
+            pair = (int(h_small or h_big), int(h_big or h_small))
+            _WIN32_HICON_CACHE[ico_str] = pair
+            return pair
+    except Exception:
+        pass
+    return None
+
+
+def _send_win32_window_icon(window: Any, ico_str: str | None) -> None:
+    """Push cached Win32 HICONs directly onto a Tk window's native top-level HWND."""
+    if not sys.platform.startswith("win") or not ico_str:
+        return
+    hicons = _load_win32_hicons(ico_str)
+    if hicons is None:
+        return
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        if hasattr(window, "winfo_exists") and not window.winfo_exists():
+            return
+        wid = int(window.winfo_id())
+        if not wid:
+            return
+        user32 = ctypes.windll.user32
+        user32.GetParent.argtypes = [wintypes.HWND]
+        user32.GetParent.restype = wintypes.HWND
+        user32.SendMessageW.argtypes = [
+            wintypes.HWND,
+            wintypes.UINT,
+            ctypes.c_size_t,
+            ctypes.c_ssize_t,
+        ]
+        user32.SendMessageW.restype = ctypes.c_ssize_t
+
+        hwnd = int(user32.GetParent(wid) or wid)
+        wm_seticon = 0x0080
+        h_small, h_big = hicons
+        user32.SendMessageW(hwnd, wm_seticon, 0, h_small)
+        user32.SendMessageW(hwnd, wm_seticon, 1, h_big)
+    except Exception:
+        pass
+
+
+def _apply_icon_to_toplevel(toplevel: Any) -> None:
+    """Apply the Lineage+ window icon to a popup window on Windows and Linux."""
+    try:
+        if hasattr(toplevel, "winfo_exists") and not toplevel.winfo_exists():
+            return
+    except Exception:
+        return
+    ico_str = _APP_WINDOWS_ICO_PATH
+    bitmap_ok = False
+    if ico_str:
+        try:
+            toplevel.iconbitmap(ico_str)
+            bitmap_ok = True
+        except Exception:
+            try:
+                toplevel._iconbitmap_method_called = True
+            except Exception:
+                pass
+        _send_win32_window_icon(toplevel, ico_str)
+    else:
+        try:
+            toplevel._iconbitmap_method_called = True
+        except Exception:
+            pass
+    if _APP_ICON_PHOTOS and not bitmap_ok:
+        try:
+            toplevel.iconphoto(False, *_APP_ICON_PHOTOS)
+        except Exception:
+            pass
+
+
 def _prepare_dialog_window(
     window: Any,
     owner: Any,
@@ -758,7 +876,8 @@ def _prepare_dialog_window(
     modal: bool = False,
     on_close: Callable[[], Any] | None = None,
 ) -> None:
-    """Configure dialog WM hints reliably so KDE Plasma / KWin always shows the close button."""
+    """Configure dialog WM hints reliably so KDE Plasma / KWin always shows the close button
+    and Windows dialogs consistently display the Lineage+ window icon."""
     try:
         window.resizable(True, True)
     except Exception:
@@ -771,6 +890,17 @@ def _prepare_dialog_window(
         window.transient(owner)
     except Exception:
         pass
+    if sys.platform.startswith("win"):
+        _apply_icon_to_toplevel(window)
+        try:
+            window.bind("<Map>", lambda _event: _apply_icon_to_toplevel(window), add="+")
+        except Exception:
+            pass
+        try:
+            # Re-apply right after CustomTkinter's 5 ms titlebar-color withdraw/deiconify.
+            window.after(30, lambda: _apply_icon_to_toplevel(window))
+        except Exception:
+            pass
     if modal:
         def _safe_grab() -> None:
             try:
@@ -1082,14 +1212,25 @@ def _make_union_legend_icon(union_type: str, size: int = 18) -> ctk.CTkImage:
     )
 
 
-def _apply_windows_app_icon(window: Any, ico_path: Path | None) -> None:
+def _apply_windows_app_icon(
+    window: Any,
+    ico_path: Path | None,
+    *,
+    app_icons: Sequence[Any] = (),
+) -> None:
     """Apply the Windows .ico to root and future CTkToplevel windows.
 
     CustomTkinter schedules a 200 ms callback on Windows that overwrites the
-    titlebar icon with its default icon unless ``iconbitmap`` has been called.
+    titlebar icon with its default icon unless ``iconbitmap`` has been called,
+    and transient/theme-toggled toplevels can drop Tk's class icon unless the
+    icon is re-applied directly onto the Win32 frame HWND.
     """
+    global _APP_WINDOWS_ICO_PATH, _APP_ICON_PHOTOS
+    _APP_ICON_PHOTOS = tuple(app_icons)
+
     if ico_path is not None and ico_path.is_file():
         ico_str = str(ico_path)
+        _APP_WINDOWS_ICO_PATH = ico_str
         try:
             window.iconbitmap(default=ico_str)
         except Exception:
@@ -1098,18 +1239,30 @@ def _apply_windows_app_icon(window: Any, ico_path: Path | None) -> None:
             window.iconbitmap(ico_str)
         except Exception:
             window._iconbitmap_method_called = True
+        _send_win32_window_icon(window, ico_str)
+        try:
+            window.after(30, lambda: _send_win32_window_icon(window, ico_str))
+        except Exception:
+            pass
 
         def _set_toplevel_icon(toplevel: Any) -> None:
-            try:
-                if not getattr(toplevel, "_iconbitmap_method_called", False):
-                    toplevel.iconbitmap(ico_str)
-            except Exception:
-                pass
+            _apply_icon_to_toplevel(toplevel)
 
+        def _set_root_icon(root_win: Any) -> None:
+            _apply_icon_to_toplevel(root_win)
+
+        ctk.CTk._windows_set_titlebar_icon = _set_root_icon  # type: ignore[method-assign]
         ctk.CTkToplevel._windows_set_titlebar_icon = _set_toplevel_icon  # type: ignore[method-assign]
     else:
-        # Prevent CustomTkinter's 200 ms timer from replacing iconphoto().
+        _APP_WINDOWS_ICO_PATH = None
+        # Prevent CustomTkinter's 200 ms timer from replacing iconphoto() with its default cube icon.
         window._iconbitmap_method_called = True
+
+        def _keep_photo_icon(toplevel: Any) -> None:
+            _apply_icon_to_toplevel(toplevel)
+
+        ctk.CTk._windows_set_titlebar_icon = _keep_photo_icon  # type: ignore[method-assign]
+        ctk.CTkToplevel._windows_set_titlebar_icon = _keep_photo_icon  # type: ignore[method-assign]
 
 
 class PersonPicker(ctk.CTkFrame):
@@ -1432,9 +1585,14 @@ class GenealogyApp(ctk.CTk):
         if not ico_path.is_file():
             ico_path = _resource_path("assets/rodokmen_plus.ico")
         with Image.open(icon_path) as icon_source:
-            icon = icon_source.resize((64, 64), Image.Resampling.LANCZOS)
+            self._app_icons = tuple(
+                ImageTk.PhotoImage(
+                    icon_source.resize((px, px), Image.Resampling.LANCZOS)
+                )
+                for px in (16, 24, 32, 48, 64)
+            )
+            self._app_icon = self._app_icons[-1]
             welcome_icon = icon_source.resize((72, 72), Image.Resampling.LANCZOS)
-            self._app_icon = ImageTk.PhotoImage(icon)
             self._welcome_icon = ctk.CTkImage(
                 light_image=welcome_icon,
                 dark_image=welcome_icon,
@@ -1465,9 +1623,13 @@ class GenealogyApp(ctk.CTk):
         }
         self._button_tooltip_win: ctk.CTkToplevel | None = None
         self._button_tooltip_job: str | None = None
-        self.iconphoto(True, self._app_icon)
+        self.iconphoto(True, *self._app_icons)
         if sys.platform.startswith("win"):
-            _apply_windows_app_icon(self, ico_path if ico_path.is_file() else None)
+            _apply_windows_app_icon(
+                self,
+                ico_path if ico_path.is_file() else None,
+                app_icons=self._app_icons,
+            )
         try:
             tk_dpi = float(self.winfo_fpixels("1i"))
         except tk.TclError:
