@@ -340,6 +340,10 @@ class UiScalingTests(unittest.TestCase):
         self.assertEqual(normal["card"], 15)
         self.assertEqual(scale_150["card"], 22)
         self.assertEqual(hidpi["card"], 30)
+        self.assertLess(normal["card_dates"], normal["card"])
+        self.assertLess(scale_150["card_dates"], scale_150["card"])
+        self.assertLess(hidpi["card_dates"], hidpi["card"])
+        self.assertGreater(hidpi["card_dates"], normal["card_dates"])
         self.assertGreater(hidpi["generation"], scale_150["generation"])
         self.assertGreater(scale_150["generation"], normal["generation"])
         self.assertGreater(hidpi["hub"], normal["hub"])
@@ -813,6 +817,26 @@ class UiScalingTests(unittest.TestCase):
                 self.assertEqual(icon.cget("size"), (18, 18))
         with self.assertRaises(ValueError):
             _make_ui_icon("nonexistent_icon")
+
+    def test_union_pictograms_render_for_all_union_types_and_enlarge_hub(self):
+        from main import (
+            UNION_PICTOGRAM_ORDER,
+            _make_union_legend_icon,
+            _render_union_pictogram_image,
+            _union_hub_half_size,
+        )
+
+        self.assertGreater(_union_hub_half_size(12.0, 1.0), 15.0)
+        self.assertGreater(_union_hub_half_size(8.16, 0.68), 10.5)
+        for kind in (*UNION_PICTOGRAM_ORDER, "unexpected"):
+            for dark in (False, True):
+                img = _render_union_pictogram_image(kind, 24, dark=dark)
+                self.assertEqual(img.size, (24, 24))
+                # Ensure the pictogram actually drew visible non-transparent pixels.
+                self.assertGreater(img.getchannel("A").getextrema()[1], 128)
+        for kind in UNION_PICTOGRAM_ORDER:
+            legend_icon = _make_union_legend_icon(kind, size=18)
+            self.assertEqual(legend_icon.cget("size"), (18, 18))
 
 
 if __name__ == "__main__":

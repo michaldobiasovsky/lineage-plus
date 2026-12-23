@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from io import BytesIO
-from math import ceil
+from math import ceil, cos, pi, sin
 from pathlib import Path
 import tempfile
 from typing import Any
@@ -221,6 +221,110 @@ def _wrap_text(text: str, max_width: float, font_name: str, font_size: float) ->
     return lines
 
 
+def _draw_pdf_union_pictogram(
+    pdf: Canvas,
+    cx: float,
+    cy: float,
+    half_size: float,
+    union_type: str,
+) -> None:
+    """Draw a scalable vector union pictogram centered at ``(cx, cy)`` in ReportLab."""
+    colors = {
+        "marriage": "#a97214",
+        "partnership": "#b8435e",
+        "unmarried": "#556270",
+        "biological": "#287f62",
+        "unknown": "#56616a",
+    }
+    color = HexColor(colors.get(union_type, colors["unknown"]))
+    r = max(2.0, half_size * 0.72)
+    stroke = max(0.55, r * 0.17)
+
+    pdf.saveState()
+    pdf.setDash([])
+    pdf.setLineCap(1)
+    pdf.setLineJoin(1)
+    pdf.setStrokeColor(color)
+    pdf.setFillColor(color)
+    pdf.setLineWidth(stroke)
+
+    if union_type == "marriage":
+        ring_r = r * 0.52
+        offset = r * 0.30
+        pdf.circle(cx - offset, cy, ring_r, stroke=1, fill=0)
+        pdf.circle(cx + offset, cy, ring_r, stroke=1, fill=0)
+    elif union_type == "partnership":
+        path = pdf.beginPath()
+        steps = 40
+        for idx in range(steps + 1):
+            t_ang = 2.0 * pi * (idx % steps) / steps
+            hx = 16.0 * (sin(t_ang) ** 3)
+            hy = (
+                13.0 * cos(t_ang)
+                - 5.0 * cos(2.0 * t_ang)
+                - 2.0 * cos(3.0 * t_ang)
+                - cos(4.0 * t_ang)
+            )
+            px = cx + (hx / 18.0) * r
+            py = cy + ((hy + 1.5) / 18.0) * r
+            if idx == 0:
+                path.moveTo(px, py)
+            else:
+                path.lineTo(px, py)
+        path.close()
+        pdf.drawPath(path, stroke=1, fill=0)
+    elif union_type == "unmarried":
+        ring_r = r * 0.36
+        offset = r * 0.56
+        pdf.circle(cx - offset, cy, ring_r, stroke=1, fill=0)
+        pdf.circle(cx + offset, cy, ring_r, stroke=1, fill=0)
+        pdf.line(cx - r * 0.11, cy, cx + r * 0.11, cy)
+    elif union_type == "biological":
+        y_top = cy + r * 0.84
+        y_bot = cy - r * 0.84
+        amp = r * 0.50
+        # Horizontal base-pair rungs
+        pdf.setLineWidth(max(0.45, stroke * 0.78))
+        for frac in (0.14, 0.38, 0.62, 0.86):
+            y = y_top - frac * (y_top - y_bot)
+            phase = frac * 1.5 * pi - 0.25 * pi
+            dx = amp * 0.85 * sin(phase)
+            if abs(dx) > r * 0.15:
+                pdf.line(cx - dx, y, cx + dx, y)
+        # Two smooth crossing strands
+        pdf.setLineWidth(stroke)
+        for sign in (1.0, -1.0):
+            strand = pdf.beginPath()
+            samples = 28
+            for idx in range(samples + 1):
+                frac = idx / samples
+                y = y_top - frac * (y_top - y_bot)
+                phase = frac * 1.5 * pi - 0.25 * pi
+                px = cx + sign * amp * sin(phase)
+                if idx == 0:
+                    strand.moveTo(px, y)
+                else:
+                    strand.lineTo(px, y)
+            pdf.drawPath(strand, stroke=1, fill=0)
+    else:
+        qpath = pdf.beginPath()
+        for idx in range(25):
+            ang = pi * (1.05 - idx / 24.0 * 1.38)
+            px = cx + r * 0.44 * cos(ang)
+            py = cy + r * 0.38 + r * 0.42 * sin(ang)
+            if idx == 0:
+                qpath.moveTo(px, py)
+            else:
+                qpath.lineTo(px, py)
+        qpath.lineTo(cx + r * 0.08, cy - r * 0.05)
+        qpath.lineTo(cx, cy - r * 0.20)
+        qpath.lineTo(cx, cy - r * 0.36)
+        pdf.drawPath(qpath, stroke=1, fill=0)
+        pdf.circle(cx, cy - r * 0.68, max(0.6, stroke * 0.68), stroke=0, fill=1)
+
+    pdf.restoreState()
+
+
 def export_graph_pdf(
     destination: str | Path,
     title: str,
@@ -264,10 +368,14 @@ def export_graph_pdf(
 
     people_by_id = {person["id"]: person for person in people}
     people_count_label = tn("people_count", len(people))
-    subtitle = t(
-        "{people_count} · A0 · MAR marriage · PAR partnership · UNM unmarried · "
-        "BIO biological pair · ? unspecified · male blue · female pink · unknown gray",
-        people_count=people_count_label,
+    subtitle_prefix = t("{people_count} · A0", people_count=people_count_label)
+    subtitle_suffix = t("male blue · female pink · unknown gray")
+    union_legend_items = (
+        ("marriage", t("Marriage")),
+        ("partnership", t("Partnership")),
+        ("unmarried", t("Unmarried union")),
+        ("biological", t("Biological pair")),
+        ("unknown", t("Unspecified")),
     )
     generation_names = {
         0: t("Gen 0 · Root / other branches"),
@@ -275,24 +383,18 @@ def export_graph_pdf(
         2: t("Gen 2 · Grandparents"),
         3: t("Gen 3 · Great-grandparents"),
     }
-    union_codes = {
-        "marriage": t("MAR"),
-        "partnership": t("PAR"),
-        "unmarried": t("UNM"),
-        "biological": t("BIO"),
-        "unknown": "?",
-    }
     footer_text = t("{app} · graph export", app=app_title())
     fallback_person_name = t("New person")
 
     text_values = [
         title,
-        subtitle,
+        subtitle_prefix,
+        subtitle_suffix,
         footer_text,
         fallback_person_name,
         t("Generation {generation}", generation=4),
         *generation_names.values(),
-        *union_codes.values(),
+        *(label for _kind, label in union_legend_items),
         "* †",
         "…",
     ]
@@ -318,13 +420,24 @@ def export_graph_pdf(
         pdf.setFillColor(HexColor("#252a30"))
         pdf.setFont(font_name, 20)
         pdf.drawString(margin, page_height - margin - 20, title)
+        subtitle_y = page_height - margin - 38
         pdf.setFillColor(HexColor("#68717a"))
         pdf.setFont(font_name, 9)
-        pdf.drawString(
-            margin,
-            page_height - margin - 38,
-            subtitle,
-        )
+        cursor_x = float(margin)
+        prefix_text = f"{subtitle_prefix}  ·  "
+        pdf.drawString(cursor_x, subtitle_y, prefix_text)
+        cursor_x += pdfmetrics.stringWidth(prefix_text, font_name, 9)
+        for kind, label in union_legend_items:
+            _draw_pdf_union_pictogram(pdf, cursor_x + 5.5, subtitle_y + 3.0, 6.0, kind)
+            cursor_x += 13.5
+            piece = f"{label}  ·  "
+            pdf.setFillColor(HexColor("#68717a"))
+            pdf.setFont(font_name, 9)
+            pdf.drawString(cursor_x, subtitle_y, piece)
+            cursor_x += pdfmetrics.stringWidth(piece, font_name, 9)
+        pdf.setFillColor(HexColor("#68717a"))
+        pdf.setFont(font_name, 9)
+        pdf.drawString(cursor_x, subtitle_y, subtitle_suffix)
 
         def page_x(x: float) -> float:
             return offset_x + x * scale
@@ -378,25 +491,25 @@ def export_graph_pdf(
                 pdf.drawPath(connector, stroke=1, fill=0)
 
             hub_x, hub_y = route.hub
-            hub_radius = route.hub_radius
+            hub_half = max(route.hub_radius * 1.35, 17.5)
             pdf.setDash([])
             pdf.setStrokeColor(HexColor("#7b858d"))
             pdf.setFillColor(white)
+            pdf.setLineWidth(max(0.65, 1.5 * scale))
             pdf.rect(
-                page_x(hub_x - hub_radius),
-                page_y(hub_y + hub_radius),
-                2 * hub_radius * scale,
-                2 * hub_radius * scale,
+                page_x(hub_x - hub_half),
+                page_y(hub_y + hub_half),
+                2 * hub_half * scale,
+                2 * hub_half * scale,
                 fill=1,
                 stroke=1,
             )
-            label_size = max(4, 8 * scale)
-            pdf.setFillColor(HexColor("#56616a"))
-            pdf.setFont(font_name, label_size)
-            pdf.drawCentredString(
+            _draw_pdf_union_pictogram(
+                pdf,
                 page_x(hub_x),
-                page_y(hub_y) - label_size * 0.35,
-                union_codes.get(union_type, "?"),
+                page_y(hub_y),
+                hub_half * scale,
+                union_type,
             )
 
         for route in routes:
@@ -513,20 +626,41 @@ def export_graph_pdf(
                     )
                     if date
                 )
-                card_lines = _wrap_text(name, (CARD_WIDTH - 16) * scale, font_name, 10 * scale)
-                if dates:
-                    card_lines.extend(
-                        _wrap_text(dates, (CARD_WIDTH - 16) * scale, font_name, 9 * scale)
+                name_font_size = max(5.5, 10.5 * scale)
+                dates_font_size = max(4.5, 8.0 * scale)
+                name_lines = _wrap_text(
+                    name, (CARD_WIDTH - 16) * scale, font_name, name_font_size
+                )
+                maiden = maiden_name_line(person)
+                if maiden:
+                    name_lines.extend(
+                        _wrap_text(
+                            maiden, (CARD_WIDTH - 16) * scale, font_name, name_font_size
+                        )
                     )
-                card_lines = card_lines[:4]
-                font_size = max(5, 9.5 * scale)
-                leading = font_size * 1.25
-                baseline = page_y(center_y) + (len(card_lines) - 1) * leading / 2
-                pdf.setFillColor(HexColor("#2b3035"))
-                pdf.setFont(font_name, font_size)
-                for line in card_lines:
-                    pdf.drawCentredString(page_x(center_x), baseline, line)
-                    baseline -= leading
+                date_lines = (
+                    _wrap_text(
+                        dates, (CARD_WIDTH - 16) * scale, font_name, dates_font_size
+                    )
+                    if dates
+                    else []
+                )
+                styled_lines: list[tuple[str, float, str]] = [
+                    (line, name_font_size, "#2b3035") for line in name_lines
+                ]
+                styled_lines.extend(
+                    (line, dates_font_size, "#555f68") for line in date_lines
+                )
+                styled_lines = styled_lines[:4]
+                line_leadings = [sz * 1.28 for _txt, sz, _col in styled_lines]
+                total_h = sum(line_leadings)
+                cursor_y = page_y(center_y) + total_h / 2
+                for (line, sz, color), leading in zip(styled_lines, line_leadings):
+                    cursor_y -= leading * 0.78
+                    pdf.setFillColor(HexColor(color))
+                    pdf.setFont(font_name, sz)
+                    pdf.drawCentredString(page_x(center_x), cursor_y, line)
+                    cursor_y -= leading * 0.22
         pdf.restoreState()
 
         pdf.setFillColor(HexColor("#68717a"))

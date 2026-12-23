@@ -356,6 +356,7 @@ def _graph_font_sizes(
         "hub": max(7, round(12 * rs)),
         "generation": max(8, round(18 * rs)),
         "card": max(7, round(22 * rs)),
+        "card_dates": max(6, round(16 * rs)),
         "initials": max(7, round(18 * rs)),
         "branch": max(8, round(17 * rs)),
         "photo_label": max(11, round(15 * ds)),
@@ -975,6 +976,112 @@ def _make_ui_icon(
     )
 
 
+UNION_PICTOGRAM_ORDER = (
+    "marriage",
+    "partnership",
+    "unmarried",
+    "biological",
+    "unknown",
+)
+
+
+def _union_hub_half_size(hub_radius: float, scale: float) -> float:
+    """Return half-size of the enlarged union pictogram badge."""
+    return max(hub_radius * 1.35, 17.5 * scale)
+
+
+def _render_union_pictogram_image(
+    union_type: str, size: int, *, dark: bool
+) -> Any:
+    """Render a crisp 6x-supersampled union pictogram as a PIL RGBA Image."""
+    from math import cos, pi, sin
+    from PIL import Image, ImageDraw
+
+    palette = {
+        "marriage": ("#e2b45a", "#a97214"),
+        "partnership": ("#e27c92", "#b8435e"),
+        "unmarried": ("#9aa8b6", "#556270"),
+        "biological": ("#64c2a2", "#287f62"),
+        "unknown": ("#b9c1c9", "#56616a"),
+    }
+    dark_hex, light_hex = palette.get(union_type, palette["unknown"])
+    color = dark_hex if dark else light_hex
+
+    s = 96
+    img = Image.new("RGBA", (s, s), (0, 0, 0, 0))
+    d = ImageDraw.Draw(img)
+
+    if union_type == "marriage":
+        # Two interlocking rings.
+        d.ellipse((14, 27, 58, 71), outline=color, width=8)
+        d.ellipse((38, 27, 82, 71), outline=color, width=8)
+    elif union_type == "partnership":
+        # Smooth symmetric heart with soft tint fill + crisp outline.
+        pts: list[tuple[float, float]] = []
+        steps = 48
+        for idx in range(steps):
+            t_ang = 2.0 * pi * idx / steps
+            hx = 16.0 * (sin(t_ang) ** 3)
+            hy = (
+                13.0 * cos(t_ang)
+                - 5.0 * cos(2.0 * t_ang)
+                - 2.0 * cos(3.0 * t_ang)
+                - cos(4.0 * t_ang)
+            )
+            px = 48.0 + hx * 2.15
+            py = 45.0 - hy * 2.15
+            pts.append((px, py))
+        d.polygon(pts, fill=_hex_to_rgba(color, 58))
+        d.line([*pts, pts[0]], fill=color, width=8, joint="curve")
+    elif union_type == "unmarried":
+        # Two separate non-overlapping rings with a small dash between them.
+        d.ellipse((10, 33, 40, 63), outline=color, width=8)
+        d.ellipse((56, 33, 86, 63), outline=color, width=8)
+        d.line([(44, 48), (52, 48)], fill=color, width=6)
+    elif union_type == "biological":
+        # Vertical DNA double helix with cross rungs.
+        strand_a: list[tuple[float, float]] = []
+        strand_b: list[tuple[float, float]] = []
+        y0, y1 = 14.0, 82.0
+        samples = 36
+        for idx in range(samples + 1):
+            frac = idx / samples
+            y = y0 + frac * (y1 - y0)
+            phase = frac * 1.5 * pi - 0.25 * pi
+            dx = 21.0 * sin(phase)
+            strand_a.append((48.0 + dx, y))
+            strand_b.append((48.0 - dx, y))
+        for rung_frac in (0.14, 0.38, 0.62, 0.86):
+            y = y0 + rung_frac * (y1 - y0)
+            phase = rung_frac * 1.5 * pi - 0.25 * pi
+            dx = 18.0 * sin(phase)
+            if abs(dx) > 6.0:
+                d.line([(48.0 - dx, y), (48.0 + dx, y)], fill=color, width=5)
+        d.line(strand_a, fill=color, width=7, joint="curve")
+        d.line(strand_b, fill=color, width=7, joint="curve")
+    else:
+        # Crisp vector question mark.
+        arc_pts: list[tuple[float, float]] = []
+        for idx in range(25):
+            ang = pi * (1.05 - idx / 24.0 * 1.38)
+            arc_pts.append((48.0 + 18.0 * cos(ang), 32.0 - 17.0 * sin(ang)))
+        arc_pts.extend([(52.0, 50.0), (48.0, 56.0), (48.0, 62.0)])
+        d.line(arc_pts, fill=color, width=8, joint="curve")
+        d.ellipse((43, 72, 53, 82), fill=color)
+
+    target = max(10, int(round(size)))
+    return img.resize((target, target), Image.Resampling.LANCZOS)
+
+
+def _make_union_legend_icon(union_type: str, size: int = 18) -> ctk.CTkImage:
+    """Return a dual-theme CTkImage for the union pictogram legend."""
+    return ctk.CTkImage(
+        light_image=_render_union_pictogram_image(union_type, size, dark=False),
+        dark_image=_render_union_pictogram_image(union_type, size, dark=True),
+        size=(size, size),
+    )
+
+
 def _apply_windows_app_icon(window: Any, ico_path: Path | None) -> None:
     """Apply the Windows .ico to root and future CTkToplevel windows.
 
@@ -1291,6 +1398,7 @@ class GenealogyApp(ctk.CTk):
         self.busy_overlay: ctk.CTkFrame | None = None
         self.graph_avatar_photos: list[Any] = []
         self._avatar_photo_cache: dict[tuple[int, int], Any] = {}
+        self._union_photo_cache: dict[tuple[str, bool, int], Any] = {}
         self.avatar_cache: AvatarCache | None = None
         self._cached_graph_base: dict[str, Any] | None = None
         self._rendered_canvas_scale: float = 0.0
@@ -1350,6 +1458,10 @@ class GenealogyApp(ctk.CTk):
             "export_pdf_white": _make_ui_icon("export_pdf", size=16, on_accent=True),
             "crop_white": _make_ui_icon("crop", size=16, on_accent=True),
             "trash_white": _make_ui_icon("trash", size=16, on_accent=True),
+        }
+        self._union_legend_icons = {
+            kind: _make_union_legend_icon(kind, size=18)
+            for kind in UNION_PICTOGRAM_ORDER
         }
         self._button_tooltip_win: ctk.CTkToplevel | None = None
         self._button_tooltip_job: str | None = None
@@ -1612,6 +1724,7 @@ class GenealogyApp(ctk.CTk):
         self.graph_positions.clear()
         self.graph_avatar_photos.clear()
         self._avatar_photo_cache.clear()
+        self._union_photo_cache.clear()
         self._cancel_zoom_redraw()
         self._cached_graph_base = None
         self._rendered_canvas_scale = 0.0
@@ -2327,17 +2440,32 @@ class GenealogyApp(ctk.CTk):
         )
         self.graph_hint.grid(row=1, column=0, padx=10, pady=(0, 6), sticky="w")
 
+        legend = ctk.CTkFrame(tab, fg_color="transparent")
+        legend.grid(row=1, column=0, padx=12, pady=(0, 6), sticky="ew")
+        legend.grid_columnconfigure(0, weight=1)
+        union_legend_row = ctk.CTkFrame(legend, fg_color="transparent")
+        union_legend_row.grid(row=0, column=0, sticky="w")
+        union_names = _union_type_names()
+        for idx, kind in enumerate(UNION_PICTOGRAM_ORDER):
+            ctk.CTkLabel(
+                union_legend_row,
+                text=f" {union_names[kind]}",
+                image=self._union_legend_icons[kind],
+                compound="left",
+                text_color="gray",
+                font=ctk.CTkFont(size=12),
+            ).pack(side="left", padx=(0 if idx == 0 else 10, 0))
         ctk.CTkLabel(
-            tab,
+            legend,
             text=t(
-                "Unions: MAR marriage · PAR partnership · UNM unmarried · BIO biological · ? unspecified\n"
                 "Dotted: siblings/unspecified · Colors: male blue · female pink · other gray"
             ),
             text_color="gray",
+            font=ctk.CTkFont(size=12),
             justify="left",
             anchor="w",
             wraplength=680,
-        ).grid(row=1, column=0, padx=12, pady=(0, 6), sticky="ew")
+        ).grid(row=1, column=0, pady=(2, 0), sticky="ew")
 
         surface = ctk.CTkFrame(tab, corner_radius=8)
         surface.grid(row=2, column=0, padx=8, pady=(0, 8), sticky="nsew")
@@ -2996,6 +3124,25 @@ class GenealogyApp(ctk.CTk):
         self._avatar_photo_cache[key] = photo
         return photo
 
+    def _get_union_pictogram_photo(
+        self, union_type: str, *, dark: bool, size: int
+    ) -> Any:
+        from PIL import ImageTk
+
+        norm_type = union_type if union_type in UNION_PICTOGRAM_ORDER else "unknown"
+        px = max(12, int(round(size)))
+        key = (norm_type, dark, px)
+        cached = self._union_photo_cache.get(key)
+        if cached is not None:
+            return cached
+        if len(self._union_photo_cache) > 250:
+            self._union_photo_cache.clear()
+        photo = ImageTk.PhotoImage(
+            _render_union_pictogram_image(norm_type, px, dark=dark)
+        )
+        self._union_photo_cache[key] = photo
+        return photo
+
     def _draw_graph(
         self,
         preserve_view: bool = False,
@@ -3277,13 +3424,6 @@ class GenealogyApp(ctk.CTk):
         self.graph_branch_controls = data.get("branch_controls", {})
         self.graph_positions.clear()
         self.graph_positions.update(positions)
-        union_labels = {
-            "marriage": t("MAR"),
-            "partnership": t("PAR"),
-            "unmarried": t("UNM"),
-            "biological": t("BIO"),
-            "unknown": "?",
-        }
         link_width = _graph_line_width(scale)
         bridge_r = _bridge_radius(scale)
         bridge_arches: list[tuple[tuple[float, ...], str]] = []
@@ -3324,28 +3464,26 @@ class GenealogyApp(ctk.CTk):
                     )
 
             hub_x, hub_y = route.hub
-            hub_radius = route.hub_radius
-            hub_half_w = max(
-                hub_radius,
-                min(hub_radius * 1.25, font_sizes["hub"] * 1.45),
-            )
-            hub_half_h = max(hub_radius, font_sizes["hub"] * 0.9)
+            hub_half = _union_hub_half_size(route.hub_radius, scale)
             canvas.create_rectangle(
-                hub_x - hub_half_w,
-                hub_y - hub_half_h,
-                hub_x + hub_half_w,
-                hub_y + hub_half_h,
+                hub_x - hub_half,
+                hub_y - hub_half,
+                hub_x + hub_half,
+                hub_y + hub_half,
                 fill=canvas.cget("background"),
                 outline=union_color,
                 width=link_width,
                 tags=tags,
             )
-            canvas.create_text(
+            icon_px = max(14, round(hub_half * 1.65))
+            icon_photo = self._get_union_pictogram_photo(
+                union_type, dark=dark, size=icon_px
+            )
+            self.graph_avatar_photos.append(icon_photo)
+            canvas.create_image(
                 hub_x,
                 hub_y,
-                text=union_labels.get(union_type, "?"),
-                fill=muted_color,
-                font=self._canvas_font(font_sizes["hub"]),
+                image=icon_photo,
                 tags=tags,
             )
 
@@ -3430,8 +3568,8 @@ class GenealogyApp(ctk.CTk):
                     )
                     if date
                 )
-                card_text = "\n".join(
-                    part for part in (name, maiden_name_line(person), dates) if part
+                primary_text = "\n".join(
+                    part for part in (name, maiden_name_line(person)) if part
                 )
                 diameter = max(12, 44 * scale)
                 avatar_x = left + 14 * scale + diameter / 2
@@ -3475,17 +3613,51 @@ class GenealogyApp(ctk.CTk):
                         tags=("graph-item", person_tag),
                     )
                 text_x = avatar_box[2] + 8 * scale
-                canvas.create_text(
-                    text_x,
-                    center_y,
-                    anchor="w",
-                    text=card_text,
-                    width=max(30, right - text_x - 6 * scale),
-                    fill=text_color,
-                    justify="left",
-                    font=self._canvas_font(font_sizes["card"]),
-                    tags=("graph-item", person_tag),
-                )
+                text_width = max(30, right - text_x - 6 * scale)
+                dates_color = "#c5cdd5" if dark else "#525b64"
+                if dates:
+                    primary_id = canvas.create_text(
+                        text_x,
+                        center_y,
+                        anchor="nw",
+                        text=primary_text,
+                        width=text_width,
+                        fill=text_color,
+                        justify="left",
+                        font=self._canvas_font(font_sizes["card"]),
+                        tags=("graph-item", person_tag),
+                    )
+                    dates_id = canvas.create_text(
+                        text_x,
+                        center_y,
+                        anchor="nw",
+                        text=dates,
+                        width=text_width,
+                        fill=dates_color,
+                        justify="left",
+                        font=self._canvas_font(font_sizes["card_dates"]),
+                        tags=("graph-item", person_tag),
+                    )
+                    b1 = canvas.bbox(primary_id)
+                    b2 = canvas.bbox(dates_id)
+                    h1 = (b1[3] - b1[1]) if b1 else font_sizes["card"]
+                    h2 = (b2[3] - b2[1]) if b2 else font_sizes["card_dates"]
+                    gap = max(1.5, 2.5 * scale)
+                    start_y = center_y - (h1 + gap + h2) / 2.0
+                    canvas.coords(primary_id, text_x, start_y)
+                    canvas.coords(dates_id, text_x, start_y + h1 + gap)
+                else:
+                    canvas.create_text(
+                        text_x,
+                        center_y,
+                        anchor="w",
+                        text=primary_text,
+                        width=text_width,
+                        fill=text_color,
+                        justify="left",
+                        font=self._canvas_font(font_sizes["card"]),
+                        tags=("graph-item", person_tag),
+                    )
 
         btn_radius = max(7.0, 10.5 * scale)
         btn_fill = "#292d32" if dark else "#fffefa"
