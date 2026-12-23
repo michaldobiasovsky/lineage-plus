@@ -2676,8 +2676,11 @@ class GenealogyApp(ctk.CTk):
         self.graph_canvas.bind("<MouseWheel>", self._graph_mousewheel)
         self.graph_canvas.bind("<Button-4>", self._graph_mousewheel_linux)
         self.graph_canvas.bind("<Button-5>", self._graph_mousewheel_linux)
-        self.graph_canvas.bind("<Button-6>", self._graph_mousewheel_linux)
-        self.graph_canvas.bind("<Button-7>", self._graph_mousewheel_linux)
+        for horiz_seq in ("<Button-6>", "<Button-7>"):
+            try:
+                self.graph_canvas.bind(horiz_seq, self._graph_mousewheel_linux)
+            except tk.TclError:
+                pass
         self.graph_canvas.bind("<ButtonPress-1>", self._start_graph_drag)
         self.graph_canvas.bind("<B1-Motion>", self._drag_graph)
         self.graph_canvas.bind("<ButtonRelease-1>", self._finish_graph_drag)

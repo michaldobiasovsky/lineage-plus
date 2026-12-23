@@ -838,6 +838,43 @@ class UiScalingTests(unittest.TestCase):
             legend_icon = _make_union_legend_icon(kind, size=18)
             self.assertEqual(legend_icon.cget("size"), (18, 18))
 
+    def test_optional_tk9_bindings_are_guarded_for_windows_tk86(self):
+        import ast
+
+        main_source = (Path(__file__).resolve().parent.parent / "main.py").read_text(
+            encoding="utf-8"
+        )
+        tree = ast.parse(main_source)
+        guarded_events = {"<Button-6>", "<Button-7>", "<TouchpadScroll>"}
+
+        def visit(node: ast.AST, in_try: bool = False) -> None:
+            if isinstance(node, ast.Try):
+                handles_tcl = any(
+                    h.type is None
+                    or (isinstance(h.type, ast.Attribute) and h.type.attr == "TclError")
+                    or (isinstance(h.type, ast.Name) and h.type.id in ("Exception", "TclError"))
+                    for h in node.handlers
+                )
+                for stmt in node.body:
+                    visit(stmt, in_try=in_try or handles_tcl)
+                for handler in node.handlers:
+                    visit(handler, in_try=in_try)
+                for stmt in node.orelse + node.finalbody:
+                    visit(stmt, in_try=in_try)
+                return
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+                if node.func.attr in ("bind", "bind_all") and node.args:
+                    arg0 = node.args[0]
+                    if isinstance(arg0, ast.Constant) and arg0.value in guarded_events:
+                        self.assertTrue(
+                            in_try,
+                            f"Unguarded Tk 9/X11 binding {arg0.value!r} at line {node.lineno}",
+                        )
+            for child in ast.iter_child_nodes(node):
+                visit(child, in_try=in_try)
+
+        visit(tree)
+
 
 if __name__ == "__main__":
     unittest.main()
