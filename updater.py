@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 from collections.abc import Callable
 from dataclasses import dataclass
 import hashlib
@@ -398,9 +399,19 @@ def install_fedora_rpm_update(
     spawner(cmd, start_new_session=True, close_fds=True)
 
 
-def _cmd_quote(value: str) -> str:
-    safe = value.replace("\r", "").replace("\n", "").replace('"', "").replace("%", "%%")
-    return f'"{safe}"'
+def _ps_quote(value: str) -> str:
+    safe = value.replace("\r", "").replace("\n", "").replace("'", "''")
+    return f"'{safe}'"
+
+
+def _windows_powershell_executable() -> str:
+    sysroot = os.environ.get("SystemRoot") or r"C:\Windows"
+    candidate = (
+        Path(sysroot) / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe"
+    )
+    if candidate.is_file():
+        return str(candidate)
+    return "powershell.exe"
 
 
 def build_windows_update_script(
@@ -409,41 +420,96 @@ def build_windows_update_script(
     staged_exe: Path,
     target_exe: Path,
     reopen_file: Path | None = None,
+    parent_pid: int | None = None,
+    error_log: Path | None = None,
 ) -> str:
-    """Build a UTF-8 Windows batch script that swaps the running exe and relaunches."""
-    staged = _cmd_quote(str(staged_exe))
-    target = _cmd_quote(str(target_exe))
-    launch_line = (
-        f"start \"\" {target} {_cmd_quote(str(reopen_file))}"
-        if reopen_file is not None
-        else f"start \"\" {target}"
-    )
-    ping_cmd = '"%SystemRoot%\\System32\\ping.exe" -n 2 127.0.0.1 >nul 2>&1'
+    """Build a Unicode PowerShell script that swaps the running exe and relaunches.
+
+    Uses rename-aside (``target -> target.<pid>.old``, ``staged -> target``)
+    with rollback on failure so replacement succeeds on Windows NTFS even while
+    a PyInstaller bootloader or antivirus scanner briefly holds the old binary,
+    and avoids ``cmd.exe`` / ``chcp 65001`` codepage failures on Czech paths.
+    """
+    app_pid = int(pid)
+    ppid = int(parent_pid) if parent_pid is not None else 0
+    backup_exe = target_exe.with_name(f"{target_exe.name}.{app_pid}.old")
+    staged_lit = _ps_quote(str(staged_exe))
+    target_lit = _ps_quote(str(target_exe))
+    backup_lit = _ps_quote(str(backup_exe))
+    reopen_lit = _ps_quote(str(reopen_file)) if reopen_file is not None else "''"
+    log_lit = _ps_quote(str(error_log)) if error_log is not None else "''"
+
     lines = [
-        "@echo off",
-        "chcp 65001 >nul",
-        "setlocal",
-        f"rem Replace running executable after PID {int(pid)} exits",
-        'set "PYINSTALLER_RESET_ENVIRONMENT=1"',
-        'set "_MEIPASS="',
-        'set "_MEIPASS2="',
-        'set "TCL_LIBRARY="',
-        'set "TK_LIBRARY="',
-        ping_cmd,
-        "set /a MOVE_TRIES=0",
-        ":try_move",
-        f"move /Y {staged} {target} >nul 2>&1",
-        "if not errorlevel 1 goto relaunch",
-        "set /a MOVE_TRIES+=1",
-        "if %MOVE_TRIES% GEQ 60 goto cleanup",
-        ping_cmd,
-        "goto try_move",
-        ":relaunch",
-        launch_line,
-        ":cleanup",
-        'del /F /Q "%~f0" >nul 2>&1',
+        "$ErrorActionPreference = 'Stop'",
+        f"$appPid = {app_pid}",
+        f"$parentPid = {ppid}",
+        f"$staged = {staged_lit}",
+        f"$target = {target_lit}",
+        f"$backup = {backup_lit}",
+        f"$reopen = {reopen_lit}",
+        f"$errorLog = {log_lit}",
+        "Wait-Process -Id $appPid -Timeout 30 -ErrorAction SilentlyContinue",
+        "if ($parentPid -gt 0 -and $parentPid -ne $appPid) {",
+        "    $parentProc = Get-Process -Id $parentPid -ErrorAction SilentlyContinue",
+        "    $targetBase = [System.IO.Path]::GetFileNameWithoutExtension($target)",
+        "    if ($parentProc -and $parentProc.ProcessName -eq $targetBase) {",
+        "        Wait-Process -Id $parentPid -Timeout 30 -ErrorAction SilentlyContinue",
+        "    }",
+        "}",
+        "Start-Sleep -Milliseconds 300",
+        "$swapped = $false",
+        "$lastError = ''",
+        "for ($i = 0; $i -lt 60; $i++) {",
+        "    try {",
+        "        if (-not (Test-Path -LiteralPath $staged)) {",
+        "            throw \"Staged update file missing: $staged\"",
+        "        }",
+        "        if (Test-Path -LiteralPath $backup) {",
+        "            Remove-Item -LiteralPath $backup -Force -ErrorAction SilentlyContinue",
+        "        }",
+        "        $movedOld = $false",
+        "        if (Test-Path -LiteralPath $target) {",
+        "            [System.IO.File]::Move($target, $backup)",
+        "            $movedOld = $true",
+        "        }",
+        "        try {",
+        "            [System.IO.File]::Move($staged, $target)",
+        "        } catch {",
+        "            if ($movedOld -and (Test-Path -LiteralPath $backup) -and -not (Test-Path -LiteralPath $target)) {",
+        "                try { [System.IO.File]::Move($backup, $target) } catch {}",
+        "            }",
+        "            throw",
+        "        }",
+        "        if (Test-Path -LiteralPath $backup) {",
+        "            Remove-Item -LiteralPath $backup -Force -ErrorAction SilentlyContinue",
+        "        }",
+        "        $swapped = $true",
+        "        break",
+        "    } catch {",
+        "        $lastError = $_.Exception.Message",
+        "        Start-Sleep -Milliseconds 500",
+        "    }",
+        "}",
+        "if (-not $swapped) {",
+        "    if ($errorLog) {",
+        "        try { [System.IO.File]::WriteAllText($errorLog, $lastError, [System.Text.Encoding]::UTF8) } catch {}",
+        "    }",
+        "    exit 1",
+        "}",
+        "foreach ($name in @('_MEIPASS', '_MEIPASS2', 'TCL_LIBRARY', 'TK_LIBRARY', 'PYTHONHOME', 'PYTHONPATH')) {",
+        "    [Environment]::SetEnvironmentVariable($name, $null, 'Process')",
+        "}",
+        "[Environment]::SetEnvironmentVariable('PYINSTALLER_RESET_ENVIRONMENT', '1', 'Process')",
+        "$psi = New-Object System.Diagnostics.ProcessStartInfo",
+        "$psi.FileName = $target",
+        "$psi.WorkingDirectory = [System.IO.Path]::GetDirectoryName($target)",
+        "$psi.UseShellExecute = $false",
+        "if ($reopen) {",
+        "    $psi.Arguments = '\"' + $reopen.Replace('\"', '\\\"') + '\"'",
+        "}",
+        "[System.Diagnostics.Process]::Start($psi) | Out-Null",
     ]
-    return "\r\n".join(lines) + "\r\n"
+    return "\n".join(lines) + "\n"
 
 
 def launch_windows_self_update(
@@ -452,22 +518,27 @@ def launch_windows_self_update(
     target_exe: Path | None = None,
     reopen_file: Path | None = None,
     pid: int | None = None,
+    parent_pid: int | None = None,
     script_dir: Path | None = None,
     spawner: Callable[..., Any] = subprocess.Popen,
 ) -> Path:
-    """Spawn a hidden helper script that replaces ``target_exe`` after this process exits."""
+    """Spawn a hidden PowerShell helper that replaces ``target_exe`` after exit."""
     current_exe = (target_exe or Path(sys.executable)).resolve()
     current_pid = os.getpid() if pid is None else pid
+    current_ppid = os.getppid() if parent_pid is None else parent_pid
     directory = script_dir or Path(tempfile.gettempdir())
     directory.mkdir(parents=True, exist_ok=True)
-    script_path = directory / f"lineage_update_{current_pid}.cmd"
+    error_log_path = directory / f"lineage_update_{current_pid}.log"
+
     script_text = build_windows_update_script(
         pid=current_pid,
         staged_exe=staged_exe.resolve(),
         target_exe=current_exe,
         reopen_file=reopen_file.resolve() if reopen_file is not None else None,
+        parent_pid=current_ppid,
+        error_log=error_log_path,
     )
-    script_path.write_text(script_text, encoding="utf-8")
+    encoded_cmd = base64.b64encode(script_text.encode("utf-16-le")).decode("ascii")
 
     env = dict(os.environ)
     for var in (
@@ -482,13 +553,22 @@ def launch_windows_self_update(
     env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
 
     # Never combine CREATE_NO_WINDOW with DETACHED_PROCESS: on Windows
-    # DETACHED_PROCESS overrides CREATE_NO_WINDOW and makes child console tools
-    # allocate a visible terminal window and hang waiting on stdin.
+    # DETACHED_PROCESS overrides CREATE_NO_WINDOW and allocates a visible console.
     creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) | getattr(
         subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200
     )
     spawner(
-        ["cmd.exe", "/c", str(script_path)],
+        [
+            _windows_powershell_executable(),
+            "-NoProfile",
+            "-NonInteractive",
+            "-WindowStyle",
+            "Hidden",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-EncodedCommand",
+            encoded_cmd,
+        ],
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
@@ -496,17 +576,22 @@ def launch_windows_self_update(
         creationflags=creationflags,
         env=env,
     )
-    return script_path
+    return error_log_path
 
 
 def cleanup_stale_update_files(executable: Path | None = None) -> None:
-    """Remove leftover staged update binaries next to the frozen executable."""
+    """Remove leftover staged/backup update binaries next to the frozen executable."""
     if executable is None and not can_self_update():
         return
     target = (executable or Path(sys.executable)).resolve()
-    staged = target.with_name(target.name + ".new")
+    candidates = [target.with_name(target.name + ".new")]
     try:
-        if staged.is_file():
-            staged.unlink()
+        candidates.extend(target.parent.glob(f"{target.name}*.old"))
     except OSError:
         pass
+    for stale in candidates:
+        try:
+            if stale.is_file():
+                stale.unlink()
+        except OSError:
+            pass

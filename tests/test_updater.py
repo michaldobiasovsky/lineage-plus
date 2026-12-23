@@ -177,6 +177,7 @@ class UpdaterReleaseAndDownloadTests(unittest.TestCase):
                 )
 
     def test_windows_update_script_handles_czech_names_and_ampersand(self):
+        import base64
         import subprocess
         from unittest import mock
 
@@ -184,22 +185,28 @@ class UpdaterReleaseAndDownloadTests(unittest.TestCase):
             root = Path(directory)
             exe = root / "RodokmenPlus.exe"
             staged = root / "RodokmenPlus.exe.new"
-            doc = root / "Rodokmen rodu Dobiášovský & Březina.rodokmen"
+            backup = root / "RodokmenPlus.exe.4242.old"
+            doc = root / "Rodokmen rodu Dobiášovský & Březina 'test'.rodokmen"
             staged.write_bytes(b"MZ")
+            backup.write_bytes(b"MZ")
 
             script = build_windows_update_script(
                 pid=4242,
+                parent_pid=4200,
                 staged_exe=staged,
                 target_exe=exe,
                 reopen_file=doc,
             )
-            self.assertIn("chcp 65001", script)
-            self.assertIn("PID 4242", script)
+            self.assertIn("$appPid = 4242", script)
+            self.assertIn("$parentPid = 4200", script)
+            self.assertNotIn("chcp 65001", script)
             self.assertNotIn("find /I", script)
             self.assertNotIn("tasklist", script)
-            self.assertIn('set "PYINSTALLER_RESET_ENVIRONMENT=1"', script)
-            self.assertIn(f'move /Y "{staged}" "{exe}"', script)
-            self.assertIn(f'start "" "{exe}" "{doc}"', script)
+            self.assertIn("PYINSTALLER_RESET_ENVIRONMENT", script)
+            self.assertIn("[System.IO.File]::Move($target, $backup)", script)
+            self.assertIn("[System.IO.File]::Move($staged, $target)", script)
+            # Single quotes in filenames are safely doubled in PowerShell literals.
+            self.assertIn("Dobiášovský & Březina ''test''.rodokmen", script)
 
             spawned: list[tuple[list[str], dict]] = []
             with mock.patch.dict(
@@ -207,17 +214,27 @@ class UpdaterReleaseAndDownloadTests(unittest.TestCase):
                 {"_MEIPASS": "C:\\Temp\\_MEI123", "TCL_LIBRARY": "C:\\Temp\\_MEI123\\tcl"},
                 clear=False,
             ):
-                script_path = launch_windows_self_update(
+                log_path = launch_windows_self_update(
                     staged,
                     target_exe=exe,
                     reopen_file=doc,
                     pid=4242,
+                    parent_pid=4200,
                     script_dir=root,
                     spawner=lambda cmd, **kwargs: spawned.append((cmd, kwargs)),
                 )
-            self.assertTrue(script_path.is_file())
+            self.assertEqual(log_path, root / "lineage_update_4242.log")
             cmd, kwargs = spawned[0]
-            self.assertEqual(cmd, ["cmd.exe", "/c", str(script_path)])
+            self.assertTrue(cmd[0].lower().endswith("powershell.exe"))
+            self.assertIn("-NoProfile", cmd)
+            self.assertIn("-WindowStyle", cmd)
+            self.assertIn("Hidden", cmd)
+            self.assertIn("-EncodedCommand", cmd)
+            encoded = cmd[cmd.index("-EncodedCommand") + 1]
+            decoded = base64.b64decode(encoded).decode("utf-16-le")
+            self.assertIn("$appPid = 4242", decoded)
+            self.assertIn(str(staged.resolve()), decoded)
+            self.assertIn(str(exe.resolve()), decoded)
             self.assertEqual(kwargs["stdin"], subprocess.DEVNULL)
             self.assertEqual(kwargs["stdout"], subprocess.DEVNULL)
             self.assertEqual(kwargs["stderr"], subprocess.DEVNULL)
@@ -230,6 +247,7 @@ class UpdaterReleaseAndDownloadTests(unittest.TestCase):
 
             cleanup_stale_update_files(exe)
             self.assertFalse(staged.exists())
+            self.assertFalse(backup.exists())
 
     def test_update_preferences_persist_without_clobbering_recent_files(self):
         with tempfile.TemporaryDirectory() as directory:

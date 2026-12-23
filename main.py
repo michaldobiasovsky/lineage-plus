@@ -8762,16 +8762,25 @@ class GenealogyApp(ctk.CTk):
     def _close(self) -> None:
         self._flush_person_autosave()
         self._cancel_person_autosave()
+        self._cancel_zoom_redraw()
         if self._update_check_job is not None:
             self.after_cancel(self._update_check_job)
             self._update_check_job = None
         if self.search_filter_job is not None:
             self.after_cancel(self.search_filter_job)
             self.search_filter_job = None
+        if self._busy_show_job is not None:
+            self.after_cancel(self._busy_show_job)
+            self._busy_show_job = None
         self._hide_graph_tooltip()
+        self._hide_button_tooltip()
         if self.store is not None:
             self.store.close()
         self.destroy()
+        try:
+            self.quit()
+        except tk.TclError:
+            pass
 
 
 if __name__ == "__main__":
