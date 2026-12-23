@@ -26,7 +26,12 @@ from genealogy import (
     select_visible_graph_people,
 )
 from graph_cards import maiden_name_line, person_initials
-from graph_routing import CARD_WIDTH, graph_routing_dimensions, route_family_connectors
+from graph_routing import (
+    CARD_WIDTH,
+    graph_routing_dimensions,
+    route_content_extent,
+    route_family_connectors,
+)
 from i18n import app_title, t, tn
 
 
@@ -347,8 +352,30 @@ def export_graph_pdf(
     base_column_step, base_card_height, base_row_step = graph_routing_dimensions(
         layout, families or []
     )
-    graph_width = 96 + generation_span * base_column_step + CARD_WIDTH
-    graph_height = 96 + max_rows * base_row_step
+    positions: dict[str, tuple[float, float]] = {}
+    generations: dict[int, list[str]] = {}
+    for person_id, (generation, row) in layout.items():
+        generations.setdefault(generation, []).append(person_id)
+        positions[person_id] = (
+            48 + (max_generation - generation) * base_column_step + CARD_WIDTH / 2,
+            48 + row * base_row_step + base_card_height / 2,
+        )
+    routes = route_family_connectors(
+        layout,
+        families or [],
+        positions,
+        card_width=CARD_WIDTH,
+        card_height=base_card_height,
+        column_step=base_column_step,
+        grid_step=8,
+        clearance=10,
+    )
+    graph_width, graph_height = route_content_extent(
+        routes,
+        96 + generation_span * base_column_step + CARD_WIDTH,
+        96 + max_rows * base_row_step,
+        margin=48.0,
+    )
     page_size = (
         portrait(A0) if graph_width <= graph_height else landscape(A0)
     )
@@ -445,25 +472,6 @@ def export_graph_pdf(
         def page_y(y: float) -> float:
             return page_height - offset_y - y * scale
 
-        positions: dict[str, tuple[float, float]] = {}
-        generations: dict[int, list[str]] = {}
-        for person_id, (generation, row) in layout.items():
-            generations.setdefault(generation, []).append(person_id)
-            positions[person_id] = (
-                48 + (max_generation - generation) * base_column_step + CARD_WIDTH / 2,
-                48 + row * base_row_step + base_card_height / 2,
-            )
-
-        routes = route_family_connectors(
-            layout,
-            families or [],
-            positions,
-            card_width=CARD_WIDTH,
-            card_height=base_card_height,
-            column_step=base_column_step,
-            grid_step=8,
-            clearance=10,
-        )
         pdf.saveState()
         pdf.setLineCap(1)
         for route in routes:

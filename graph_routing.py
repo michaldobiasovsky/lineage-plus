@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from collections.abc import Sequence
 from dataclasses import dataclass
 from heapq import heappop, heappush
 from math import ceil, floor
@@ -52,6 +53,34 @@ class FamilyRoute:
     hub: Point
     hub_radius: float
     spokes: tuple[FamilySpoke, ...]
+
+
+def route_content_extent(
+    routes: Sequence[FamilyRoute],
+    base_width: float,
+    base_height: float,
+    *,
+    margin: float = 48.0,
+) -> tuple[float, float]:
+    """Expand ``(base_width, base_height)`` so hubs/spokes outside the card grid are never clipped."""
+    max_x = float(base_width) - margin
+    max_y = float(base_height) - margin
+    for route in routes:
+        hub_half = max(route.hub_radius * 1.35, 17.5)
+        hx, hy = route.hub
+        if hx + hub_half > max_x:
+            max_x = hx + hub_half
+        if hy + hub_half > max_y:
+            max_y = hy + hub_half
+        for spoke in route.spokes:
+            for px, py in spoke.points:
+                if px > max_x:
+                    max_x = px
+                if py > max_y:
+                    max_y = py
+    return max(float(base_width), max_x + margin), max(
+        float(base_height), max_y + margin
+    )
 
 
 def _cluster_and_assign_lanes(

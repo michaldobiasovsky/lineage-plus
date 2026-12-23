@@ -525,6 +525,14 @@ def select_visible_graph_people(
         visible_parents = parents_of.get(child_id, set()) & visible
         return any(parent_id in c_desc for parent_id in visible_parents)
 
+    def blocked_by_sibling_collapse(candidate_id: str) -> bool:
+        if candidate_id in core_ancestors or candidate_id in core_descendants:
+            return False
+        return any(
+            sib_id in c_sib and sib_id in visible
+            for sib_id in siblings_of.get(candidate_id, ())
+        )
+
     # 3. Direct siblings when show_siblings is enabled (without pulling in their partners/children).
     if show_siblings and not show_side_branches:
         for person_id in list(visible):
@@ -535,6 +543,7 @@ def select_visible_graph_people(
                     sibling_id not in visible
                     and within_depth(sibling_id)
                     and not blocked_by_parent_collapse(sibling_id)
+                    and not blocked_by_sibling_collapse(sibling_id)
                 ):
                     visible.add(sibling_id)
 
@@ -557,7 +566,9 @@ def select_visible_graph_people(
             current in e_sib or (show_side_branches and within_depth(current))
         ):
             for sibling_id in siblings_of.get(current, ()):
-                if sibling_id in visible or blocked_by_parent_collapse(sibling_id):
+                if sibling_id in visible or blocked_by_sibling_collapse(sibling_id):
+                    continue
+                if current not in e_sib and blocked_by_parent_collapse(sibling_id):
                     continue
                 if current in e_sib or within_depth(sibling_id):
                     visible.add(sibling_id)
@@ -567,7 +578,9 @@ def select_visible_graph_people(
             current in e_desc or (show_side_branches and within_depth(current))
         ):
             for child_id in children_of.get(current, ()):
-                if blocked_by_parent_collapse(child_id):
+                if blocked_by_parent_collapse(child_id) or blocked_by_sibling_collapse(
+                    child_id
+                ):
                     continue
                 if child_id not in visible and (
                     current in e_desc or within_depth(child_id)
@@ -596,21 +609,31 @@ def compute_branch_controls(
     families: list[dict[str, Any]],
     root_id: str | None,
     visible_ids: set[str],
+    *,
+    expanded_siblings: set[str] | None = None,
 ) -> dict[str, dict[str, tuple[str, int]]]:
     """Return per-card +/- branch toggle controls: {person_id: {direction: (action, count)}}.
 
     Directions:
     - ``"ancestors"`` (left edge): expand/collapse parents and older ancestors.
     - ``"descendants"`` (right edge): expand/collapse off-spine children/descendants.
-    - ``"siblings"`` (bottom edge): expand/collapse parentless or detached siblings.
+    - ``"siblings"`` (bottom edge): expand/collapse off-spine siblings (even when parents are visible).
     """
-    everyone, parents_of, children_of, _partners_of, siblings_of = (
+    everyone, parents_of, children_of, partners_of, siblings_of = (
         _build_graph_relations(people, families)
     )
     if root_id not in everyone:
         return {}
 
     spine_ancestors = _reach_nodes(root_id, parents_of)
+    spine_descendants = _reach_nodes(root_id, children_of)
+    spine = spine_ancestors | spine_descendants
+    e_sib = expanded_siblings or set()
+    sibling_collapse_anchors = (
+        spine
+        | {partner_id for node in spine for partner_id in partners_of.get(node, ())}
+        | e_sib
+    )
     controls: dict[str, dict[str, tuple[str, int]]] = {}
 
     for person_id in visible_ids:
@@ -648,19 +671,26 @@ def compute_branch_controls(
                 visible_count = len((all_desc - spine_ancestors) & visible_ids)
                 card_controls["descendants"] = ("collapse", max(1, visible_count))
 
-        # Bottom control: siblings without a visible parent managing them.
-        visible_parents = parents_of.get(person_id, set()) & visible_ids
-        if not visible_parents:
-            off_spine_siblings = siblings_of.get(person_id, set()) - spine_ancestors
-            if off_spine_siblings:
-                hidden_siblings = off_spine_siblings - visible_ids
-                if hidden_siblings:
-                    card_controls["siblings"] = ("expand", len(hidden_siblings))
-                elif person_id in spine_ancestors:
-                    card_controls["siblings"] = (
-                        "collapse",
-                        len(off_spine_siblings & visible_ids),
-                    )
+        # Bottom control: siblings (always available, even when parents are visible).
+        off_spine_siblings = siblings_of.get(person_id, set()) - spine
+        if off_spine_siblings:
+            hidden_siblings = off_spine_siblings - visible_ids
+            if hidden_siblings:
+                card_controls["siblings"] = ("expand", len(hidden_siblings))
+            else:
+                has_spine_sibling = bool(
+                    (siblings_of.get(person_id, set()) & spine) - {person_id}
+                )
+                can_collapse = person_id in sibling_collapse_anchors and (
+                    person_id in spine or person_id in e_sib or not has_spine_sibling
+                )
+                if can_collapse:
+                    visible_siblings = off_spine_siblings & visible_ids
+                    if visible_siblings:
+                        card_controls["siblings"] = (
+                            "collapse",
+                            len(visible_siblings),
+                        )
 
         if card_controls:
             controls[person_id] = card_controls

@@ -875,6 +875,41 @@ class UiScalingTests(unittest.TestCase):
 
         visit(tree)
 
+    def test_compute_graph_expands_width_to_include_root_partner_union_hub(self):
+        people = [
+            {"id": "father", "firstName": "Petr", "lastName": "D", "gender": "male"},
+            {"id": "mother", "firstName": "Sylva", "lastName": "D", "gender": "female"},
+            {"id": "root", "firstName": "Michal", "lastName": "D", "gender": "male"},
+            {"id": "partner", "firstName": "Novy", "lastName": "Partner", "gender": "female"},
+        ]
+        families = [
+            {
+                "id": "f_parents",
+                "partner1Id": "father",
+                "partner2Id": "mother",
+                "unionType": "marriage",
+                "children": [{"childId": "root"}],
+            },
+            {
+                "id": "f_root_partner",
+                "partner1Id": "root",
+                "partner2Id": "partner",
+                "unionType": "partnership",
+                "children": [],
+            },
+        ]
+        data = GenealogyApp._compute_graph(
+            people, families, "root", None, False, 1.0, False
+        )
+        partner_route = next(
+            r for r in data["routes"] if r.family_id == "f_root_partner"
+        )
+        hub_half = max(partner_route.hub_radius * 1.35, 17.5)
+        self.assertGreaterEqual(
+            data["width"],
+            partner_route.hub[0] + hub_half + data["margin"] - 0.1,
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

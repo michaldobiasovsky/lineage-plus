@@ -67,6 +67,7 @@ from graph_routing import (
     FamilyRoute,
     FamilySpoke,
     graph_routing_dimensions,
+    route_content_extent,
     route_family_connectors,
 )
 from graph_cards import AvatarCache, maiden_name_line, person_initials
@@ -3427,7 +3428,11 @@ class GenealogyApp(ctk.CTk):
             else all_people
         )
         branch_controls = compute_branch_controls(
-            control_people, all_families, root_id, visible_ids
+            control_people,
+            all_families,
+            root_id,
+            visible_ids,
+            expanded_siblings=expanded_siblings,
         )
         people = [person for person in people if person["id"] in visible_ids]
         families = [
@@ -3480,6 +3485,21 @@ class GenealogyApp(ctk.CTk):
             )
             for person_id, (generation, row) in layout.items()
         }
+        routes = route_family_connectors(
+            layout,
+            families,
+            positions,
+            card_width=card_width,
+            card_height=card_height,
+            column_step=column_step,
+            grid_step=8.0,
+            clearance=10.0,
+        )
+        base_width = margin * 2 + generation_span * column_step + card_width
+        base_height = margin * 2 + max_rows * row_step
+        content_width, content_height = route_content_extent(
+            routes, base_width, base_height, margin=margin
+        )
         data.update(
             scale=1.0,
             margin=margin,
@@ -3487,23 +3507,11 @@ class GenealogyApp(ctk.CTk):
             card_height=card_height,
             column_step=column_step,
             row_step=row_step,
-            width=margin * 2 + generation_span * column_step + card_width,
-            height=margin * 2 + max_rows * row_step,
-            graph_base_size=(
-                96 + generation_span * base_column_step + CARD_WIDTH,
-                96 + max_rows * base_row_step,
-            ),
+            width=content_width,
+            height=content_height,
+            graph_base_size=(content_width, content_height),
             positions=positions,
-            routes=route_family_connectors(
-                layout,
-                families,
-                positions,
-                card_width=card_width,
-                card_height=card_height,
-                column_step=column_step,
-                grid_step=8.0,
-                clearance=10.0,
-            ),
+            routes=routes,
         )
         return _scale_graph_data(data, scale) if abs(scale - 1.0) >= 1e-9 else data
 
@@ -4497,6 +4505,11 @@ class GenealogyApp(ctk.CTk):
             else:
                 self.collapsed_descendants.discard(person_id)
                 self.expanded_descendants.add(person_id)
+                if self.store is not None:
+                    for fam in self.store.list_families(person_id):
+                        if person_id in (fam.get("partner1Id"), fam.get("partner2Id")):
+                            for child in fam.get("children", []):
+                                self.collapsed_siblings.discard(child["childId"])
         elif direction == "siblings":
             if action == "collapse":
                 self.collapsed_siblings.add(person_id)
@@ -4504,6 +4517,16 @@ class GenealogyApp(ctk.CTk):
             else:
                 self.collapsed_siblings.discard(person_id)
                 self.expanded_siblings.add(person_id)
+                if self.store is not None:
+                    for fam in self.store.list_families(person_id):
+                        if any(
+                            child["childId"] == person_id
+                            for child in fam.get("children", [])
+                        ):
+                            for parent_key in ("partner1Id", "partner2Id"):
+                                pid = fam.get(parent_key)
+                                if pid:
+                                    self.collapsed_descendants.discard(pid)
 
         # Keep the clicked card anchored at the same screen offset after reflow.
         canvas = self.graph_canvas

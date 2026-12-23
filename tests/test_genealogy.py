@@ -304,6 +304,104 @@ class GraphLayoutTests(unittest.TestCase):
         desc_controls = compute_branch_controls(people, families, "root", collapsed_desc)
         self.assertEqual(desc_controls["root"]["descendants"], ("expand", 2))
 
+    def test_sibling_plus_minus_controls_work_even_when_parents_are_visible(self):
+        people = [
+            {"id": "root"},
+            {"id": "sis"},
+            {"id": "bro"},
+            {"id": "father"},
+            {"id": "mother"},
+            {"id": "wife"},
+            {"id": "inlaw_f"},
+            {"id": "bil"},
+            {"id": "nephew"},
+        ]
+        families = [
+            {
+                "partner1Id": "father",
+                "partner2Id": "mother",
+                "children": [
+                    {"childId": "root"},
+                    {"childId": "sis"},
+                    {"childId": "bro"},
+                ],
+            },
+            {
+                "partner1Id": "root",
+                "partner2Id": "wife",
+                "children": [],
+            },
+            {
+                "partner1Id": "inlaw_f",
+                "partner2Id": None,
+                "children": [{"childId": "wife"}, {"childId": "bil"}],
+            },
+            {
+                "partner1Id": "sis",
+                "partner2Id": None,
+                "children": [{"childId": "nephew"}],
+            },
+        ]
+        layout = build_graph_layout(people, "root", families)
+
+        # Parents are visible, siblings are hidden -> root and wife still get bottom '+' controls.
+        base_vis = select_visible_graph_people(
+            people, families, "root", layout, None, False, False
+        )
+        self.assertEqual(base_vis, {"root", "father", "mother", "wife"})
+        base_controls = compute_branch_controls(people, families, "root", base_vis)
+        self.assertEqual(base_controls["root"]["siblings"], ("expand", 2))
+        self.assertEqual(base_controls["wife"]["siblings"], ("expand", 1))
+
+        # Expanding root's siblings reveals sis & bro (even if father was in collapsed_descendants).
+        exp_root = select_visible_graph_people(
+            people,
+            families,
+            "root",
+            layout,
+            None,
+            False,
+            False,
+            collapsed_descendants={"father"},
+            expanded_siblings={"root"},
+        )
+        self.assertTrue({"sis", "bro"}.issubset(exp_root))
+        exp_controls = compute_branch_controls(
+            people, families, "root", exp_root, expanded_siblings={"root"}
+        )
+        self.assertEqual(exp_controls["root"]["siblings"], ("collapse", 2))
+        # Non-spine siblings don't get redundant collapse buttons when all siblings are visible.
+        self.assertNotIn("siblings", exp_controls.get("sis", {}))
+        self.assertNotIn("siblings", exp_controls.get("bro", {}))
+
+        # Collapsing root's siblings hides sis, bro, and nephew even with show_side_branches=True.
+        col_side = select_visible_graph_people(
+            people,
+            families,
+            "root",
+            layout,
+            None,
+            True,
+            True,
+            collapsed_siblings={"root"},
+        )
+        self.assertNotIn("sis", col_side)
+        self.assertNotIn("bro", col_side)
+        self.assertNotIn("nephew", col_side)
+        col_controls = compute_branch_controls(people, families, "root", col_side)
+        self.assertEqual(col_controls["root"]["siblings"], ("expand", 2))
+
+        # Partner's siblings can also be expanded and collapsed cleanly.
+        exp_wife = select_visible_graph_people(
+            people, families, "root", layout, None, False, False, expanded_siblings={"wife"}
+        )
+        self.assertIn("bil", exp_wife)
+        wife_controls = compute_branch_controls(
+            people, families, "root", exp_wife, expanded_siblings={"wife"}
+        )
+        self.assertEqual(wife_controls["wife"]["siblings"], ("collapse", 1))
+        self.assertNotIn("siblings", wife_controls.get("bil", {}))
+
     def test_select_visible_graph_people_filters_by_hidden_lineages(self):
         people = [
             {"id": "root", "lineage": "alpha"},
