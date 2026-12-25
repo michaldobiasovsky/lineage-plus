@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from datetime import date
 import hashlib
 from pathlib import Path
 import re
@@ -25,14 +26,21 @@ def render_git_manifest(
     version: str,
     tag: str,
     commit: str,
+    release_date: str | None = None,
     repo_url: str = f"https://github.com/{GITHUB_REPO}.git",
 ) -> str:
     """Return the Flatpak manifest pinned to a git tag/commit and stamped version."""
     text = MANIFEST_TEMPLATE.read_text(encoding="utf-8")
+    rel_date = release_date or date.today().isoformat()
     stamp_cmd = (
-        f'      - python3 -c \'import pathlib, re; p = pathlib.Path("version.py"); '
+        f'      - python3 -c \'import pathlib, re; '
+        f'p = pathlib.Path("version.py"); '
         f'p.write_text(re.sub(r"APP_VERSION\\s*=\\s*\\"[^\\"]*\\"", '
-        f'"APP_VERSION = \\"{version}\\"", p.read_text(encoding="utf-8")), encoding="utf-8")\'\n'
+        f'"APP_VERSION = \\"{version}\\"", p.read_text(encoding="utf-8")), encoding="utf-8"); '
+        f'm = pathlib.Path("packaging/flatpak/{FLATPAK_APP_ID}.metainfo.xml"); '
+        f'm.write_text(re.sub(r"<release version=\\"[^\\"]*\\" date=\\"[^\\"]*\\"", '
+        f'"<release version=\\"{version}\\" date=\\"{rel_date}\\"", '
+        f'm.read_text(encoding="utf-8"), count=1), encoding="utf-8")\'\n'
     )
     marker = "      - python3 build_native.py --abi3\n"
     if marker not in text:

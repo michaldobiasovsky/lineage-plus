@@ -164,6 +164,7 @@ class DatabasePathTests(unittest.TestCase):
 
         manifest = (fp_dir / f"{app_id}.yaml").read_text(encoding="utf-8")
         self.assertIn(f"app-id: {app_id}", manifest)
+        self.assertNotIn("--share=network", manifest)
         sha_matches = re.findall(r"sha256:\s*(\S+)", manifest)
         self.assertGreaterEqual(len(sha_matches), 8)
         for digest in sha_matches:
@@ -187,11 +188,13 @@ class DatabasePathTests(unittest.TestCase):
             version="1.2.3",
             tag="v1.2.3",
             commit="0" * 40,
+            release_date="2026-12-25",
         )
         self.assertIn("type: git", rendered)
         self.assertIn("tag: v1.2.3", rendered)
         self.assertIn("commit: " + "0" * 40, rendered)
         self.assertIn('APP_VERSION = \\"1.2.3\\"', rendered)
+        self.assertIn('<release version=\\"1.2.3\\" date=\\"2026-12-25\\"', rendered)
         self.assertNotIn("type: dir", rendered)
 
 

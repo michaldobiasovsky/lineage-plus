@@ -95,6 +95,7 @@ from updater import (
     download_rpm_update,
     download_update,
     install_fedora_rpm_update,
+    is_flatpak,
     launch_windows_self_update,
 )
 from version import APP_VERSION
@@ -1820,11 +1821,12 @@ class GenealogyApp(ctk.CTk):
         else:
             self._show_welcome_screen()
 
-        cleanup_stale_update_files()
-        if load_auto_check_updates():
-            self._update_check_job = self.after(
-                1800, lambda: self._start_update_check(manual=False)
-            )
+        if not is_flatpak():
+            cleanup_stale_update_files()
+            if load_auto_check_updates():
+                self._update_check_job = self.after(
+                    1800, lambda: self._start_update_check(manual=False)
+                )
 
     def _set_scaling(self, new_widget_scaling: float, new_window_scaling: float) -> None:
         if not sys.platform.startswith("win"):
@@ -7385,30 +7387,52 @@ class GenealogyApp(ctk.CTk):
         update_section = ctk.CTkFrame(content)
         update_section.grid(row=section_row, column=0, padx=6, pady=6, sticky="ew")
         update_section.grid_columnconfigure(0, weight=1)
-        ctk.CTkLabel(
-            update_section, text=t("Updates"), font=ctk.CTkFont(size=17, weight="bold")
-        ).grid(row=0, column=0, padx=14, pady=(12, 4), sticky="w")
-        ctk.CTkLabel(
-            update_section,
-            text=t("Current application version: {version}", version=APP_VERSION),
-            text_color="gray",
-            anchor="w",
-        ).grid(row=1, column=0, padx=14, pady=(0, 6), sticky="ew")
-        auto_check_var = ctk.BooleanVar(value=load_auto_check_updates())
-        ctk.CTkCheckBox(
-            update_section,
-            text=t("Automatically check for updates on startup"),
-            variable=auto_check_var,
-            command=lambda: save_auto_check_updates(auto_check_var.get()),
-        ).grid(row=2, column=0, padx=14, pady=(0, 10), sticky="w")
-        check_updates_btn = ctk.CTkButton(
-            update_section,
-            text=t("Check for updates"),
-            command=lambda: self._start_update_check(
-                manual=True, parent=window, trigger_button=check_updates_btn
-            ),
-        )
-        check_updates_btn.grid(row=3, column=0, padx=14, pady=(0, 12), sticky="ew")
+        if is_flatpak():
+            ctk.CTkLabel(
+                update_section,
+                text=t("Application version"),
+                font=ctk.CTkFont(size=17, weight="bold"),
+            ).grid(row=0, column=0, padx=14, pady=(12, 4), sticky="w")
+            ctk.CTkLabel(
+                update_section,
+                text=t("Current application version: {version}", version=APP_VERSION),
+                anchor="w",
+            ).grid(row=1, column=0, padx=14, pady=(0, 4), sticky="ew")
+            ctk.CTkLabel(
+                update_section,
+                text=t("Updates are managed automatically through Flatpak."),
+                text_color="gray",
+                anchor="w",
+                justify="left",
+                wraplength=470,
+            ).grid(row=2, column=0, padx=14, pady=(0, 12), sticky="ew")
+        else:
+            ctk.CTkLabel(
+                update_section,
+                text=t("Updates"),
+                font=ctk.CTkFont(size=17, weight="bold"),
+            ).grid(row=0, column=0, padx=14, pady=(12, 4), sticky="w")
+            ctk.CTkLabel(
+                update_section,
+                text=t("Current application version: {version}", version=APP_VERSION),
+                text_color="gray",
+                anchor="w",
+            ).grid(row=1, column=0, padx=14, pady=(0, 6), sticky="ew")
+            auto_check_var = ctk.BooleanVar(value=load_auto_check_updates())
+            ctk.CTkCheckBox(
+                update_section,
+                text=t("Automatically check for updates on startup"),
+                variable=auto_check_var,
+                command=lambda: save_auto_check_updates(auto_check_var.get()),
+            ).grid(row=2, column=0, padx=14, pady=(0, 10), sticky="w")
+            check_updates_btn = ctk.CTkButton(
+                update_section,
+                text=t("Check for updates"),
+                command=lambda: self._start_update_check(
+                    manual=True, parent=window, trigger_button=check_updates_btn
+                ),
+            )
+            check_updates_btn.grid(row=3, column=0, padx=14, pady=(0, 12), sticky="ew")
         window.bind("<Escape>", lambda _event: window.destroy())
 
     def _start_update_check(

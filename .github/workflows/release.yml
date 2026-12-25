@@ -140,11 +140,23 @@ jobs:
       - name: Stamp release version
         run: |
           python3 -c '
+          from datetime import date
           import re
           from pathlib import Path
+          ver = "${{ inputs.version }}"
           p = Path("version.py")
           p.write_text(
-              re.sub(r"APP_VERSION\s*=\s*\"[^\"]*\"", "APP_VERSION = \"${{ inputs.version }}\"", p.read_text(encoding="utf-8")),
+              re.sub(r"APP_VERSION\s*=\s*\"[^\"]*\"", f"APP_VERSION = \"{ver}\"", p.read_text(encoding="utf-8")),
+              encoding="utf-8",
+          )
+          m = Path("packaging/flatpak/net.dobiasovsky.lineageplus.metainfo.xml")
+          m.write_text(
+              re.sub(
+                  r"<release version=\"[^\"]*\" date=\"[^\"]*\"",
+                  f"<release version=\"{ver}\" date=\"{date.today().isoformat()}\"",
+                  m.read_text(encoding="utf-8"),
+                  count=1,
+              ),
               encoding="utf-8",
           )
           '
@@ -200,11 +212,23 @@ jobs:
       - name: Stamp release version
         run: |
           python3 -c '
+          from datetime import date
           import re
           from pathlib import Path
+          ver = "${{ inputs.version }}"
           p = Path("version.py")
           p.write_text(
-              re.sub(r"APP_VERSION\s*=\s*\"[^\"]*\"", "APP_VERSION = \"${{ inputs.version }}\"", p.read_text(encoding="utf-8")),
+              re.sub(r"APP_VERSION\s*=\s*\"[^\"]*\"", f"APP_VERSION = \"{ver}\"", p.read_text(encoding="utf-8")),
+              encoding="utf-8",
+          )
+          m = Path("packaging/flatpak/net.dobiasovsky.lineageplus.metainfo.xml")
+          m.write_text(
+              re.sub(
+                  r"<release version=\"[^\"]*\" date=\"[^\"]*\"",
+                  f"<release version=\"{ver}\" date=\"{date.today().isoformat()}\"",
+                  m.read_text(encoding="utf-8"),
+                  count=1,
+              ),
               encoding="utf-8",
           )
           '

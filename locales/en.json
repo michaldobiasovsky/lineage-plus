@@ -503,7 +503,9 @@
     "Note": "Note",
     "+ New shared child": "+ New shared child",
     "+ New sibling": "+ New sibling",
-    "+ Add shared child": "+ Add shared child"
+    "+ Add shared child": "+ Add shared child",
+    "Application version": "Application version",
+    "Updates are managed automatically through Flatpak.": "Updates are managed automatically through Flatpak."
   },
   "plurals": {
     "people_count": {

@@ -503,7 +503,9 @@
     "Note": "Poznámka",
     "+ New shared child": "+ Nový společný potomek",
     "+ New sibling": "+ Nový sourozenec",
-    "+ Add shared child": "+ Přidat společného potomka"
+    "+ Add shared child": "+ Přidat společného potomka",
+    "Application version": "Verze aplikace",
+    "Updates are managed automatically through Flatpak.": "Aktualizace jsou spravovány automaticky přes Flatpak."
   },
   "plurals": {
     "people_count": {
