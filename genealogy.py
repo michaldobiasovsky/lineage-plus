@@ -2667,6 +2667,71 @@ class GenealogyStore:
                 family_id, child_id, relationship_type, is_primary
             )
 
+    def add_shared_child(
+        self,
+        family_id: str,
+        *,
+        relationship_type: str = "biological",
+        person_values: dict[str, Any] | None = None,
+    ) -> str:
+        """Create a new person and attach them directly as a child of ``family_id``."""
+        family = next(
+            (item for item in self.list_families() if item["id"] == family_id),
+            None,
+        )
+        if family is None:
+            raise ValueError(t("Selected union no longer exists."))
+        if relationship_type not in CHILD_RELATIONSHIP_TYPES:
+            raise ValueError(t("Unknown child relationship type."))
+
+        values = self._clean_person(person_values or {})
+        father_id = (
+            family["partner1Id"]
+            if family["partner1Role"] == "father"
+            else family["partner2Id"]
+            if family["partner2Role"] == "father"
+            else None
+        )
+        mother_id = (
+            family["partner1Id"]
+            if family["partner1Role"] == "mother"
+            else family["partner2Id"]
+            if family["partner2Role"] == "mother"
+            else None
+        )
+        values["fatherId"] = father_id
+        values["motherId"] = mother_id
+
+        if not (person_values and person_values.get("lineage")):
+            inherited_lineage = "other"
+            for candidate_id in (
+                father_id,
+                mother_id,
+                family["partner1Id"],
+                family["partner2Id"],
+            ):
+                if not candidate_id:
+                    continue
+                parent = self.get_person(candidate_id)
+                if parent and parent.get("lineage") and parent["lineage"] != "other":
+                    inherited_lineage = parent["lineage"]
+                    break
+            values["lineage"] = inherited_lineage
+
+        new_id = str(uuid.uuid4())
+        is_primary = family.get("kind") != "sibling_group"
+        with self.connection:
+            self._insert_person(new_id, values)
+            if (
+                values["birth"]
+                or values["death"]
+                or values["place"]
+                or values["occupation"]
+            ):
+                self._apply_legacy_events(new_id, values)
+            self._insert_family_child(family_id, new_id, relationship_type, is_primary)
+        return new_id
+
     def remove_family_child(self, family_id: str, child_id: str) -> None:
         with self.connection:
             self.connection.execute(

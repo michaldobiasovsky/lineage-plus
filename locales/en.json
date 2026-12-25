@@ -500,7 +500,10 @@
     "Burial": "Burial",
     "Residence": "Residence",
     "Occupation": "Occupation",
-    "Note": "Note"
+    "Note": "Note",
+    "+ New shared child": "+ New shared child",
+    "+ New sibling": "+ New sibling",
+    "+ Add shared child": "+ Add shared child"
   },
   "plurals": {
     "people_count": {

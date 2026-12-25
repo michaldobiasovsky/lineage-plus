@@ -500,7 +500,10 @@
     "Burial": "Pohřeb",
     "Residence": "Bydliště",
     "Occupation": "Povolání",
-    "Note": "Poznámka"
+    "Note": "Poznámka",
+    "+ New shared child": "+ Nový společný potomek",
+    "+ New sibling": "+ Nový sourozenec",
+    "+ Add shared child": "+ Přidat společného potomka"
   },
   "plurals": {
     "people_count": {

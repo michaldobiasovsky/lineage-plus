@@ -16,6 +16,7 @@ from main import (
     _format_window_title,
     _graph_font_sizes,
     _graph_line_width,
+    _lineage_stripe_width,
     _minimap_local_coords,
     _minimap_point_to_scroll,
     _minimap_transform,
@@ -351,9 +352,11 @@ class UiScalingTests(unittest.TestCase):
         self.assertGreater(hidpi["branch"], normal["branch"])
         self.assertGreater(hidpi["empty"], normal["empty"])
         self.assertGreater(hidpi["photo_label"], normal["photo_label"])
-        self.assertEqual(_graph_line_width(0.68), 2)
-        self.assertEqual(_graph_line_width(0.68 * 1.5), 3)
-        self.assertEqual(_graph_line_width(0.68 * 2.0), 4)
+        self.assertEqual(_graph_line_width(0.68), 4)
+        self.assertEqual(_graph_line_width(0.68 * 1.5), 6)
+        self.assertEqual(_graph_line_width(0.68 * 2.0), 8)
+        self.assertGreater(_lineage_stripe_width(1.0), 16.0)
+        self.assertGreater(_lineage_stripe_width(1.5), _lineage_stripe_width(0.68))
         self.assertGreaterEqual(_bridge_radius(0.68), 5.5)
         self.assertGreater(_bridge_radius(1.5), _bridge_radius(0.68))
 

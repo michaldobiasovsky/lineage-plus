@@ -367,7 +367,13 @@ def _graph_font_sizes(
 def _graph_line_width(render_scale: float) -> int:
     """Return stroke width in pixels for connector lines between graph cards."""
     rs = max(0.3, float(render_scale))
-    return max(2, round(2.6 * rs))
+    return max(4, round(6.0 * rs))
+
+
+def _lineage_stripe_width(render_scale: float) -> float:
+    """Return width in pixels for the left lineage color stripe on a person card."""
+    rs = max(0.3, float(render_scale))
+    return max(9.0, 18.0 * rs)
 
 
 def _bridge_radius(render_scale: float) -> float:
@@ -3623,9 +3629,9 @@ class GenealogyApp(ctk.CTk):
             tags = ("graph-item", "family-link", f"family:{route.family_id}")
             union_type = route.union_type
             dash = {
-                "partnership": (max(4, round(8 * scale)), max(3, round(4 * scale))),
-                "unmarried": (max(3, round(4.5 * scale)), max(3, round(4 * scale))),
-                "unknown": (max(2, round(3 * scale)), max(3, round(4 * scale))),
+                "partnership": (max(8, round(13 * scale)), max(7, round(9 * scale))),
+                "unmarried": (max(5, round(8 * scale)), max(7, round(9 * scale))),
+                "unknown": (max(3, round(4.5 * scale)), max(7, round(9 * scale))),
             }.get(union_type)
             union_color = "#56616a" if not dark else "#b9c1c9"
             for spoke in route.spokes:
@@ -3657,6 +3663,7 @@ class GenealogyApp(ctk.CTk):
 
             hub_x, hub_y = route.hub
             hub_half = _union_hub_half_size(route.hub_radius, scale)
+            hub_outline_w = max(2, min(link_width, round(3.0 * scale)))
             canvas.create_rectangle(
                 hub_x - hub_half,
                 hub_y - hub_half,
@@ -3664,7 +3671,7 @@ class GenealogyApp(ctk.CTk):
                 hub_y + hub_half,
                 fill=canvas.cget("background"),
                 outline=union_color,
-                width=link_width,
+                width=hub_outline_w,
                 tags=tags,
             )
             icon_px = max(14, round(hub_half * 1.65))
@@ -3741,10 +3748,11 @@ class GenealogyApp(ctk.CTk):
                     width=max(1, round(2 * scale)),
                     tags=("graph-item", person_tag, f"card:{person_id}"),
                 )
+                stripe_width = _lineage_stripe_width(scale)
                 canvas.create_rectangle(
                     left,
                     top,
-                    left + max(4, 7 * scale),
+                    left + stripe_width,
                     bottom,
                     fill=lineage_color,
                     outline=lineage_color,
@@ -3764,7 +3772,7 @@ class GenealogyApp(ctk.CTk):
                     part for part in (name, maiden_name_line(person)) if part
                 )
                 diameter = max(12, 44 * scale)
-                avatar_x = left + 14 * scale + diameter / 2
+                avatar_x = left + stripe_width + 8 * scale + diameter / 2
                 avatar_box = (
                     avatar_x - diameter / 2,
                     center_y - diameter / 2,
@@ -4710,6 +4718,10 @@ class GenealogyApp(ctk.CTk):
             menu.add_command(
                 label=t("Edit link"),
                 command=lambda fid=family_id: self._edit_family_dialog(fid),
+            )
+            menu.add_command(
+                label=t("+ Add shared child"),
+                command=lambda fid=family_id: self._add_shared_child_to_family(fid),
             )
             self._popup_context_menu(menu, event)
             return "break"
@@ -6069,17 +6081,49 @@ class GenealogyApp(ctk.CTk):
             refresh_children()
             sync_app()
 
+        def add_new_shared_child() -> None:
+            try:
+                self.store.save_family(
+                    family_id,
+                    {
+                        "partner1Id": self._choice_id(partner1_picker.get()),
+                        "partner2Id": self._choice_id(partner2_picker.get()),
+                        "unionType": union_labels[union_type_menu.get()],
+                        "partner1Role": role_labels[partner1_role_menu.get()],
+                        "partner2Role": role_labels[partner2_role_menu.get()],
+                    },
+                )
+            except (ValueError, sqlite3.Error) as error:
+                messagebox.showerror(t("Cannot save link"), str(error), parent=dialog)
+                return
+            child_id = self._add_shared_child_to_family(
+                family_id,
+                relationship_type=child_labels[child_rel_menu.get()],
+                parent_window=dialog,
+            )
+            if child_id is not None:
+                dialog.destroy()
+
         ctk.CTkButton(
             children_section, text=t("Add"), width=72, command=add_child
         ).grid(row=2, column=2, padx=(4, 12), pady=(0, 10))
+        child_actions = ctk.CTkFrame(children_section, fg_color="transparent")
+        child_actions.grid(
+            row=3, column=0, columnspan=3, padx=12, pady=(0, 10), sticky="ew"
+        )
         ctk.CTkButton(
-            children_section,
+            child_actions,
+            text=t("+ New sibling") if is_sibling_group else t("+ New shared child"),
+            command=add_new_shared_child,
+        ).pack(side="left", padx=(0, 8))
+        ctk.CTkButton(
+            child_actions,
             text=t("Remove selected child"),
             fg_color="transparent",
             border_width=1,
             text_color=("gray10", "gray90"),
             command=remove_child,
-        ).grid(row=3, column=0, columnspan=3, padx=12, pady=(0, 10), sticky="w")
+        ).pack(side="left")
 
         def save_changes(_event: tk.Event | None = None) -> None:
             try:
@@ -6440,6 +6484,30 @@ class GenealogyApp(ctk.CTk):
             refresh_families(active_family_id)
             refresh_app()
 
+        def add_new_shared_child_in_manager() -> None:
+            nonlocal person_choices
+            if active_family_id is None:
+                messagebox.showerror(
+                    t("No union selected"),
+                    t("Select or create a union first."),
+                    parent=dialog,
+                )
+                return
+            try:
+                new_child_id = self.store.add_shared_child(
+                    active_family_id,
+                    relationship_type=child_labels[relation_menu.get()],
+                )
+            except (ValueError, sqlite3.Error) as error:
+                messagebox.showerror(t("Cannot add child"), str(error), parent=dialog)
+                return
+            new_child = self.store.get_person(new_child_id)
+            if new_child is not None:
+                people_by_id[new_child_id] = new_child
+                person_choices = self._parent_choices()
+            refresh_families(active_family_id)
+            refresh_app()
+
         def remove_child() -> None:
             if active_family_id is None or not child_list.curselection():
                 return
@@ -6468,8 +6536,13 @@ class GenealogyApp(ctk.CTk):
             children_panel, text=t("Add child"), command=add_child
         ).grid(row=8, column=0, pady=4, sticky="ew")
         ctk.CTkButton(
-            children_panel, text=t("Remove selected child"), command=remove_child
+            children_panel,
+            text=t("+ New shared child"),
+            command=add_new_shared_child_in_manager,
         ).grid(row=9, column=0, pady=4, sticky="ew")
+        ctk.CTkButton(
+            children_panel, text=t("Remove selected child"), command=remove_child
+        ).grid(row=10, column=0, pady=4, sticky="ew")
         ctk.CTkLabel(
             children_panel,
             text=t(
@@ -6478,7 +6551,7 @@ class GenealogyApp(ctk.CTk):
             text_color="gray",
             wraplength=320,
             justify="left",
-        ).grid(row=10, column=0, pady=(4, 0), sticky="w")
+        ).grid(row=11, column=0, pady=(4, 0), sticky="w")
         refresh_families()
 
     def _parent_choices(self) -> list[str]:
@@ -6645,6 +6718,31 @@ class GenealogyApp(ctk.CTk):
         ctk.CTkButton(dialog, text=t("Add"), command=create_child).pack(
             padx=18, pady=(8, 18), fill="x"
         )
+
+    def _add_shared_child_to_family(
+        self,
+        family_id: str,
+        *,
+        relationship_type: str = "biological",
+        parent_window: tk.Misc | None = None,
+    ) -> str | None:
+        if self.store is None:
+            return None
+        self._flush_person_autosave()
+        try:
+            child_id = self.store.add_shared_child(
+                family_id, relationship_type=relationship_type
+            )
+        except (ValueError, sqlite3.Error) as error:
+            messagebox.showerror(
+                t("Cannot add child"), str(error), parent=parent_window or self
+            )
+            return None
+        self._sync_parent_choices()
+        self._refresh_people()
+        self._select_person(child_id, flush_autosave=False)
+        self._draw_graph(preserve_view=True)
+        return child_id
 
     def _add_selected_child(self) -> None:
         self._flush_person_autosave()

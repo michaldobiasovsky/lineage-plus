@@ -477,9 +477,9 @@ def export_graph_pdf(
         for route in routes:
             union_type = route.union_type
             dash = {
-                "partnership": [6 * scale, 3 * scale],
-                "unmarried": [3 * scale, 3 * scale],
-                "unknown": [2 * scale, 3 * scale],
+                "partnership": [10 * scale, 6.5 * scale],
+                "unmarried": [6 * scale, 6.5 * scale],
+                "unknown": [3.5 * scale, 6.5 * scale],
             }.get(union_type)
             for spoke in route.spokes:
                 pdf.setStrokeColor(
@@ -490,7 +490,7 @@ def export_graph_pdf(
                         )
                     )
                 )
-                pdf.setLineWidth(max(0.55, 1.5 * scale))
+                pdf.setLineWidth(max(1.3, 3.8 * scale))
                 pdf.setDash(dash if spoke.role == "partner" and dash else [])
                 connector = pdf.beginPath()
                 connector.moveTo(page_x(spoke.points[0][0]), page_y(spoke.points[0][1]))
@@ -503,7 +503,7 @@ def export_graph_pdf(
             pdf.setDash([])
             pdf.setStrokeColor(HexColor("#7b858d"))
             pdf.setFillColor(white)
-            pdf.setLineWidth(max(0.65, 1.5 * scale))
+            pdf.setLineWidth(max(0.9, 2.2 * scale))
             pdf.rect(
                 page_x(hub_x - hub_half),
                 page_y(hub_y + hub_half),
@@ -531,7 +531,7 @@ def export_graph_pdf(
                 pdf.setStrokeColor(color)
                 pdf.setFillColor(white)
                 pdf.setDash([])
-                pdf.setLineWidth(max(0.55, 1.5 * scale))
+                pdf.setLineWidth(max(1.3, 3.8 * scale))
                 for bridge in spoke.bridges:
                     bridge_x, bridge_y = bridge.point
                     radius = 5.5 * scale
@@ -612,10 +612,11 @@ def export_graph_pdf(
                     stroke=1,
                 )
                 pdf.setFillColor(HexColor(lineage_color))
+                stripe_w = max(5.5, 18 * scale)
                 pdf.rect(
                     page_x(left),
                     page_y(bottom + base_card_height),
-                    max(2, 7 * scale),
+                    stripe_w,
                     base_card_height * scale,
                     fill=1,
                     stroke=0,
@@ -636,19 +637,20 @@ def export_graph_pdf(
                 )
                 name_font_size = max(5.5, 10.5 * scale)
                 dates_font_size = max(4.5, 8.0 * scale)
+                text_area_w = max(20.0, CARD_WIDTH * scale - stripe_w - 10 * scale)
                 name_lines = _wrap_text(
-                    name, (CARD_WIDTH - 16) * scale, font_name, name_font_size
+                    name, text_area_w, font_name, name_font_size
                 )
                 maiden = maiden_name_line(person)
                 if maiden:
                     name_lines.extend(
                         _wrap_text(
-                            maiden, (CARD_WIDTH - 16) * scale, font_name, name_font_size
+                            maiden, text_area_w, font_name, name_font_size
                         )
                     )
                 date_lines = (
                     _wrap_text(
-                        dates, (CARD_WIDTH - 16) * scale, font_name, dates_font_size
+                        dates, text_area_w, font_name, dates_font_size
                     )
                     if dates
                     else []
@@ -663,11 +665,12 @@ def export_graph_pdf(
                 line_leadings = [sz * 1.28 for _txt, sz, _col in styled_lines]
                 total_h = sum(line_leadings)
                 cursor_y = page_y(center_y) + total_h / 2
+                text_center_x = page_x(left) + stripe_w + (CARD_WIDTH * scale - stripe_w) / 2
                 for (line, sz, color), leading in zip(styled_lines, line_leadings):
                     cursor_y -= leading * 0.78
                     pdf.setFillColor(HexColor(color))
                     pdf.setFont(font_name, sz)
-                    pdf.drawCentredString(page_x(center_x), cursor_y, line)
+                    pdf.drawCentredString(text_center_x, cursor_y, line)
                     cursor_y -= leading * 0.22
         pdf.restoreState()
 

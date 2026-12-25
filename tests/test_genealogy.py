@@ -1757,6 +1757,74 @@ class GenealogyStoreTests(unittest.TestCase):
         finally:
             migrated.close()
 
+    def test_add_shared_child_links_new_person_to_both_parents_in_union(self):
+        father_id = self.store.add_person(
+            {"firstName": "Petr", "lastName": "Novák", "gender": "male", "lineage": "dobiasovsky"}
+        )
+        mother_id = self.store.add_person(
+            {"firstName": "Sylva", "lastName": "Nováková", "gender": "female", "lineage": "other"}
+        )
+        family_id = self.store.create_family(
+            partner1_id=father_id,
+            partner2_id=mother_id,
+            union_type="marriage",
+            partner1_role="father",
+            partner2_role="mother",
+        )
+        child_id = self.store.add_shared_child(
+            family_id,
+            relationship_type="biological",
+            person_values={"firstName": "Jana"},
+        )
+        child = self.store.get_person(child_id)
+        self.assertIsNotNone(child)
+        assert child is not None
+        self.assertEqual(child["firstName"], "Jana")
+        self.assertEqual(child["fatherId"], father_id)
+        self.assertEqual(child["motherId"], mother_id)
+        self.assertEqual(child["lineage"], "dobiasovsky")
+
+        families = self.store.list_families()
+        self.assertEqual(len(families), 1)
+        self.assertEqual(families[0]["id"], family_id)
+        self.assertEqual(
+            families[0]["children"],
+            [
+                {
+                    "childId": child_id,
+                    "relationshipType": "biological",
+                    "isPrimary": True,
+                }
+            ],
+        )
+
+        # Sibling-only group keeps isPrimary=False and no parents.
+        sib_a = self.store.add_person({"firstName": "A"})
+        sib_b = self.store.add_relative(sib_a, "sibling")
+        sib_group = next(
+            f for f in self.store.list_families() if f["kind"] == "sibling_group"
+        )
+        sib_c = self.store.add_shared_child(sib_group["id"], relationship_type="unknown")
+        sib_c_person = self.store.get_person(sib_c)
+        assert sib_c_person is not None
+        self.assertIsNone(sib_c_person["fatherId"])
+        self.assertIsNone(sib_c_person["motherId"])
+        updated_group = next(
+            f for f in self.store.list_families() if f["id"] == sib_group["id"]
+        )
+        self.assertEqual(
+            {c["childId"] for c in updated_group["children"]},
+            {sib_a, sib_b, sib_c},
+        )
+        self.assertFalse(
+            next(c for c in updated_group["children"] if c["childId"] == sib_c)["isPrimary"]
+        )
+
+        with self.assertRaises(ValueError):
+            self.store.add_shared_child("missing-family")
+        with self.assertRaises(ValueError):
+            self.store.add_shared_child(family_id, relationship_type="invalid")
+
 
 if __name__ == "__main__":
     unittest.main()
