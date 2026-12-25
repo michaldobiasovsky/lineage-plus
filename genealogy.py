@@ -154,8 +154,9 @@ _ROLE_ORDER = {"father": 0, "parent": 1, "mother": 2}
 class _RowNode:
     """Subtree of the pedigree used to spread people along a generation column."""
 
-    def __init__(self, person_id: str):
+    def __init__(self, person_id: str, companion_side: str = "below"):
         self.person_id = person_id
+        self.companion_side = companion_side
         self.ancestors: list[_RowNode] = []
         self.descendants: list[_RowNode] = []
         self.above_companions: list[_RowNode] = []
@@ -214,9 +215,24 @@ def _spread_rows(
 
     visited: set[str] = set()
 
-    def build(person_id: str) -> _RowNode:
+    def has_unvisited_family(pid: str) -> bool:
+        gen = generations[pid]
+        return any(
+            partner not in visited and generations[partner] == gen
+            for partner in partners_of[pid]
+        ) or any(
+            child not in visited and generations[child] == gen - 1
+            for child in children_of[pid]
+        )
+
+    def build(
+        person_id: str,
+        *,
+        companion_side: str = "below",
+        unconstrained_root: bool = False,
+    ) -> _RowNode:
         visited.add(person_id)
-        node = _RowNode(person_id)
+        node = _RowNode(person_id, companion_side=companion_side)
         generation = generations[person_id]
 
         def reserve(candidates: list[str], expected: int) -> list[str]:
@@ -235,17 +251,26 @@ def _spread_rows(
         partner_ids = reserve(partners_of[person_id], generation)
         sibling_ids = reserve(siblings_of[person_id], generation)
 
-        node.ancestors = [build(candidate) for candidate in ancestor_ids]
-        node.descendants = [build(candidate) for candidate in descendant_ids]
-        partner_nodes = [build(candidate) for candidate in partner_ids]
-        sibling_nodes = [build(candidate) for candidate in sibling_ids]
-        if len(partner_nodes) >= 2:
-            above_count = len(partner_nodes) // 2
-            split_index = len(partner_nodes) - above_count
-            node.above_companions = partner_nodes[split_index:]
-            node.below_companions = [*partner_nodes[:split_index], *sibling_nodes]
-            above_ids = {item.person_id for item in node.above_companions}
-            below_ids = {item.person_id for item in partner_nodes[:split_index]}
+        # Keep each parent's own siblings/other partners on the outer side of the
+        # parent pair (father expands upward, mother expands downward) so siblings
+        # never wedge between father and mother and force trunk crossings.
+        if len(ancestor_ids) >= 2:
+            node.ancestors = [
+                build(ancestor_ids[0], companion_side="above"),
+                *(build(candidate, companion_side="below") for candidate in ancestor_ids[1:]),
+            ]
+        elif len(ancestor_ids) == 1:
+            node.ancestors = [build(ancestor_ids[0], companion_side=companion_side)]
+
+        if len(partner_ids) >= 2:
+            above_count = len(partner_ids) // 2
+            split_index = len(partner_ids) - above_count
+            above_partner_ids = partner_ids[split_index:]
+            below_partner_ids = partner_ids[:split_index]
+            above_ids = set(above_partner_ids)
+            below_ids = set(below_partner_ids)
+
+            node.descendants = [build(candidate) for candidate in descendant_ids]
 
             def descendant_band(desc: _RowNode) -> int:
                 other_parents = set(parents_of[desc.person_id]) - {person_id}
@@ -256,8 +281,86 @@ def _spread_rows(
                 return 1
 
             node.descendants.sort(key=descendant_band)
+            above_partner_nodes = [
+                build(candidate, companion_side="above")
+                for candidate in above_partner_ids
+            ]
+            below_partner_nodes = [
+                build(candidate, companion_side="below")
+                for candidate in below_partner_ids
+            ]
+            unpartnered_sibs = [s for s in sibling_ids if not has_unvisited_family(s)]
+            partnered_sibs = [s for s in sibling_ids if has_unvisited_family(s)]
+            sibling_nodes = [
+                build(candidate, companion_side="below")
+                for candidate in (*unpartnered_sibs, *partnered_sibs)
+            ]
+            node.above_companions = above_partner_nodes
+            node.below_companions = [*below_partner_nodes, *sibling_nodes]
         else:
-            node.below_companions = [*partner_nodes, *sibling_nodes]
+            if len(descendant_ids) >= 2:
+                partnered_desc = [c for c in descendant_ids if has_unvisited_family(c)]
+                unpartnered_desc = [c for c in descendant_ids if not has_unvisited_family(c)]
+                if partnered_desc:
+                    if len(partnered_desc) == 1:
+                        if companion_side == "above":
+                            top_desc, mid_desc, bot_desc = partnered_desc, unpartnered_desc, []
+                        else:
+                            top_desc, mid_desc, bot_desc = [], unpartnered_desc, partnered_desc
+                    else:
+                        half = len(partnered_desc) // 2
+                        top_desc = partnered_desc[:half]
+                        mid_desc = unpartnered_desc
+                        bot_desc = partnered_desc[half:]
+                    node.descendants = [
+                        *(build(c, companion_side="above") for c in top_desc),
+                        *(build(c, companion_side="below") for c in mid_desc),
+                        *(build(c, companion_side="below") for c in bot_desc),
+                    ]
+                else:
+                    node.descendants = [
+                        build(candidate, companion_side="below")
+                        for candidate in descendant_ids
+                    ]
+            else:
+                node.descendants = [
+                    build(candidate, companion_side=companion_side)
+                    for candidate in descendant_ids
+                ]
+
+            unpartnered_sibs = [s for s in sibling_ids if not has_unvisited_family(s)]
+            partnered_sibs = [s for s in sibling_ids if has_unvisited_family(s)]
+
+            if unconstrained_root and len(partner_ids) == 1 and sibling_ids:
+                # Separate siblings (above) from partner + in-law ancestors (below)
+                # so the partner never sits between siblings sharing left-side parents.
+                node.above_companions = [
+                    build(candidate, companion_side="above")
+                    for candidate in (*partnered_sibs, *unpartnered_sibs)
+                ]
+                node.below_companions = [
+                    build(partner_ids[0], companion_side="below")
+                ]
+            elif companion_side == "above":
+                partner_nodes = [
+                    build(candidate, companion_side="above")
+                    for candidate in partner_ids
+                ]
+                sibling_nodes = [
+                    build(candidate, companion_side="above")
+                    for candidate in (*partnered_sibs, *unpartnered_sibs)
+                ]
+                node.above_companions = [*sibling_nodes, *partner_nodes]
+            else:
+                partner_nodes = [
+                    build(candidate, companion_side="below")
+                    for candidate in partner_ids
+                ]
+                sibling_nodes = [
+                    build(candidate, companion_side="below")
+                    for candidate in (*unpartnered_sibs, *partnered_sibs)
+                ]
+                node.below_companions = [*partner_nodes, *sibling_nodes]
         return node
 
     def merge_bounds(
@@ -304,61 +407,223 @@ def _spread_rows(
             layout_subtree(child)
 
         g_self = generations[node.person_id]
-        rel_rows: dict[str, float] = {}
-        core_bounds: dict[int, tuple[float, float]] = {}
+        desc_reaches_older = bool(node.descendants) and any(
+            g >= g_self for child in node.descendants for g in child.bounds
+        )
 
-        if node.ancestors:
-            anc_rows, anc_bounds = stack_down(node.ancestors)
-            parent_rows = [anc_rows[child.person_id] for child in node.ancestors]
-            node_row = (min(parent_rows) + max(parent_rows)) / 2
-            rel_rows.update(anc_rows)
-            merge_bounds(core_bounds, anc_bounds, 0.0)
-        else:
-            node_row = 0.0
+        # Split companions into local ones (occupying only g <= g_self, e.g.
+        # siblings and partners without their own ancestor trees) vs outer ones
+        # carrying ancestor trees in g > g_self. Keeping local companions bound
+        # to node before merging ancestor contours prevents cousins from older
+        # side branches from pushing siblings to opposite sides of the graph.
+        local_above = [
+            c for c in node.above_companions
+            if not any(g > g_self for g in c.bounds)
+        ]
+        outer_above = [
+            c for c in node.above_companions
+            if any(g > g_self for g in c.bounds)
+        ]
+        local_below = [
+            c for c in node.below_companions
+            if not any(g > g_self for g in c.bounds)
+        ]
+        outer_below = [
+            c for c in node.below_companions
+            if any(g > g_self for g in c.bounds)
+        ]
 
-        rel_rows[node.person_id] = node_row
-        merge_bounds(core_bounds, {g_self: (node_row, node_row + 1.0)}, 0.0)
+        local_rows: dict[str, float] = {node.person_id: 0.0}
+        local_bounds: dict[int, tuple[float, float]] = {g_self: (0.0, 1.0)}
 
-        if node.descendants:
+        def place_descendants_into(
+            target_rows: dict[str, float],
+            target_bounds: dict[int, tuple[float, float]],
+            anchor_row: float,
+        ) -> None:
+            if not node.descendants:
+                return
             desc_rows, desc_bounds = stack_down(node.descendants)
             child_rows = [desc_rows[child.person_id] for child in node.descendants]
             desc_center = (min(child_rows) + max(child_rows)) / 2
-            desc_shift = node_row - desc_center
+            desc_shift = anchor_row - desc_center
+            shared_desc = [g for g in desc_bounds if g in target_bounds]
+            if shared_desc:
+                if node.companion_side == "above":
+                    desc_shift = min(
+                        desc_shift,
+                        min(
+                            target_bounds[g][0] - _ROW_GAP - desc_bounds[g][1]
+                            for g in shared_desc
+                        ),
+                    )
+                else:
+                    desc_shift = max(
+                        desc_shift,
+                        max(
+                            target_bounds[g][1] + _ROW_GAP - desc_bounds[g][0]
+                            for g in shared_desc
+                        ),
+                    )
             for pid, row in desc_rows.items():
-                rel_rows[pid] = row + desc_shift
-            merge_bounds(core_bounds, desc_bounds, desc_shift)
+                target_rows[pid] = row + desc_shift
+            merge_bounds(target_bounds, desc_bounds, desc_shift)
 
-        if node.above_companions:
-            above_rows, above_bounds = stack_down(node.above_companions)
-            shared = [g for g in above_bounds if g in core_bounds]
+        def place_above_list(
+            items: list[_RowNode],
+            target_rows: dict[str, float],
+            target_bounds: dict[int, tuple[float, float]],
+            anchor_row: float,
+        ) -> None:
+            if not items:
+                return
+            above_rows, above_bounds = stack_down(items)
+            shared = [g for g in above_bounds if g in target_bounds]
             if shared:
                 above_shift = min(
-                    core_bounds[g][0] - _ROW_GAP - above_bounds[g][1]
+                    target_bounds[g][0] - _ROW_GAP - above_bounds[g][1]
                     for g in shared
                 )
             else:
-                above_shift = node_row - _ROW_GAP - max(
+                above_shift = anchor_row - _ROW_GAP - max(
                     hi for _lo, hi in above_bounds.values()
                 )
             for pid, row in above_rows.items():
-                rel_rows[pid] = row + above_shift
-            merge_bounds(core_bounds, above_bounds, above_shift)
+                target_rows[pid] = row + above_shift
+            merge_bounds(target_bounds, above_bounds, above_shift)
 
-        if node.below_companions:
-            below_rows, below_bounds = stack_down(node.below_companions)
-            shared = [g for g in below_bounds if g in core_bounds]
+        def place_below_list(
+            items: list[_RowNode],
+            target_rows: dict[str, float],
+            target_bounds: dict[int, tuple[float, float]],
+            anchor_row: float,
+        ) -> None:
+            if not items:
+                return
+            below_rows, below_bounds = stack_down(items)
+            shared = [g for g in below_bounds if g in target_bounds]
             if shared:
                 below_shift = max(
-                    core_bounds[g][1] + _ROW_GAP - below_bounds[g][0]
+                    target_bounds[g][1] + _ROW_GAP - below_bounds[g][0]
                     for g in shared
                 )
             else:
-                below_shift = node_row + 1.0 + _ROW_GAP - min(
+                below_shift = anchor_row + 1.0 + _ROW_GAP - min(
                     lo for lo, _hi in below_bounds.values()
                 )
             for pid, row in below_rows.items():
-                rel_rows[pid] = row + below_shift
-            merge_bounds(core_bounds, below_bounds, below_shift)
+                target_rows[pid] = row + below_shift
+            merge_bounds(target_bounds, below_bounds, below_shift)
+
+        if not desc_reaches_older:
+            place_descendants_into(local_rows, local_bounds, 0.0)
+        place_above_list(local_above, local_rows, local_bounds, 0.0)
+        place_below_list(local_below, local_rows, local_bounds, 0.0)
+
+        rel_rows: dict[str, float] = {}
+        core_bounds: dict[int, tuple[float, float]] = {}
+
+        if len(node.ancestors) == 2:
+            anc0, anc1 = node.ancestors
+            anc0_row = anc0.rel_rows[anc0.person_id]
+            for pid, row in anc0.rel_rows.items():
+                rel_rows[pid] = row
+            merge_bounds(core_bounds, anc0.bounds, 0.0)
+
+            shared_01 = [g for g in anc1.bounds if g in anc0.bounds]
+            if shared_01:
+                shift1_from_0 = max(
+                    anc0.bounds[g][1] + _ROW_GAP - anc1.bounds[g][0]
+                    for g in shared_01
+                )
+            else:
+                max_hi0 = max(hi for _lo, hi in anc0.bounds.values())
+                min_lo1 = min(lo for lo, _hi in anc1.bounds.values())
+                shift1_from_0 = max_hi0 + _ROW_GAP - min_lo1
+
+            anc1_base_row = anc1.rel_rows[anc1.person_id]
+            ideal_local_shift = (anc0_row + anc1_base_row + shift1_from_0) / 2
+
+            shared_0_loc = [g for g in local_bounds if g in anc0.bounds]
+            min_local_shift = (
+                max(
+                    anc0.bounds[g][1] + _ROW_GAP - local_bounds[g][0]
+                    for g in shared_0_loc
+                )
+                if shared_0_loc
+                else -float("inf")
+            )
+            local_shift = max(ideal_local_shift, min_local_shift)
+
+            shared_loc_1 = [g for g in anc1.bounds if g in local_bounds]
+            shift1_from_loc = (
+                max(
+                    local_bounds[g][1] + local_shift + _ROW_GAP - anc1.bounds[g][0]
+                    for g in shared_loc_1
+                )
+                if shared_loc_1
+                else -float("inf")
+            )
+            shift1 = max(shift1_from_0, shift1_from_loc)
+
+            max_local_shift = (
+                min(
+                    anc1.bounds[g][0] + shift1 - _ROW_GAP - local_bounds[g][1]
+                    for g in shared_loc_1
+                )
+                if shared_loc_1
+                else float("inf")
+            )
+            new_ideal = (anc0_row + anc1_base_row + shift1) / 2
+            local_shift = max(min_local_shift, min(max_local_shift, new_ideal))
+
+            for pid, row in local_rows.items():
+                rel_rows[pid] = row + local_shift
+            merge_bounds(core_bounds, local_bounds, local_shift)
+
+            for pid, row in anc1.rel_rows.items():
+                rel_rows[pid] = row + shift1
+            merge_bounds(core_bounds, anc1.bounds, shift1)
+            node_row = local_shift
+        elif node.ancestors:
+            anc_rows, anc_bounds = stack_down(node.ancestors)
+            parent_rows = [anc_rows[child.person_id] for child in node.ancestors]
+            ideal_local_shift = (min(parent_rows) + max(parent_rows)) / 2
+            rel_rows.update(anc_rows)
+            merge_bounds(core_bounds, anc_bounds, 0.0)
+            shared_anc_loc = [g for g in local_bounds if g in anc_bounds]
+            if shared_anc_loc:
+                if node.ancestors[0].companion_side == "above":
+                    local_shift = max(
+                        ideal_local_shift,
+                        max(
+                            anc_bounds[g][1] + _ROW_GAP - local_bounds[g][0]
+                            for g in shared_anc_loc
+                        ),
+                    )
+                else:
+                    local_shift = min(
+                        ideal_local_shift,
+                        min(
+                            anc_bounds[g][0] - _ROW_GAP - local_bounds[g][1]
+                            for g in shared_anc_loc
+                        ),
+                    )
+            else:
+                local_shift = ideal_local_shift
+            for pid, row in local_rows.items():
+                rel_rows[pid] = row + local_shift
+            merge_bounds(core_bounds, local_bounds, local_shift)
+            node_row = local_shift
+        else:
+            rel_rows.update(local_rows)
+            merge_bounds(core_bounds, local_bounds, 0.0)
+            node_row = 0.0
+
+        place_above_list(outer_above, rel_rows, core_bounds, node_row)
+        place_below_list(outer_below, rel_rows, core_bounds, node_row)
+        if desc_reaches_older:
+            place_descendants_into(rel_rows, core_bounds, node_row)
 
         node.rel_rows = rel_rows
         node.bounds = core_bounds
@@ -370,7 +635,7 @@ def _spread_rows(
     for start in starts:
         if start in visited:
             continue
-        tree = build(start)
+        tree = build(start, unconstrained_root=True)
         layout_subtree(tree)
         min_tree_row = min(tree.rel_rows.values(), default=0.0)
         max_tree_row = max(tree.rel_rows.values(), default=0.0)

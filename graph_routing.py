@@ -6,6 +6,7 @@ from collections import defaultdict
 from collections.abc import Sequence
 from dataclasses import dataclass
 from heapq import heappop, heappush
+from itertools import permutations
 from math import ceil, floor
 from time import sleep
 from typing import Any
@@ -87,13 +88,16 @@ def _cluster_and_assign_lanes(
     items: list[tuple[float, float, float, Any]],
     *,
     vertical_pad: float,
+    side_ys: dict[int, tuple[tuple[float, ...], tuple[float, ...]]] | None = None,
 ) -> tuple[list[tuple[Any, float]], float]:
     """Pack vertically disjoint families into centered corridor lanes.
 
     Each item is ``(min_y, max_y, slot_width, payload)``. Families whose
     vertical spans do not overlap share the centered lane (offset ``0.0``),
     while overlapping clusters split symmetrically into the minimum number of
-    side-by-side lanes. Returns ``([(payload, x_offset_from_center), ...], max_cluster_width)``.
+    side-by-side lanes. When ``side_ys`` maps ``id(payload)`` to
+    ``(left_ys, right_ys)``, multi-lane clusters permute their lanes to
+    minimize horizontal-vs-vertical trunk crossings.
     """
     if not items:
         return [], 0.0
@@ -119,6 +123,7 @@ def _cluster_and_assign_lanes(
     for cluster in clusters:
         lane_ends: list[float] = []
         lane_widths: list[float] = []
+        lane_items: list[list[tuple[float, float, Any]]] = []
         item_lanes: list[tuple[Any, int]] = []
         for min_y, max_y, slot_width, payload in cluster:
             chosen_lane: int | None = None
@@ -130,19 +135,74 @@ def _cluster_and_assign_lanes(
                 chosen_lane = len(lane_ends)
                 lane_ends.append(max_y)
                 lane_widths.append(slot_width)
+                lane_items.append([(min_y, max_y, payload)])
             else:
                 lane_ends[chosen_lane] = max_y
                 if slot_width > lane_widths[chosen_lane]:
                     lane_widths[chosen_lane] = slot_width
+                lane_items[chosen_lane].append((min_y, max_y, payload))
             item_lanes.append((payload, chosen_lane))
 
-        total_width = sum(lane_widths)
+        lane_count = len(lane_widths)
+        lane_order = list(range(lane_count))
+        if side_ys is not None and lane_count >= 2:
+            # Pairwise crossing cost when lane i is placed strictly to the left of lane j.
+            pair_cost = [[0] * lane_count for _ in range(lane_count)]
+            for i in range(lane_count):
+                for j in range(lane_count):
+                    if i == j:
+                        continue
+                    crossings = 0
+                    for min_i, max_i, payload_i in lane_items[i]:
+                        _left_i, right_i = side_ys.get(id(payload_i), ((), ()))
+                        for min_j, max_j, payload_j in lane_items[j]:
+                            left_j, _right_j = side_ys.get(id(payload_j), ((), ()))
+                            for y in left_j:
+                                if min_i < y < max_i:
+                                    crossings += 1
+                            for y in right_i:
+                                if min_j < y < max_j:
+                                    crossings += 1
+                    pair_cost[i][j] = crossings
+
+            def order_cost(order: Sequence[int]) -> int:
+                total = 0
+                for pos_a in range(len(order)):
+                    la = order[pos_a]
+                    for pos_b in range(pos_a + 1, len(order)):
+                        total += pair_cost[la][order[pos_b]]
+                return total
+
+            if lane_count <= 6:
+                best_order = tuple(lane_order)
+                best_cost = order_cost(best_order)
+                for candidate in permutations(range(lane_count)):
+                    cost = order_cost(candidate)
+                    if cost < best_cost:
+                        best_cost = cost
+                        best_order = candidate
+                        if best_cost == 0:
+                            break
+                lane_order = list(best_order)
+            else:
+                improved = True
+                while improved:
+                    improved = False
+                    for pos in range(lane_count - 1):
+                        a, b = lane_order[pos], lane_order[pos + 1]
+                        if pair_cost[b][a] < pair_cost[a][b]:
+                            lane_order[pos], lane_order[pos + 1] = b, a
+                            improved = True
+
+        ordered_widths = [lane_widths[idx] for idx in lane_order]
+        total_width = sum(ordered_widths)
         if total_width > max_cluster_width:
             max_cluster_width = total_width
-        lane_centers: list[float] = []
+        lane_centers = [0.0] * lane_count
         cursor = -total_width / 2.0
-        for width in lane_widths:
-            lane_centers.append(cursor + width / 2.0)
+        for orig_lane in lane_order:
+            width = lane_widths[orig_lane]
+            lane_centers[orig_lane] = cursor + width / 2.0
             cursor += width
         for payload, lane_idx in item_lanes:
             assignments.append((payload, lane_centers[lane_idx]))
@@ -301,16 +361,27 @@ def _route_family_connectors(
         corridor_center_x = left_edge + gap_width / 2
         vertical_pad = card_height * 0.35 + grid_step * 2
         lane_inputs: list[tuple[float, float, float, tuple[int, dict[str, Any], list[str], list[str], list[str], int]]] = []
+        lane_side_ys: dict[int, tuple[tuple[float, ...], tuple[float, ...]]] = {}
         for index, family, partners, children in items:
             member_ids = list(dict.fromkeys(partners + children))
             radius_cells = _hub_radius_cells(len(member_ids))
             ys = [positions[person_id][1] for person_id in member_ids]
             slot_width = (2 * radius_cells + 1.5) * grid_step
-            lane_inputs.append(
-                (min(ys), max(ys), slot_width, (index, family, partners, children, member_ids, radius_cells))
+            payload = (index, family, partners, children, member_ids, radius_cells)
+            left_ys = tuple(
+                positions[person_id][1]
+                for person_id in member_ids
+                if positions[person_id][0] < corridor_center_x
             )
+            right_ys = tuple(
+                positions[person_id][1]
+                for person_id in member_ids
+                if positions[person_id][0] >= corridor_center_x
+            )
+            lane_side_ys[id(payload)] = (left_ys, right_ys)
+            lane_inputs.append((min(ys), max(ys), slot_width, payload))
         assigned, _max_w = _cluster_and_assign_lanes(
-            lane_inputs, vertical_pad=vertical_pad
+            lane_inputs, vertical_pad=vertical_pad, side_ys=lane_side_ys
         )
         for (index, family, partners, children, member_ids, radius_cells), x_offset in assigned:
             hub_x = corridor_center_x + x_offset
@@ -337,9 +408,21 @@ def _route_family_connectors(
             side_ports[(person_id, side)].append(meta)
     port_y: dict[tuple[str, str, str], float] = {}
     for (person_id, side), metas in side_ports.items():
-        metas.sort(key=lambda meta: (meta["hub"][1], meta["hub"][0], meta["family_id"]))
+        center_x, center_y = positions[person_id]
+
+        def _port_sort_key(meta: dict[str, Any]) -> tuple[int, float, float, str]:
+            hub_x, hub_y = meta["hub"]
+            dx = abs(hub_x - center_x)
+            if hub_y < center_y:
+                # Hubs above: closer lane turns up first, so it takes the upper port.
+                return (-1, dx, hub_y, meta["family_id"])
+            if hub_y > center_y:
+                # Hubs below: farther lane passes over the closer downward turn, so it takes the upper port.
+                return (1, -dx, hub_y, meta["family_id"])
+            return (0, dx, hub_y, meta["family_id"])
+
+        metas.sort(key=_port_sort_key)
         spacing = min(grid_step * 2, max(grid_step, card_height / (len(metas) + 1)))
-        center_y = positions[person_id][1]
         for index, meta in enumerate(metas):
             port_y[(meta["family_id"], person_id, side)] = _snap(
                 center_y + (index - (len(metas) - 1) / 2) * spacing,
@@ -450,6 +533,7 @@ def _route_family_connectors(
         hub = meta["hub"]
         hub_cell = _cell(hub, grid_step)
         candidate_ports = _hub_ports(hub_cell, meta["radius_cells"])
+        family_trunk_cells: set[Cell] = set()
         spokes: list[FamilySpoke] = []
         # Route near members first to avoid long spokes sealing off close sibling ports.
         members = sorted(
@@ -473,7 +557,11 @@ def _route_family_connectors(
             initial_dir = 0 if side == "right" else 2
             chosen_path: list[Cell] | None = None
             chosen_goal: Cell | None = None
-            available_goals = set(candidate_ports) - occupied_cells
+            available_goals = (set(candidate_ports) - occupied_cells) | {
+                cell
+                for cell in family_trunk_cells
+                if cell not in crossed_cells and cell != start_cell
+            }
             if available_goals:
                 if allow_crossings:
                     chosen_path = _a_star(
@@ -547,7 +635,7 @@ def _route_family_connectors(
                 for first, second in zip(chosen_path, chosen_path[1:]):
                     occupied_edges.add(_edge(first, second))
                 crossing_axes.setdefault(chosen_path[0], 0)
-                crossing_axes.setdefault(chosen_path[-1], 0)
+                crossing_axes[chosen_path[-1]] = 0
                 for path_index in range(1, len(chosen_path) - 1):
                     cell = chosen_path[path_index]
                     before_axis = _cell_axis(chosen_path[path_index - 1], cell)
@@ -568,6 +656,14 @@ def _route_family_connectors(
             occupied_cells.update(chosen_path)
             occupied_cells.add(chosen_goal)
             blocked_cells.update(chosen_path)
+            for idx in range(1, len(chosen_path)):
+                cell = chosen_path[idx]
+                if abs(cell[0] - start_cell[0]) < 3 or cell in crossed_cells:
+                    continue
+                if chosen_path[idx - 1][0] == cell[0] or (
+                    idx + 1 < len(chosen_path) and chosen_path[idx + 1][0] == cell[0]
+                ):
+                    family_trunk_cells.add(cell)
 
         routes_by_id[family_id] = FamilyRoute(
             family_id=family_id,
@@ -596,11 +692,11 @@ def _route_with_cpp(
 ) -> list[FamilyRoute] | None:
     """Delegate the A* routing loop to the C++17 extension; return None on fallback."""
     assert _graph_routing_cpp is not None
-    tasks: list[tuple[Cell, int, list[Cell]]] = []
+    tasks: list[tuple[Cell, int, list[Cell], int]] = []
     spoke_specs: list[tuple[str, str, str, float, float, float]] = []
     family_spoke_counts: list[tuple[dict[str, Any], int]] = []
 
-    for meta in ordered_metas:
+    for family_group_id, meta in enumerate(ordered_metas):
         family_id = meta["family_id"]
         hub = meta["hub"]
         hub_cell = _cell(hub, grid_step)
@@ -632,7 +728,7 @@ def _route_with_cpp(
                 if not meta["partners"]
                 else "child"
             )
-            tasks.append((start_cell, initial_dir, candidate_ports))
+            tasks.append((start_cell, initial_dir, candidate_ports, family_group_id))
             spoke_specs.append((family_id, person_id, role, edge_x, edge_y, start_x))
 
     outcome = _graph_routing_cpp.route_spokes(
@@ -746,13 +842,14 @@ def _block_rectangle(
 
 def _hub_ports(center: Cell, radius: int) -> list[Cell]:
     cx, cy = center
-    ports = {
-        (cx + dx, cy + dy)
-        for dx in range(-radius, radius + 1)
-        for dy in range(-radius, radius + 1)
-        if max(abs(dx), abs(dy)) == radius
-    }
-    return sorted(ports)
+    return sorted(
+        {
+            (cx, cy - radius),
+            (cx, cy + radius),
+            (cx - radius, cy),
+            (cx + radius, cy),
+        }
+    )
 
 
 def _a_star(

@@ -255,6 +255,202 @@ class CppGraphRoutingParityTests(unittest.TestCase):
         # Both parents share a single clean vertical trunk on the left side of the hub.
         self.assertEqual(by_person["petr"].points[-1][0], by_person["mother"].points[-1][0])
 
+    def test_same_family_spokes_branch_off_shared_vertical_trunk(self):
+        # 2 parents + 3 children (matches the shared-trunk bus layout) and 2 parents + 5 children.
+        cases = [
+            (
+                {
+                    "p1": (1, 0.0),
+                    "p2": (1, 1.5),
+                    "c1": (0, 0.0),
+                    "c2": (0, 1.0),
+                    "c3": (0, 2.0),
+                },
+                [
+                    {
+                        "id": "f_sketch",
+                        "partner1Id": "p1",
+                        "partner2Id": "p2",
+                        "unionType": "marriage",
+                        "kind": "union",
+                        "children": [
+                            {"childId": "c1"},
+                            {"childId": "c2"},
+                            {"childId": "c3"},
+                        ],
+                    }
+                ],
+            ),
+            (
+                {
+                    "p1": (1, 0.5),
+                    "p2": (1, 2.5),
+                    "c1": (0, 0.0),
+                    "c2": (0, 1.0),
+                    "c3": (0, 2.0),
+                    "c4": (0, 3.0),
+                    "c5": (0, 4.0),
+                },
+                [
+                    {
+                        "id": "f_large",
+                        "partner1Id": "p1",
+                        "partner2Id": "p2",
+                        "unionType": "marriage",
+                        "kind": "union",
+                        "children": [
+                            {"childId": "c1"},
+                            {"childId": "c2"},
+                            {"childId": "c3"},
+                            {"childId": "c4"},
+                            {"childId": "c5"},
+                        ],
+                    }
+                ],
+            ),
+        ]
+        for layout, families in cases:
+            positions, cw, ch, cs = _sample_positions(layout, families, scale=1.0)
+            kwargs = dict(
+                card_width=cw,
+                card_height=ch,
+                column_step=cs,
+                grid_step=8.0,
+                clearance=10.0,
+                allow_crossings=False,
+            )
+            cpp_routes = _route_family_connectors(
+                layout, families, positions, _use_cpp=True, **kwargs
+            )
+            py_routes = _route_family_connectors(
+                layout, families, positions, _use_cpp=False, **kwargs
+            )
+            self.assertEqual(cpp_routes, py_routes)
+            route = cpp_routes[0]
+            hx, hy = route.hub
+            trunk_branch_count = 0
+            for spoke in route.spokes:
+                self.assertLessEqual(
+                    len(spoke.points) - 2,
+                    1,
+                    f"Expected <= 1 bend for {spoke.person_id}: {spoke.points}",
+                )
+                end_x, end_y = spoke.points[-1]
+                if abs(end_y - hy) > route.hub_radius:
+                    # T-junction directly onto the shared vertical trunk.
+                    self.assertEqual(end_x, hx)
+                    trunk_branch_count += 1
+            self.assertGreaterEqual(
+                trunk_branch_count,
+                2,
+                f"Expected multiple spokes to branch off the shared trunk in {route.family_id}",
+            )
+
+    def test_different_families_never_share_trunk_cells(self):
+        # Two overlapping families in the same generation corridor must keep separate trunks.
+        layout = {
+            "p1": (1, 0.0),
+            "p2": (1, 2.0),
+            "p3": (1, 1.0),
+            "p4": (1, 3.0),
+            "c1": (0, 0.0),
+            "c2": (0, 2.0),
+            "c3": (0, 1.0),
+            "c4": (0, 3.0),
+        }
+        families = [
+            {
+                "id": "fam_a",
+                "partner1Id": "p1",
+                "partner2Id": "p2",
+                "unionType": "marriage",
+                "kind": "union",
+                "children": [{"childId": "c1"}, {"childId": "c2"}],
+            },
+            {
+                "id": "fam_b",
+                "partner1Id": "p3",
+                "partner2Id": "p4",
+                "unionType": "partnership",
+                "kind": "union",
+                "children": [{"childId": "c3"}, {"childId": "c4"}],
+            },
+        ]
+        positions, cw, ch, cs = _sample_positions(layout, families, scale=1.0)
+        kwargs = dict(
+            card_width=cw,
+            card_height=ch,
+            column_step=cs,
+            grid_step=8.0,
+            clearance=10.0,
+            allow_crossings=True,
+        )
+        cpp_routes = _route_family_connectors(
+            layout, families, positions, _use_cpp=True, **kwargs
+        )
+        py_routes = _route_family_connectors(
+            layout, families, positions, _use_cpp=False, **kwargs
+        )
+        self.assertEqual(cpp_routes, py_routes)
+        route_a, route_b = cpp_routes[0], cpp_routes[1]
+        self.assertNotEqual(route_a.hub[0], route_b.hub[0])
+        for route, other in ((route_a, route_b), (route_b, route_a)):
+            other_hx = other.hub[0]
+            for spoke in route.spokes:
+                self.assertNotEqual(
+                    spoke.points[-1][0],
+                    other_hx,
+                    f"Spoke {spoke.person_id} of {route.family_id} should not terminate on {other.family_id}'s trunk",
+                )
+
+    def test_multi_union_same_side_ports_and_corridor_lanes_avoid_crossings(self):
+        # One person with two unions both below them on overlapping lanes:
+        # optimal lane ordering (fam_lower left, fam_upper right) plus optimal
+        # same-side port ordering routes with 0 crossings in both C++ and Python.
+        layout = {
+            "p_shared": (1, 0.0),
+            "p_partner2": (1, 2.0),
+            "c1": (0, 1.0),
+            "c2": (0, 2.0),
+        }
+        families = [
+            {
+                "id": "fam_upper",
+                "partner1Id": "p_shared",
+                "partner2Id": None,
+                "unionType": "unknown",
+                "kind": "union",
+                "children": [{"childId": "c1"}],
+            },
+            {
+                "id": "fam_lower",
+                "partner1Id": "p_shared",
+                "partner2Id": "p_partner2",
+                "unionType": "marriage",
+                "kind": "union",
+                "children": [{"childId": "c2"}],
+            },
+        ]
+        positions, cw, ch, cs = _sample_positions(layout, families, scale=1.0)
+        kwargs = dict(
+            card_width=cw,
+            card_height=ch,
+            column_step=cs,
+            grid_step=8.0,
+            clearance=10.0,
+            allow_crossings=False,
+        )
+        cpp_routes = _route_family_connectors(
+            layout, families, positions, _use_cpp=True, **kwargs
+        )
+        py_routes = _route_family_connectors(
+            layout, families, positions, _use_cpp=False, **kwargs
+        )
+        self.assertEqual(cpp_routes, py_routes)
+        self.assertEqual(
+            sum(len(s.bridges) for r in cpp_routes for s in r.spokes), 0
+        )
+
     def test_non_overlapping_families_in_same_generation_share_centered_hub_x(self):
         # 6 vertically stacked independent couples in generation 1 -> generation 0.
         layout = {}

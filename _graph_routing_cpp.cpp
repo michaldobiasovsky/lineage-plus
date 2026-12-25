@@ -54,6 +54,14 @@ struct Cell {
     int32_t y;
 };
 
+inline bool cell_less(Cell a, Cell b) noexcept {
+    return (a.x != b.x) ? (a.x < b.x) : (a.y < b.y);
+}
+
+inline bool cell_eq(Cell a, Cell b) noexcept {
+    return a.x == b.x && a.y == b.y;
+}
+
 struct Rect {
     int32_t x0;
     int32_t y0;
@@ -70,6 +78,7 @@ struct Bridge {
 struct SpokeTask {
     Cell start;
     int8_t initial_dir = -1;
+    int32_t family_group = -1;
     std::vector<Cell> candidate_ports;
 };
 
@@ -374,11 +383,18 @@ public:
         out_results.reserve(tasks.size());
         std::vector<Cell> goals;
         std::vector<Cell> path;
+        std::vector<Cell> family_trunk_cells;
+        int32_t current_family_group = -1;
 
         for (size_t task_idx = 0; task_idx < tasks.size(); ++task_idx) {
             const SpokeTask& task = tasks[task_idx];
             if (!in_bounds(task.start.x, task.start.y)) {
                 return static_cast<int32_t>(task_idx);
+            }
+
+            if (task.family_group < 0 || task.family_group != current_family_group) {
+                family_trunk_cells.clear();
+                current_family_group = task.family_group;
             }
 
             path.clear();
@@ -390,6 +406,19 @@ public:
                     !(read_flags(port.x, port.y) & FLAG_OCCUPIED)) {
                     goals.push_back(port);
                 }
+            }
+            for (Cell trunk_cell : family_trunk_cells) {
+                if (trunk_cell.x == task.start.x && trunk_cell.y == task.start.y) {
+                    continue;
+                }
+                if (in_bounds(trunk_cell.x, trunk_cell.y) &&
+                    !(read_flags(trunk_cell.x, trunk_cell.y) & FLAG_CROSSED)) {
+                    goals.push_back(trunk_cell);
+                }
+            }
+            if (goals.size() > 1) {
+                std::sort(goals.begin(), goals.end(), cell_less);
+                goals.erase(std::unique(goals.begin(), goals.end(), cell_eq), goals.end());
             }
 
             if (!goals.empty()) {
@@ -464,10 +493,7 @@ public:
                 if (first_axis == AXIS_NONE) {
                     first_axis = 0;
                 }
-                uint8_t& last_axis = write_crossing_axis(path.back().x, path.back().y);
-                if (last_axis == AXIS_NONE) {
-                    last_axis = 0;
-                }
+                write_crossing_axis(path.back().x, path.back().y) = 0;
                 for (size_t i = 1; i + 1 < path.size(); ++i) {
                     uint8_t before_axis = cell_axis(path[i - 1], path[i]);
                     uint8_t after_axis = cell_axis(path[i], path[i + 1]);
@@ -484,6 +510,21 @@ public:
             for (Cell cell : path) {
                 write_flags(cell.x, cell.y) |=
                     static_cast<uint8_t>(FLAG_OCCUPIED | FLAG_BLOCKED);
+            }
+            if (task.family_group >= 0 && path.size() >= 2) {
+                for (size_t i = 1; i < path.size(); ++i) {
+                    Cell cell = path[i];
+                    if (std::abs(cell.x - task.start.x) < 3) {
+                        continue;
+                    }
+                    if (read_flags(cell.x, cell.y) & FLAG_CROSSED) {
+                        continue;
+                    }
+                    if (path[i - 1].x == cell.x ||
+                        (i + 1 < path.size() && path[i + 1].x == cell.x)) {
+                        family_trunk_cells.push_back(cell);
+                    }
+                }
             }
             result.path = path;
             out_results.push_back(std::move(result));
@@ -599,10 +640,9 @@ private:
             if (compact_goals) {
                 return goal_grid[((y - goal_min_y) << 4) | (x - goal_min_x)] != 0;
             }
-            for (size_t i = 0; i < goal_count; ++i) {
-                if (goal_ptr[i].x == x && goal_ptr[i].y == y) return true;
-            }
-            return false;
+            return std::binary_search(
+                goal_ptr, goal_ptr + goal_count, Cell{x, y}, cell_less
+            );
         };
 
         if (is_goal_cell(start.x, start.y)) {
@@ -933,11 +973,13 @@ PyObject* py_route_spokes(PyObject* /*self*/, PyObject* args) {
             Py_DECREF(entry);
             return nullptr;
         }
-        if (entry_size != 2 && entry_size != 3) {
+        if (entry_size != 2 && entry_size != 3 && entry_size != 4) {
             Py_DECREF(entry);
             PyErr_SetString(
                 PyExc_ValueError,
-                "Each task must be (start_cell, candidate_ports) or (start_cell, initial_dir, candidate_ports)"
+                "Each task must be (start_cell, candidate_ports), "
+                "(start_cell, initial_dir, candidate_ports), or "
+                "(start_cell, initial_dir, candidate_ports, family_group)"
             );
             return nullptr;
         }
@@ -954,7 +996,7 @@ PyObject* py_route_spokes(PyObject* /*self*/, PyObject* args) {
             return nullptr;
         }
         PyObject* ports_obj = nullptr;
-        if (entry_size == 3) {
+        if (entry_size >= 3) {
             PyObject* dir_obj = PySequence_GetItem(entry, 1);
             if (!dir_obj) {
                 Py_DECREF(entry);
@@ -967,6 +1009,20 @@ PyObject* py_route_spokes(PyObject* /*self*/, PyObject* args) {
                 return nullptr;
             }
             task.initial_dir = static_cast<int8_t>(dir_val);
+            if (entry_size == 4) {
+                PyObject* group_obj = PySequence_GetItem(entry, 3);
+                if (!group_obj) {
+                    Py_DECREF(entry);
+                    return nullptr;
+                }
+                long group_val = PyLong_AsLong(group_obj);
+                Py_DECREF(group_obj);
+                if (PyErr_Occurred()) {
+                    Py_DECREF(entry);
+                    return nullptr;
+                }
+                task.family_group = static_cast<int32_t>(group_val);
+            }
             ports_obj = PySequence_GetItem(entry, 2);
         } else {
             task.initial_dir = -1;

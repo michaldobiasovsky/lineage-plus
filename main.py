@@ -713,6 +713,25 @@ def _scroll_pixels_from_wheel(delta: int, num: int, platform: str) -> int:
     return pixels
 
 
+def _virtual_list_visible_range(
+    scroll_top: float,
+    viewport_height: float,
+    row_height: int,
+    total_rows: int,
+    *,
+    overscan: int = 1,
+) -> tuple[int, int]:
+    """Return the half-open ``(start, end)`` row indices visible in a virtualized list."""
+    if total_rows <= 0 or row_height <= 0 or viewport_height <= 0:
+        return 0, 0
+    first = max(0, int(scroll_top // row_height) - overscan)
+    last = min(
+        total_rows,
+        int((scroll_top + viewport_height) // row_height) + 1 + overscan,
+    )
+    return first, max(first, last)
+
+
 def _person_matches_search(
     person: dict[str, Any], query: str, display_name: str
 ) -> bool:
@@ -4963,8 +4982,14 @@ class GenealogyApp(ctk.CTk):
             part for part in (person.get("firstName", ""), person.get("lastName", "")) if part
         ) or t("New person")
 
-    def _ordered_people(self) -> list[tuple[dict[str, Any], int]]:
-        people = self._all_people()
+    def _ordered_people(
+        self, people_list: list[dict[str, Any]] | None = None
+    ) -> list[tuple[dict[str, Any], int]]:
+        people = (
+            {person["id"]: person for person in people_list}
+            if people_list is not None
+            else self._all_people()
+        )
         ordered: list[tuple[dict[str, Any], int]] = []
         seen: set[str] = set()
         children: dict[str, list[str]] = {}
@@ -8280,7 +8305,9 @@ class GenealogyApp(ctk.CTk):
 
         all_families = self.store.list_families()
         lineages = self.store.list_lineages()
-        ordered_people = [person for person, _depth in self._ordered_people()]
+        ordered_people = [
+            person for person, _depth in self._ordered_people(all_people)
+        ]
 
         window = ctk.CTkToplevel(self)
         self.pdf_export_window = window
@@ -8432,134 +8459,325 @@ class GenealogyApp(ctk.CTk):
         scope_var.trace_add("write", update_graph_scope_state)
         update_graph_scope_state()
 
-        # --- Panel 2: Person profiles (1 person per A4 page) ---
+        # --- Panel 2: Person profiles (1 person per A4 page, lazy + virtualized) ---
         profiles_panel = ctk.CTkFrame(body, fg_color="transparent")
         profiles_panel.grid_columnconfigure(0, weight=1)
         profiles_panel.grid_rowconfigure(3, weight=1)
 
-        ctk.CTkLabel(
-            profiles_panel,
-            text=t(
-                "Exports detailed information and photos for each selected person "
-                "(one person per A4 page)."
-            ),
-            text_color="gray",
-            anchor="w",
-            justify="left",
-            wraplength=540,
-        ).grid(row=0, column=0, pady=(0, 8), sticky="ew")
+        selected_ids: set[str] = {p["id"] for p in ordered_people}
+        profiles_built = False
 
-        search_var = ctk.StringVar(value="")
-        search_entry = ctk.CTkEntry(
-            profiles_panel,
-            textvariable=search_var,
-            placeholder_text=t("Search person…"),
-        )
-        search_entry.grid(row=1, column=0, pady=(0, 8), sticky="ew")
+        def ensure_profiles_panel() -> None:
+            nonlocal profiles_built
+            if profiles_built:
+                return
+            profiles_built = True
 
-        prof_toolbar = ctk.CTkFrame(profiles_panel, fg_color="transparent")
-        prof_toolbar.grid(row=2, column=0, pady=(0, 6), sticky="ew")
-        prof_toolbar.grid_columnconfigure(3, weight=1)
-
-        selected_count_label = ctk.CTkLabel(
-            prof_toolbar, text="", text_color="gray", anchor="e"
-        )
-        selected_count_label.grid(row=0, column=3, sticky="e")
-
-        people_scroll = ctk.CTkScrollableFrame(profiles_panel)
-        people_scroll.grid(row=3, column=0, sticky="nsew")
-        people_scroll.grid_columnconfigure(1, weight=1)
-
-        lineage_color_map = self._lineage_colors()
-        person_vars: dict[str, ctk.BooleanVar] = {
-            p["id"]: ctk.BooleanVar(value=True) for p in ordered_people
-        }
-        person_rows_widgets: list[tuple[dict[str, Any], ctk.CTkFrame]] = []
-
-        def refresh_selected_count() -> None:
-            chosen = sum(1 for var in person_vars.values() if var.get())
-            selected_count_label.configure(
+            ctk.CTkLabel(
+                profiles_panel,
                 text=t(
-                    "Selected: {selected} / {total}",
-                    selected=chosen,
-                    total=len(ordered_people),
+                    "Exports detailed information and photos for each selected person "
+                    "(one person per A4 page)."
+                ),
+                text_color="gray",
+                anchor="w",
+                justify="left",
+                wraplength=540,
+            ).grid(row=0, column=0, pady=(0, 8), sticky="ew")
+
+            search_var = ctk.StringVar(value="")
+            search_entry = ctk.CTkEntry(
+                profiles_panel,
+                textvariable=search_var,
+                placeholder_text=t("Search person…"),
+            )
+            search_entry.grid(row=1, column=0, pady=(0, 8), sticky="ew")
+
+            prof_toolbar = ctk.CTkFrame(profiles_panel, fg_color="transparent")
+            prof_toolbar.grid(row=2, column=0, pady=(0, 6), sticky="ew")
+            prof_toolbar.grid_columnconfigure(3, weight=1)
+
+            selected_count_label = ctk.CTkLabel(
+                prof_toolbar, text="", text_color="gray", anchor="e"
+            )
+            selected_count_label.grid(row=0, column=3, sticky="e")
+
+            list_container = ctk.CTkFrame(profiles_panel, corner_radius=8)
+            list_container.grid(row=3, column=0, sticky="nsew")
+            list_container.grid_columnconfigure(0, weight=1)
+            list_container.grid_rowconfigure(0, weight=1)
+
+            dark = ctk.get_appearance_mode().lower() == "dark"
+            bg_color = "#2b2b2b" if dark else "#f2f2f2"
+            hover_color = "#363b42" if dark else "#e3e8ee"
+            text_color = "#dce4ee" if dark else "#1c242b"
+            box_border = "#8b949e" if dark else "#6b7280"
+            box_fill = "#1f6aa5"
+            check_color = "#ffffff"
+
+            dscale = self._effective_display_scale()
+            row_h = max(28, round(32 * dscale))
+            font_family = self._canvas_font_family()
+            font_size = max(10, round(11.5 * dscale))
+            row_font = (font_family, font_size)
+
+            lineage_color_map = self._lineage_colors()
+            # Precompute lightweight row metadata once (no per-person Tk widgets).
+            all_entries: list[tuple[str, str, str, str]] = []
+            for person in ordered_people:
+                pid = person["id"]
+                lcolor = lineage_color_map.get(
+                    person.get("lineage") or "other", "#7c7265"
                 )
-            )
-
-        for idx, person in enumerate(ordered_people):
-            row_frame = ctk.CTkFrame(people_scroll, fg_color="transparent")
-            row_frame.grid(row=idx, column=0, columnspan=2, sticky="ew", pady=2)
-            row_frame.grid_columnconfigure(1, weight=1)
-            lcolor = lineage_color_map.get(person.get("lineage") or "other", "#7c7265")
-            dot = ctk.CTkFrame(
-                row_frame, width=12, height=12, corner_radius=6, fg_color=lcolor
-            )
-            dot.grid(row=0, column=0, padx=(6, 8), pady=4)
-            dot.grid_propagate(False)
-            years = " – ".join(
-                v for v in (person.get("birth"), person.get("death")) if v
-            )
-            caption = self._display_name(person) + (f"  ·  {years}" if years else "")
-            ctk.CTkCheckBox(
-                row_frame,
-                text=caption,
-                variable=person_vars[person["id"]],
-                command=refresh_selected_count,
-            ).grid(row=0, column=1, padx=(0, 8), pady=2, sticky="w")
-            person_rows_widgets.append((person, row_frame))
-
-        def filter_person_rows(*_args: Any) -> None:
-            query = search_var.get().strip().casefold()
-            for person, row_frame in person_rows_widgets:
+                years = " – ".join(
+                    v for v in (person.get("birth"), person.get("death")) if v
+                )
+                caption = self._display_name(person) + (
+                    f"  ·  {years}" if years else ""
+                )
                 searchable = " ".join(
                     str(person.get(f) or "")
                     for f in ("firstName", "lastName", "maidenName", "birth", "death")
                 ).casefold()
-                if not query or query in searchable:
-                    row_frame.grid()
+                all_entries.append((pid, caption, lcolor, searchable))
+
+            filtered_entries: list[tuple[str, str, str, str]] = list(all_entries)
+            hovered_index: int | None = None
+
+            people_canvas = tk.Canvas(
+                list_container,
+                bg=bg_color,
+                highlightthickness=0,
+                bd=0,
+                yscrollincrement=1,
+            )
+            people_canvas.grid(row=0, column=0, padx=(6, 0), pady=6, sticky="nsew")
+
+            last_scrollregion: tuple[int, int] | None = None
+            redrawing_list = False
+
+            def redraw_people_list() -> None:
+                nonlocal last_scrollregion, redrawing_list
+                if redrawing_list or not people_canvas.winfo_exists():
+                    return
+                redrawing_list = True
+                try:
+                    width = max(120, people_canvas.winfo_width())
+                    height = max(1, people_canvas.winfo_height())
+                    total_h = max(height, len(filtered_entries) * row_h)
+                    region = (width, total_h)
+                    if region != last_scrollregion:
+                        last_scrollregion = region
+                        people_canvas.configure(scrollregion=(0, 0, width, total_h))
+                    top_y = people_canvas.canvasy(0)
+                    start_idx, end_idx = _virtual_list_visible_range(
+                        top_y, height, row_h, len(filtered_entries)
+                    )
+                    people_canvas.delete("all")
+                    dot_r = max(4, round(5 * dscale))
+                    dot_cx = max(12, round(14 * dscale))
+                    cb_size = max(15, round(18 * dscale))
+                    cb_x0 = dot_cx + dot_r + max(10, round(12 * dscale))
+                    cb_x1 = cb_x0 + cb_size
+                    text_x = cb_x1 + max(9, round(11 * dscale))
+                    for idx in range(start_idx, end_idx):
+                        pid, caption, lcolor, _searchable = filtered_entries[idx]
+                        y0 = idx * row_h
+                        ym = y0 + row_h / 2.0
+                        if idx == hovered_index:
+                            people_canvas.create_rectangle(
+                                0,
+                                y0,
+                                width,
+                                y0 + row_h,
+                                fill=hover_color,
+                                outline="",
+                            )
+                        people_canvas.create_oval(
+                            dot_cx - dot_r,
+                            ym - dot_r,
+                            dot_cx + dot_r,
+                            ym + dot_r,
+                            fill=lcolor,
+                            outline="",
+                        )
+                        cb_y0 = ym - cb_size / 2.0
+                        cb_y1 = ym + cb_size / 2.0
+                        checked = pid in selected_ids
+                        people_canvas.create_rectangle(
+                            cb_x0,
+                            cb_y0,
+                            cb_x1,
+                            cb_y1,
+                            fill=box_fill if checked else "",
+                            outline=box_fill if checked else box_border,
+                            width=max(1.5, 1.8 * dscale),
+                        )
+                        if checked:
+                            people_canvas.create_line(
+                                cb_x0 + cb_size * 0.22,
+                                ym + cb_size * 0.02,
+                                cb_x0 + cb_size * 0.44,
+                                cb_y1 - cb_size * 0.24,
+                                cb_x1 - cb_size * 0.20,
+                                cb_y0 + cb_size * 0.24,
+                                fill=check_color,
+                                width=max(1.8, 2.2 * dscale),
+                                capstyle=tk.ROUND,
+                                joinstyle=tk.ROUND,
+                            )
+                        people_canvas.create_text(
+                            text_x,
+                            ym,
+                            text=caption,
+                            anchor="w",
+                            fill=text_color,
+                            font=row_font,
+                        )
+                finally:
+                    redrawing_list = False
+
+            def on_scrollbar(*args: Any) -> None:
+                people_canvas.yview(*args)
+                redraw_people_list()
+
+            people_scrollbar = ctk.CTkScrollbar(
+                list_container, command=on_scrollbar
+            )
+            people_scrollbar.grid(row=0, column=1, padx=(2, 4), pady=6, sticky="ns")
+
+            def on_yscroll(first: str, last: str) -> None:
+                people_scrollbar.set(first, last)
+                redraw_people_list()
+
+            people_canvas.configure(yscrollcommand=on_yscroll)
+
+            def refresh_selected_count() -> None:
+                selected_count_label.configure(
+                    text=t(
+                        "Selected: {selected} / {total}",
+                        selected=len(selected_ids),
+                        total=len(ordered_people),
+                    )
+                )
+
+            def on_click(event: tk.Event) -> None:
+                cy = people_canvas.canvasy(event.y)
+                idx = int(cy // row_h)
+                if 0 <= idx < len(filtered_entries):
+                    pid = filtered_entries[idx][0]
+                    if pid in selected_ids:
+                        selected_ids.remove(pid)
+                    else:
+                        selected_ids.add(pid)
+                    refresh_selected_count()
+                    redraw_people_list()
+
+            def on_motion(event: tk.Event) -> None:
+                nonlocal hovered_index
+                cy = people_canvas.canvasy(event.y)
+                idx = int(cy // row_h)
+                new_hover = idx if 0 <= idx < len(filtered_entries) else None
+                if new_hover != hovered_index:
+                    hovered_index = new_hover
+                    redraw_people_list()
+
+            def on_leave(_event: tk.Event) -> None:
+                nonlocal hovered_index
+                if hovered_index is not None:
+                    hovered_index = None
+                    redraw_people_list()
+
+            def on_wheel(event: tk.Event) -> str:
+                pixels_y = _scroll_pixels_from_wheel(
+                    getattr(event, "delta", 0),
+                    getattr(event, "num", 0),
+                    sys.platform,
+                )
+                if pixels_y and people_canvas.yview() != (0.0, 1.0):
+                    people_canvas.yview_scroll(pixels_y, "units")
+                    redraw_people_list()
+                return "break"
+
+            def on_touchpad(event: tk.Event) -> str:
+                _dx, dy = _decode_touchpad_scroll(getattr(event, "delta", 0))
+                if dy and people_canvas.yview() != (0.0, 1.0):
+                    people_canvas.yview_scroll(-dy, "units")
+                    redraw_people_list()
+                return "break"
+
+            people_canvas.bind("<Button-1>", on_click)
+            people_canvas.bind("<Motion>", on_motion)
+            people_canvas.bind("<Leave>", on_leave)
+            people_canvas.bind("<Configure>", lambda _e: redraw_people_list())
+            people_canvas.bind("<MouseWheel>", on_wheel)
+            people_canvas.bind("<Button-4>", on_wheel)
+            people_canvas.bind("<Button-5>", on_wheel)
+            try:
+                people_canvas.bind("<TouchpadScroll>", on_touchpad)
+            except tk.TclError:
+                pass
+
+            def filter_person_rows(*_args: Any) -> None:
+                nonlocal filtered_entries, hovered_index
+                query = search_var.get().strip().casefold()
+                if not query:
+                    filtered_entries = list(all_entries)
                 else:
-                    row_frame.grid_remove()
+                    filtered_entries = [
+                        entry for entry in all_entries if query in entry[3]
+                    ]
+                hovered_index = None
+                people_canvas.yview_moveto(0.0)
+                redraw_people_list()
 
-        search_var.trace_add("write", filter_person_rows)
+            search_var.trace_add("write", filter_person_rows)
 
-        def set_people_selection(predicate: Callable[[dict[str, Any]], bool]) -> None:
-            for person in ordered_people:
-                person_vars[person["id"]].set(predicate(person))
+            def set_people_selection(
+                predicate: Callable[[dict[str, Any]], bool]
+            ) -> None:
+                selected_ids.clear()
+                selected_ids.update(
+                    p["id"] for p in ordered_people if predicate(p)
+                )
+                refresh_selected_count()
+                redraw_people_list()
+
+            ctk.CTkButton(
+                prof_toolbar,
+                text=t("Select all"),
+                width=96,
+                command=lambda: set_people_selection(lambda _p: True),
+            ).grid(row=0, column=0, padx=(0, 6))
+            ctk.CTkButton(
+                prof_toolbar,
+                text=t("Clear all"),
+                width=96,
+                fg_color="transparent",
+                border_width=1,
+                text_color=("gray10", "gray90"),
+                command=lambda: set_people_selection(lambda _p: False),
+            ).grid(row=0, column=1, padx=(0, 6))
+            ctk.CTkButton(
+                prof_toolbar,
+                text=t("Visible in graph"),
+                width=128,
+                fg_color="transparent",
+                border_width=1,
+                text_color=("gray10", "gray90"),
+                command=lambda: set_people_selection(
+                    lambda p: p["id"] in self.graph_positions
+                ),
+            ).grid(row=0, column=2, padx=(0, 6))
             refresh_selected_count()
-
-        ctk.CTkButton(
-            prof_toolbar,
-            text=t("Select all"),
-            width=96,
-            command=lambda: set_people_selection(lambda _p: True),
-        ).grid(row=0, column=0, padx=(0, 6))
-        ctk.CTkButton(
-            prof_toolbar,
-            text=t("Clear all"),
-            width=96,
-            fg_color="transparent",
-            border_width=1,
-            text_color=("gray10", "gray90"),
-            command=lambda: set_people_selection(lambda _p: False),
-        ).grid(row=0, column=1, padx=(0, 6))
-        ctk.CTkButton(
-            prof_toolbar,
-            text=t("Visible in graph"),
-            width=128,
-            fg_color="transparent",
-            border_width=1,
-            text_color=("gray10", "gray90"),
-            command=lambda: set_people_selection(
-                lambda p: p["id"] in self.graph_positions
-            ),
-        ).grid(row=0, column=2, padx=(0, 6))
-        refresh_selected_count()
+            window.after_idle(redraw_people_list)
 
         def switch_mode(label: str) -> None:
             if label == mode_graph_label:
                 profiles_panel.grid_forget()
                 graph_panel.grid(row=0, column=0, sticky="nsew")
             else:
+                ensure_profiles_panel()
                 graph_panel.grid_forget()
                 profiles_panel.grid(row=0, column=0, sticky="nsew")
 
@@ -8651,7 +8869,7 @@ class GenealogyApp(ctk.CTk):
 
             # Person profiles export (1 person per A4 page).
             chosen_people = [
-                p for p in ordered_people if person_vars[p["id"]].get()
+                p for p in ordered_people if p["id"] in selected_ids
             ]
             if not chosen_people:
                 messagebox.showwarning(

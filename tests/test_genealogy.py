@@ -586,7 +586,7 @@ class GraphRoutingTests(unittest.TestCase):
         )
 
         segments = [
-            (spoke.person_id, first, second)
+            (route.family_id, spoke.person_id, spoke.points[-1], first, second)
             for route in routes
             for spoke in route.spokes
             for first, second in zip(spoke.points, spoke.points[1:])
@@ -594,10 +594,10 @@ class GraphRoutingTests(unittest.TestCase):
         self.assertEqual(sum(len(route.spokes) for route in routes), 5)
         for index, first in enumerate(segments):
             for second in segments[index + 1:]:
-                if first[0] != second[0]:
+                if first[1] != second[1]:
                     self.assertFalse(
-                        _segments_intersect(first[1], first[2], second[1], second[2]),
-                        f"Connectors intersect: {first} and {second}",
+                        _segments_conflict(first, second),
+                        f"Connectors illegally intersect: {first} and {second}",
                     )
 
     def test_three_siblings_share_a_family_without_crossing_connectors(self):
@@ -643,7 +643,7 @@ class GraphRoutingTests(unittest.TestCase):
         )
 
         segments = [
-            (route.family_id, spoke.person_id, first, second)
+            (route.family_id, spoke.person_id, spoke.points[-1], first, second)
             for route in routes
             for spoke in route.spokes
             for first, second in zip(spoke.points, spoke.points[1:])
@@ -653,8 +653,8 @@ class GraphRoutingTests(unittest.TestCase):
             for second in segments[index + 1:]:
                 if first[:2] != second[:2]:
                     self.assertFalse(
-                        _segments_intersect(first[2], first[3], second[2], second[3]),
-                        f"Connectors intersect: {first} and {second}",
+                        _segments_conflict(first, second),
+                        f"Connectors illegally intersect: {first} and {second}",
                     )
 
     def test_deep_siblings_add_vertical_space_and_route_without_crossings(self):
@@ -704,7 +704,7 @@ class GraphRoutingTests(unittest.TestCase):
         )
 
         segments = [
-            (route.family_id, spoke.person_id, first, second)
+            (route.family_id, spoke.person_id, spoke.points[-1], first, second)
             for route in routes
             for spoke in route.spokes
             for first, second in zip(spoke.points, spoke.points[1:])
@@ -714,8 +714,8 @@ class GraphRoutingTests(unittest.TestCase):
             for second in segments[index + 1:]:
                 if first[:2] != second[:2]:
                     self.assertFalse(
-                        _segments_intersect(first[2], first[3], second[2], second[3]),
-                        f"Connectors intersect: {first} and {second}",
+                        _segments_conflict(first, second),
+                        f"Connectors illegally intersect: {first} and {second}",
                     )
 
     def test_multiple_partners_split_above_and_below_without_wrapping_cards(self):
@@ -888,6 +888,309 @@ class GraphRoutingTests(unittest.TestCase):
             0,
         )
 
+    def test_ancestor_siblings_with_own_families_place_outward_without_crossings(self):
+        # Father (karel) has siblings (ladislav with partner+children, bohdan)
+        # while co-parent (aloisie) sits below him. Siblings must expand above
+        # karel with ladislav's spouse outward so karel+aloisie never cross them.
+        people = [
+            {"id": pid}
+            for pid in (
+                "root",
+                "karel",
+                "aloisie",
+                "gp_f",
+                "gp_m",
+                "ladislav",
+                "anna",
+                "anna_dad",
+                "milada",
+                "svatava",
+                "bohdan",
+            )
+        ]
+        families = [
+            {
+                "id": "f_gp",
+                "partner1Id": "gp_f",
+                "partner1Role": "father",
+                "partner2Id": "gp_m",
+                "partner2Role": "mother",
+                "children": [
+                    {"childId": "karel"},
+                    {"childId": "ladislav"},
+                    {"childId": "bohdan"},
+                ],
+            },
+            {
+                "id": "f_karel",
+                "partner1Id": "karel",
+                "partner1Role": "father",
+                "partner2Id": "aloisie",
+                "partner2Role": "mother",
+                "children": [{"childId": "root"}],
+            },
+            {
+                "id": "f_ladislav",
+                "partner1Id": "ladislav",
+                "partner1Role": "father",
+                "partner2Id": "anna",
+                "partner2Role": "mother",
+                "children": [{"childId": "milada"}, {"childId": "svatava"}],
+            },
+            {
+                "id": "f_anna_dad",
+                "partner1Id": "anna_dad",
+                "partner1Role": "father",
+                "partner2Id": None,
+                "children": [{"childId": "anna"}],
+            },
+        ]
+        for root_id in ("root", "milada", "karel"):
+            layout = build_graph_layout(people, root_id, families)
+            # No sibling sits between karel and aloisie.
+            lo = min(layout["karel"][1], layout["aloisie"][1])
+            hi = max(layout["karel"][1], layout["aloisie"][1])
+            for sibling_id in ("ladislav", "anna", "bohdan"):
+                self.assertFalse(
+                    lo < layout[sibling_id][1] < hi,
+                    f"{sibling_id} wedged between karel and aloisie (root={root_id})",
+                )
+            column_step, card_height, row_step = graph_routing_dimensions(layout, families)
+            max_generation = max(generation for generation, _row in layout.values())
+            positions = {
+                person_id: (
+                    48 + (max_generation - generation) * column_step + 135,
+                    48 + row * row_step + card_height / 2,
+                )
+                for person_id, (generation, row) in layout.items()
+            }
+            routes = route_family_connectors(
+                layout,
+                families,
+                positions,
+                card_width=270,
+                card_height=card_height,
+                column_step=column_step,
+                grid_step=8,
+                clearance=10,
+            )
+            self.assertEqual(
+                sum(len(spoke.bridges) for route in routes for spoke in route.spokes),
+                0,
+                f"Expected 0 crossings for root={root_id}",
+            )
+
+    def test_descendant_inlaw_ancestors_do_not_interleave_or_force_crossings(self):
+        # Viewing an ancestor (karel) whose child married jiri, while jiri has a
+        # multi-generation ancestor tree reaching back to karel's generation and older.
+        people = [
+            {"id": pid}
+            for pid in (
+                "karel",
+                "aloisie",
+                "k_dad",
+                "k_mom",
+                "k_gdad",
+                "k_gmom",
+                "bohdana",
+                "jiri",
+                "j_dad",
+                "j_mom",
+                "j_gdad",
+                "j_gmom",
+            )
+        ]
+        families = [
+            {
+                "id": "f_k_gp",
+                "partner1Id": "k_gdad",
+                "partner1Role": "father",
+                "partner2Id": "k_gmom",
+                "partner2Role": "mother",
+                "children": [{"childId": "k_dad"}],
+            },
+            {
+                "id": "f_k_p",
+                "partner1Id": "k_dad",
+                "partner1Role": "father",
+                "partner2Id": "k_mom",
+                "partner2Role": "mother",
+                "children": [{"childId": "karel"}],
+            },
+            {
+                "id": "f_karel",
+                "partner1Id": "karel",
+                "partner1Role": "father",
+                "partner2Id": "aloisie",
+                "partner2Role": "mother",
+                "children": [{"childId": "bohdana"}],
+            },
+            {
+                "id": "f_bohdana",
+                "partner1Id": "jiri",
+                "partner1Role": "father",
+                "partner2Id": "bohdana",
+                "partner2Role": "mother",
+                "children": [],
+            },
+            {
+                "id": "f_j_p",
+                "partner1Id": "j_dad",
+                "partner1Role": "father",
+                "partner2Id": "j_mom",
+                "partner2Role": "mother",
+                "children": [{"childId": "jiri"}],
+            },
+            {
+                "id": "f_j_gp",
+                "partner1Id": "j_gdad",
+                "partner1Role": "father",
+                "partner2Id": "j_gmom",
+                "partner2Role": "mother",
+                "children": [{"childId": "j_dad"}],
+            },
+        ]
+        layout = build_graph_layout(people, "karel", families)
+        # Karel and Aloisie stay completely above Jiri's parents in gen 0.
+        self.assertLess(max(layout["karel"][1], layout["aloisie"][1]), min(layout["j_dad"][1], layout["j_mom"][1]))
+        column_step, card_height, row_step = graph_routing_dimensions(layout, families)
+        max_generation = max(generation for generation, _row in layout.values())
+        positions = {
+            person_id: (
+                48 + (max_generation - generation) * column_step + 135,
+                48 + row * row_step + card_height / 2,
+            )
+            for person_id, (generation, row) in layout.items()
+        }
+        routes = route_family_connectors(
+            layout,
+            families,
+            positions,
+            card_width=270,
+            card_height=card_height,
+            column_step=column_step,
+            grid_step=8,
+            clearance=10,
+        )
+        self.assertEqual(
+            sum(len(spoke.bridges) for route in routes for spoke in route.spokes),
+            0,
+        )
+
+    def test_siblings_stay_adjacent_between_parent_side_branch_cousins(self):
+        # Root (michal) and sibling (jana) must stay right next to each other
+        # between father's side-branch cousins (above) and mother's side-branch
+        # cousins (below), never pushed past cousins to the opposite side.
+        for with_partner in (False, True):
+            people = [
+                {"id": pid}
+                for pid in (
+                    "michal",
+                    "jana",
+                    "petr",
+                    "sylva",
+                    "p_dad",
+                    "p_mom",
+                    "p_uncle",
+                    "cousin_p1",
+                    "cousin_p2",
+                    "cousin_p3",
+                    "s_dad",
+                    "s_mom",
+                    "s_aunt",
+                    "cousin_s1",
+                    "cousin_s2",
+                    "cousin_s3",
+                )
+            ]
+            families = [
+                {
+                    "id": "f_ps",
+                    "partner1Id": "petr",
+                    "partner1Role": "father",
+                    "partner2Id": "sylva",
+                    "partner2Role": "mother",
+                    "children": [{"childId": "michal"}, {"childId": "jana"}],
+                },
+                {
+                    "id": "f_p_gp",
+                    "partner1Id": "p_dad",
+                    "partner1Role": "father",
+                    "partner2Id": "p_mom",
+                    "partner2Role": "mother",
+                    "children": [{"childId": "petr"}, {"childId": "p_uncle"}],
+                },
+                {
+                    "id": "f_uncle",
+                    "partner1Id": "p_uncle",
+                    "partner2Id": None,
+                    "children": [
+                        {"childId": "cousin_p1"},
+                        {"childId": "cousin_p2"},
+                        {"childId": "cousin_p3"},
+                    ],
+                },
+                {
+                    "id": "f_s_gp",
+                    "partner1Id": "s_dad",
+                    "partner1Role": "father",
+                    "partner2Id": "s_mom",
+                    "partner2Role": "mother",
+                    "children": [{"childId": "sylva"}, {"childId": "s_aunt"}],
+                },
+                {
+                    "id": "f_aunt",
+                    "partner1Id": "s_aunt",
+                    "partner2Id": None,
+                    "children": [
+                        {"childId": "cousin_s1"},
+                        {"childId": "cousin_s2"},
+                        {"childId": "cousin_s3"},
+                    ],
+                },
+            ]
+            if with_partner:
+                people.append({"id": "m_partner"})
+                families.append(
+                    {
+                        "id": "f_mp",
+                        "partner1Id": "michal",
+                        "partner2Id": "m_partner",
+                        "children": [],
+                    }
+                )
+            layout = build_graph_layout(people, "michal", families)
+            self.assertAlmostEqual(
+                abs(layout["michal"][1] - layout["jana"][1]),
+                1.2,
+                places=3,
+                msg=f"Siblings michal and jana drifted apart (with_partner={with_partner})",
+            )
+            column_step, card_height, row_step = graph_routing_dimensions(layout, families)
+            max_generation = max(generation for generation, _row in layout.values())
+            positions = {
+                person_id: (
+                    48 + (max_generation - generation) * column_step + 135,
+                    48 + row * row_step + card_height / 2,
+                )
+                for person_id, (generation, row) in layout.items()
+            }
+            routes = route_family_connectors(
+                layout,
+                families,
+                positions,
+                card_width=270,
+                card_height=card_height,
+                column_step=column_step,
+                grid_step=8,
+                clearance=10,
+            )
+            self.assertEqual(
+                sum(len(spoke.bridges) for route in routes for spoke in route.spokes),
+                0,
+                f"Expected 0 crossings (with_partner={with_partner})",
+            )
+
 
 def _segments_intersect(
     first_start: tuple[float, float],
@@ -925,6 +1228,43 @@ def _segments_intersect(
         <= vertical_start[0]
         <= max(horizontal_start[0], horizontal_end[0])
     )
+
+
+def _segments_conflict(
+    first: tuple[str, str, tuple[float, float], tuple[float, float], tuple[float, float]],
+    second: tuple[str, str, tuple[float, float], tuple[float, float], tuple[float, float]],
+) -> bool:
+    """Return True if two spoke segments cross or overlap illegally.
+
+    Same-family spokes may meet cleanly at a single trunk junction point where
+    one spoke terminates onto another spoke's shared vertical trunk, but never
+    overlap along a segment or cross through each other. Different-family spokes
+    may not intersect at all.
+    """
+    fam_a, _person_a, term_a, a0, a1 = first
+    fam_b, _person_b, term_b, b0, b1 = second
+    if not _segments_intersect(a0, a1, b0, b1):
+        return False
+    if fam_a != fam_b:
+        return True
+    if a0[0] == a1[0] and b0[0] == b1[0]:
+        lo = max(min(a0[1], a1[1]), min(b0[1], b1[1]))
+        hi = min(max(a0[1], a1[1]), max(b0[1], b1[1]))
+        if lo < hi:
+            return True
+        point = (a0[0], lo)
+        return point != term_a and point != term_b
+    if a0[1] == a1[1] and b0[1] == b1[1]:
+        lo = max(min(a0[0], a1[0]), min(b0[0], b1[0]))
+        hi = min(max(a0[0], a1[0]), max(b0[0], b1[0]))
+        if lo < hi:
+            return True
+        point = (lo, a0[1])
+        return point != term_a and point != term_b
+    vx = a0[0] if a0[0] == a1[0] else b0[0]
+    hy = b0[1] if a0[0] == a1[0] else a0[1]
+    point = (vx, hy)
+    return point != term_a and point != term_b
 
 
 class GenealogyStoreTests(unittest.TestCase):

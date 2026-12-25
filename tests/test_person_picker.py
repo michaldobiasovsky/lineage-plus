@@ -910,6 +910,41 @@ class UiScalingTests(unittest.TestCase):
             partner_route.hub[0] + hub_half + data["margin"] - 0.1,
         )
 
+    def test_virtual_list_visible_range_and_pdf_dialog_avoids_per_person_checkboxes(self):
+        import ast
+        from main import _virtual_list_visible_range
+
+        self.assertEqual(_virtual_list_visible_range(0, 320, 32, 0), (0, 0))
+        self.assertEqual(_virtual_list_visible_range(0, 320, 32, 1000), (0, 12))
+        self.assertEqual(_virtual_list_visible_range(3200, 320, 32, 1000), (99, 112))
+        self.assertEqual(_virtual_list_visible_range(31900, 320, 32, 1000), (995, 1000))
+
+        # Regression guard: the Person profiles tab in _export_pdf must not instantiate
+        # per-person CTkCheckBox widgets (which froze dialog startup for ~1s on 150+ people).
+        main_source = (Path(__file__).resolve().parent.parent / "main.py").read_text(
+            encoding="utf-8"
+        )
+        tree = ast.parse(main_source)
+        export_fn = next(
+            node
+            for node in ast.walk(tree)
+            if isinstance(node, ast.FunctionDef) and node.name == "_export_graph_pdf"
+        )
+        profiles_fn = next(
+            node
+            for node in ast.walk(export_fn)
+            if isinstance(node, ast.FunctionDef)
+            and node.name == "ensure_profiles_panel"
+        )
+        checkbox_calls = [
+            node
+            for node in ast.walk(profiles_fn)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "CTkCheckBox"
+        ]
+        self.assertEqual(checkbox_calls, [])
+
 
 if __name__ == "__main__":
     unittest.main()
