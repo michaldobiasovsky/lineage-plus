@@ -1,0 +1,51 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>net.dobiasovsky.lineageplus</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT</project_license>
+  <name>Lineage+</name>
+  <name xml:lang="cs">Rodokmen+</name>
+  <developer id="net.dobiasovsky">
+    <name>Michal Dobiášovský</name>
+  </developer>
+
+  <summary>Local desktop family tree editor and PDF exporter</summary>
+  <summary xml:lang="cs">Lokální editor rodokmenů s exportem do PDF</summary>
+
+  <description>
+    <p>
+      Lineage+ is a fast, offline-first desktop application for building, exploring,
+      and exporting family trees. All records, relationships, events, lineages, and
+      photos are stored in standalone .lineage (and legacy .rodokmen) files.
+    </p>
+    <p xml:lang="cs">
+      Rodokmen+ je rychlá lokální desktopová aplikace pro tvorbu, prohlížení a export
+      rodokmenů do PDF. Všechny osoby, vztahy, události, rodové linie i fotografie se
+      ukládají do samostatných souborů .lineage (a starších .rodokmen).
+    </p>
+    <ul>
+      <li>Interactive zoomable family tree graph with minimap and branch folding</li>
+      <li>Shared-trunk collision-free connector routing accelerated in C++17</li>
+      <li>A0 full-tree PDF export and per-person A4 profile sheets with photos</li>
+      <li>English and Czech user interface with dark and light themes</li>
+    </ul>
+  </description>
+
+  <launchable type="desktop-id">net.dobiasovsky.lineageplus.desktop</launchable>
+
+  <provides>
+    <binary>lineage-plus</binary>
+    <mediatype>application/x-lineage-plus</mediatype>
+    <mediatype>application/x-rodokmen</mediatype>
+  </provides>
+
+  <url type="homepage">https://github.com/michaldobiasovsky/lineage-plus</url>
+  <url type="bugtracker">https://github.com/michaldobiasovsky/lineage-plus/issues</url>
+  <url type="vcs-browser">https://github.com/michaldobiasovsky/lineage-plus</url>
+
+  <releases>
+    <release version="0.0.13" date="2026-12-25" />
+  </releases>
+
+  <content_rating type="oars-1.1" />
+</component>

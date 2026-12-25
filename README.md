@@ -37,6 +37,25 @@ python build_native.py     # optional: builds the C++17 graph routing extension
 python main.py
 ```
 
+## Installing via Flatpak (Linux)
+
+```bash
+flatpak install https://flatpak.dobiasovsky.net/net.dobiasovsky.lineageplus.flatpakref
+```
+
+Or add the repository once and install from it:
+
+```bash
+flatpak remote-add --if-not-exists dobiasovsky-apps https://flatpak.dobiasovsky.net/dobiasovsky-apps.flatpakrepo
+flatpak install dobiasovsky-apps net.dobiasovsky.lineageplus
+```
+
+## Building a Flatpak bundle
+
+```bash
+python build_flatpak.py
+```
+
 ## Building a Fedora RPM
 
 ```bash

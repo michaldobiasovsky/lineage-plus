@@ -156,8 +156,68 @@ jobs:
             dist/lineage-plus-${{ inputs.version }}-1.x86_64.rpm.sha256
           if-no-files-found: error
 
+  build-flatpak:
+    needs: validate
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Install Flatpak tooling
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y flatpak flatpak-builder ostree appstream
+          flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
+
+      - name: Stamp release version
+        run: |
+          python3 -c '
+          import re
+          from pathlib import Path
+          p = Path("version.py")
+          p.write_text(
+              re.sub(r"APP_VERSION\s*=\s*\"[^\"]*\"", "APP_VERSION = \"${{ inputs.version }}\"", p.read_text(encoding="utf-8")),
+              encoding="utf-8",
+          )
+          '
+
+      - name: Build and verify Flatpak bundle
+        run: |
+          flatpak-builder \
+            --user \
+            --install-deps-from=flathub \
+            --repo=flatpak-repo \
+            --force-clean \
+            build-flatpak \
+            packaging/flatpak/net.dobiasovsky.lineageplus.yaml
+
+          flatpak build build-flatpak python3 -c "
+          import sys
+          sys.path.insert(0, '/app/lib/lineage-plus')
+          import tkinter, customtkinter, PIL, PIL.ImageTk, reportlab, graph_routing, version
+          assert graph_routing.USING_CPP_ROUTING, 'C++ routing extension did not load'
+          assert version.APP_VERSION == '${{ inputs.version }}'
+          "
+
+          mkdir -p dist
+          bundle="dist/LineagePlus-${{ inputs.version }}-Linux-x86_64.flatpak"
+          flatpak build-bundle flatpak-repo "$bundle" net.dobiasovsky.lineageplus master \
+            --runtime-repo=https://dl.flathub.org/repo/flathub.flatpakrepo
+          (cd dist && sha256sum "$(basename "$bundle")" > "$(basename "$bundle").sha256")
+          cp packaging/flatpak/net.dobiasovsky.lineageplus.flatpakref dist/
+
+      - name: Upload Flatpak release assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-flatpak
+          path: |
+            dist/LineagePlus-${{ inputs.version }}-Linux-x86_64.flatpak
+            dist/LineagePlus-${{ inputs.version }}-Linux-x86_64.flatpak.sha256
+            dist/net.dobiasovsky.lineageplus.flatpakref
+          if-no-files-found: error
+
   publish-release:
-    needs: [build-windows, build-fedora-rpm]
+    needs: [build-windows, build-fedora-rpm, build-flatpak]
     runs-on: ubuntu-latest
     steps:
       - name: Check out source
@@ -179,6 +239,9 @@ jobs:
             "release-assets/LineagePlus-${{ inputs.version }}-Windows-x64.exe.sha256"
             "release-assets/lineage-plus-${{ inputs.version }}-1.x86_64.rpm"
             "release-assets/lineage-plus-${{ inputs.version }}-1.x86_64.rpm.sha256"
+            "release-assets/LineagePlus-${{ inputs.version }}-Linux-x86_64.flatpak"
+            "release-assets/LineagePlus-${{ inputs.version }}-Linux-x86_64.flatpak.sha256"
+            "release-assets/net.dobiasovsky.lineageplus.flatpakref"
             --target "${{ github.sha }}"
             --title "Lineage+ ${{ inputs.version }}"
             --generate-notes
@@ -187,3 +250,45 @@ jobs:
             args+=(--prerelease)
           fi
           gh "${args[@]}"
+
+  publish-dobiasovsky-apps:
+    needs: publish-release
+    if: ${{ inputs.prerelease != true && secrets.FLATPAK_REPO_TOKEN != '' }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out lineage-plus
+        uses: actions/checkout@v4
+        with:
+          path: lineage-plus
+
+      - name: Check out dobiasovsky-apps
+        uses: actions/checkout@v4
+        with:
+          repository: michaldobiasovsky/dobiasovsky-apps
+          token: ${{ secrets.FLATPAK_REPO_TOKEN }}
+          path: dobiasovsky-apps
+
+      - name: Update Flatpak manifest and flatpakref in dobiasovsky-apps
+        run: |
+          mkdir -p dobiasovsky-apps/net.dobiasovsky.lineageplus
+          python3 lineage-plus/build_flatpak.py \
+            --render-manifest \
+            --version "${{ inputs.version }}" \
+            --tag "v${{ inputs.version }}" \
+            --commit "${{ github.sha }}" \
+            --output dobiasovsky-apps/net.dobiasovsky.lineageplus/net.dobiasovsky.lineageplus.yaml
+          cp lineage-plus/packaging/flatpak/net.dobiasovsky.lineageplus.flatpakref \
+            dobiasovsky-apps/net.dobiasovsky.lineageplus/net.dobiasovsky.lineageplus.flatpakref
+
+      - name: Commit and push to dobiasovsky-apps
+        working-directory: dobiasovsky-apps
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add net.dobiasovsky.lineageplus/
+          if git diff --cached --quiet; then
+            echo "No changes to dobiasovsky-apps."
+            exit 0
+          fi
+          git commit -m "Update net.dobiasovsky.lineageplus to v${{ inputs.version }}"
+          git push origin HEAD:main

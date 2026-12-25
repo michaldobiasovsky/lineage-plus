@@ -153,6 +153,47 @@ class DatabasePathTests(unittest.TestCase):
             finally:
                 main._set_linux_process_name(orig_comm)
 
+    def test_flatpak_manifest_and_metadata_are_consistent(self):
+        import re
+        import build_flatpak
+
+        repo_root = Path(main.__file__).resolve().parent
+        fp_dir = repo_root / "packaging" / "flatpak"
+        app_id = build_flatpak.FLATPAK_APP_ID
+        self.assertEqual(app_id, "net.dobiasovsky.lineageplus")
+
+        manifest = (fp_dir / f"{app_id}.yaml").read_text(encoding="utf-8")
+        self.assertIn(f"app-id: {app_id}", manifest)
+        sha_matches = re.findall(r"sha256:\s*(\S+)", manifest)
+        self.assertGreaterEqual(len(sha_matches), 8)
+        for digest in sha_matches:
+            self.assertRegex(digest, r"^[0-9a-f]{64}$")
+
+        flatpakref = (fp_dir / f"{app_id}.flatpakref").read_text(encoding="utf-8")
+        self.assertIn(f"Name={app_id}", flatpakref)
+        self.assertIn("Url=https://flatpak.dobiasovsky.net/", flatpakref)
+        self.assertIn("SuggestRemoteName=dobiasovsky-apps", flatpakref)
+
+        desktop = (fp_dir / f"{app_id}.desktop").read_text(encoding="utf-8")
+        self.assertIn(f"Icon={app_id}", desktop)
+        self.assertIn("StartupWMClass=lineage-plus", desktop)
+        self.assertIn("application/x-lineage-plus", desktop)
+
+        metainfo = (fp_dir / f"{app_id}.metainfo.xml").read_text(encoding="utf-8")
+        self.assertIn(f"<id>{app_id}</id>", metainfo)
+        self.assertIn(f"{app_id}.desktop", metainfo)
+
+        rendered = build_flatpak.render_git_manifest(
+            version="1.2.3",
+            tag="v1.2.3",
+            commit="0" * 40,
+        )
+        self.assertIn("type: git", rendered)
+        self.assertIn("tag: v1.2.3", rendered)
+        self.assertIn("commit: " + "0" * 40, rendered)
+        self.assertIn('APP_VERSION = \\"1.2.3\\"', rendered)
+        self.assertNotIn("type: dir", rendered)
+
 
 if __name__ == "__main__":
     unittest.main()

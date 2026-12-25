@@ -1,0 +1,124 @@
+app-id: net.dobiasovsky.lineageplus
+runtime: org.freedesktop.Platform
+runtime-version: '25.08'
+sdk: org.freedesktop.Sdk
+command: lineage-plus
+finish-args:
+  - --share=ipc
+  - --share=network
+  - --socket=x11
+  - --socket=wayland
+  - --device=dri
+  - --filesystem=home
+  - --env=TCL_LIBRARY=/app/lib/tcl9.0
+  - --env=TK_LIBRARY=/app/lib/tk9.0
+modules:
+  - name: tcl9.0
+    buildsystem: autotools
+    subdir: unix
+    config-opts:
+      - --disable-zipfs
+    post-install:
+      - chmod +w ${FLATPAK_DEST}/lib/libtcl9.0.so
+    cleanup:
+      - /bin
+      - /man
+      - /share/man
+      - '*.a'
+    sources:
+      - type: archive
+        url: https://prdownloads.sourceforge.net/tcl/tcl9.0.2-src.tar.gz
+        sha256: e074c6a8d9ba2cddf914ba97b6677a552d7a52a3ca102924389a05ccb249b520
+
+  - name: tk9.0
+    buildsystem: autotools
+    subdir: unix
+    config-opts:
+      - --disable-zipfs
+      - --with-tcl=/app/lib
+    post-install:
+      - chmod +w ${FLATPAK_DEST}/lib/libtcl9tk9.0.so
+    cleanup:
+      - /bin
+      - /man
+      - /share/man
+      - '*.a'
+    sources:
+      - type: archive
+        url: https://prdownloads.sourceforge.net/tcl/tk9.0.2-src.tar.gz
+        sha256: 76fb852b2f167592fe8b41aa6549ce4e486dbf3b259a269646600e3894517c76
+
+  - name: tkinter-standalone
+    buildsystem: simple
+    build-commands:
+      - pip3 install --verbose --exists-action=i --no-index --find-links="file://${PWD}" --prefix=${FLATPAK_DEST} --no-build-isolation .
+    sources:
+      - type: git
+        url: https://github.com/iwalton3/tkinter-standalone.git
+        commit: 8e78e38ef0cceb44a3a0062e1c314a4ff3f981db
+
+  - name: python3-deps
+    buildsystem: simple
+    build-commands:
+      - >-
+        pip3 install --verbose --exists-action=i --no-index --find-links="file://${PWD}"
+        --prefix=${FLATPAK_DEST} --no-build-isolation
+        darkdetect packaging customtkinter charset-normalizer pillow reportlab
+    sources:
+      - type: file
+        url: https://files.pythonhosted.org/packages/f2/f2/728f041460f1b9739b85ee23b45fa5a505962ea11fd85bdbe2a02b021373/darkdetect-0.8.0-py3-none-any.whl
+        sha256: a7509ccf517eaad92b31c214f593dbcf138ea8a43b2935406bbd565e15527a85
+      - type: file
+        url: https://files.pythonhosted.org/packages/ba/7b/5504f91c9c2733f693d7759e50ede5d27119d4da7e5836c46d3b5ff81d56/packaging-26.4-py3-none-any.whl
+        sha256: 81383611a09c1bc0b08b76e0fd5829d7c6824c65b27a6aee339da133f4233ea2
+      - type: file
+        url: https://files.pythonhosted.org/packages/b0/63/e2d3387432c5a94dec64031c86b5ba737216de7e7490abb55efd64dec054/customtkinter-6.0.0-py3-none-any.whl
+        sha256: 704fcbf1d2fca06bd7881b0afacfae72aed9864c9b6de2870e632e55eb3a0456
+      - type: file
+        url: https://files.pythonhosted.org/packages/d2/0d/07ab8eb9b7015274353eac2add4067bde1ab1b51912bbae505392905eedd/charset_normalizer-3.5.3-py3-none-any.whl
+        sha256: 96e268b0cbda016ac519513294fcd17032264085b600abaac58b93049477e132
+      - type: file
+        url: https://files.pythonhosted.org/packages/ef/fe/f5cdaa2d1c4086e757430f368c271a58ee29cfe7378e7ae7b9d964015c25/pillow-13.0.0-cp313-cp313-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl
+        sha256: 5f56499c1a74d2b862beb0c33b8016f99d095858455df9d21583bbbc1c15b582
+      - type: file
+        url: https://files.pythonhosted.org/packages/41/aa/4816e6962bf88ec5c73185a5bd2b5185cfe76c1768c26ab2977e46950064/reportlab-5.2.0-py3-none-any.whl
+        sha256: f4a845887546f3df3fe67b5efc48742daa3bf5540a756921e1e3253f0cd70629
+
+  - name: lineage-plus
+    buildsystem: simple
+    build-commands:
+      - python3 build_native.py --abi3
+      - python3 -c "import graph_routing; assert graph_routing.USING_CPP_ROUTING, 'C++ routing failed'"
+      - mkdir -p /app/lib/lineage-plus /app/bin /app/share/applications /app/share/metainfo /app/share/mime/packages /app/share/icons/hicolor/512x512/apps
+      - cp -a main.py genealogy.py graph_cards.py graph_routing.py i18n.py pdf_export.py file_support.py updater.py version.py _graph_routing_cpp.abi3.so /app/lib/lineage-plus/
+      - cp -a locales assets /app/lib/lineage-plus/
+      - install -Dm644 packaging/flatpak/net.dobiasovsky.lineageplus.desktop /app/share/applications/net.dobiasovsky.lineageplus.desktop
+      - install -Dm644 packaging/flatpak/net.dobiasovsky.lineageplus.metainfo.xml /app/share/metainfo/net.dobiasovsky.lineageplus.metainfo.xml
+      - install -Dm644 packaging/flatpak/net.dobiasovsky.lineageplus.xml /app/share/mime/packages/net.dobiasovsky.lineageplus.xml
+      - install -Dm644 assets/lineage_plus.png /app/share/icons/hicolor/512x512/apps/net.dobiasovsky.lineageplus.png
+      - |
+        cat > /app/bin/lineage-plus <<'EOF'
+        #!/bin/sh
+        export PYTHONPATH="/app/lib/lineage-plus${PYTHONPATH:+:$PYTHONPATH}"
+        exec python3 /app/lib/lineage-plus/main.py "$@"
+        EOF
+      - chmod 0755 /app/bin/lineage-plus
+    sources:
+      - type: dir
+        path: ../..
+        skip:
+          - .git
+          - .flatpak-builder
+          - venv
+          - .venv
+          - dist
+          - build
+          - __pycache__
+          - '*.rodokmen'
+          - '*.lineage'
+          - '*.sqlite3'
+          - '*.pdf'
+          - '*.json'
+          - '*.rpm'
+          - '*.flatpak'
+          - '*.so'

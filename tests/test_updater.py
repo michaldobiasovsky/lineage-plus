@@ -373,12 +373,21 @@ class UpdaterReleaseAndDownloadTests(unittest.TestCase):
         with (
             patch.object(updater.sys, "platform", "linux"),
             patch.object(updater.shutil, "which", return_value="/usr/bin/tool"),
+            patch.object(updater, "is_flatpak", return_value=False),
         ):
             self.assertTrue(
                 can_fedora_dnf_update(app_path=Path("/usr/lib64/lineage-plus/updater.py"))
             )
             self.assertFalse(
                 can_fedora_dnf_update(app_path=Path("/home/user/lineage-plus/updater.py"))
+            )
+        with (
+            patch.object(updater.sys, "platform", "linux"),
+            patch.object(updater.shutil, "which", return_value="/usr/bin/tool"),
+            patch.object(updater, "is_flatpak", return_value=True),
+        ):
+            self.assertFalse(
+                can_fedora_dnf_update(app_path=Path("/usr/lib64/lineage-plus/updater.py"))
             )
 
         with patch.object(file_support, "app_base_dir", return_value=Path("/usr/lib64/lineage-plus")):

@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">
+  <mime-type type="application/x-lineage-plus">
+    <comment>Lineage+ family tree database</comment>
+    <comment xml:lang="cs">Databáze rodokmenu Rodokmen+</comment>
+    <sub-class-of type="application/vnd.sqlite3"/>
+    <glob pattern="*.lineage"/>
+    <icon name="net.dobiasovsky.lineageplus"/>
+  </mime-type>
+  <mime-type type="application/x-rodokmen">
+    <comment>Lineage+ legacy family tree database</comment>
+    <comment xml:lang="cs">Starší databáze rodokmenu Rodokmen+</comment>
+    <sub-class-of type="application/vnd.sqlite3"/>
+    <glob pattern="*.rodokmen"/>
+    <icon name="net.dobiasovsky.lineageplus"/>
+  </mime-type>
+</mime-info>

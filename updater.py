@@ -77,6 +77,11 @@ def is_newer_version(candidate: str, current: str = APP_VERSION) -> bool:
         return False
 
 
+def is_flatpak() -> bool:
+    """Return True when running inside a Flatpak sandbox."""
+    return bool(os.environ.get("FLATPAK_ID")) or Path("/.flatpak-info").exists()
+
+
 def can_self_update() -> bool:
     """Return True when running as a frozen Windows single-file executable."""
     return sys.platform == "win32" and bool(getattr(sys, "frozen", False))
@@ -84,7 +89,7 @@ def can_self_update() -> bool:
 
 def can_fedora_dnf_update(*, app_path: Path | None = None) -> bool:
     """Return True when running from an installed Fedora RPM with dnf + pkexec."""
-    if not sys.platform.startswith("linux"):
+    if not sys.platform.startswith("linux") or is_flatpak():
         return False
     target = (app_path or Path(__file__)).resolve()
     try:
