@@ -14,6 +14,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import tkinter as tk
 from tkinter import filedialog, font as tkfont, messagebox
 from typing import Any
@@ -291,6 +292,128 @@ def _detect_auto_ui_scale(
         return 1.5
 
     return 1.0
+
+
+def _detect_linux_portal_color_scheme(
+    runner: Callable[..., Any] = subprocess.run,
+) -> str | None:
+    """Query XDG Desktop Portal color-scheme (works inside Flatpak, KDE, and GNOME)."""
+    try:
+        completed = runner(
+            [
+                "gdbus",
+                "call",
+                "--session",
+                "--dest",
+                "org.freedesktop.portal.Desktop",
+                "--object-path",
+                "/org/freedesktop/portal/desktop",
+                "--method",
+                "org.freedesktop.portal.Settings.Read",
+                "org.freedesktop.appearance",
+                "color-scheme",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=0.8,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if getattr(completed, "returncode", 1) != 0:
+        return None
+    match = re.search(r"uint32\s+(\d+)", str(getattr(completed, "stdout", "") or ""))
+    if not match:
+        return None
+    value = int(match.group(1))
+    if value == 1:
+        return "Dark"
+    if value == 2:
+        return "Light"
+    return None
+
+
+_LINUX_PORTAL_DARKDETECT_INSTALLED = False
+
+
+def _install_linux_portal_darkdetect() -> None:
+    """Enhance CustomTkinter's darkdetect on Linux with XDG Desktop Portal support."""
+    global _LINUX_PORTAL_DARKDETECT_INSTALLED
+    if _LINUX_PORTAL_DARKDETECT_INSTALLED or not sys.platform.startswith("linux"):
+        return
+    try:
+        import darkdetect
+        from customtkinter.windows.widgets.appearance_mode import (
+            appearance_mode_tracker,
+        )
+    except Exception:
+        return
+
+    original_theme = darkdetect.theme
+    cache: dict[str, Any] = {"ts": 0.0, "value": None}
+
+    def portal_aware_theme() -> str:
+        now = time.monotonic()
+        if now - cache["ts"] < 2.0 and cache["value"] is not None:
+            return cache["value"]
+        detected = _detect_linux_portal_color_scheme()
+        if detected is None:
+            try:
+                detected = original_theme() or "Light"
+            except Exception:
+                detected = "Light"
+        cache["ts"] = now
+        cache["value"] = detected
+        return detected
+
+    darkdetect.theme = portal_aware_theme
+    if hasattr(appearance_mode_tracker, "darkdetect"):
+        appearance_mode_tracker.darkdetect.theme = portal_aware_theme
+    tracker = appearance_mode_tracker.AppearanceModeTracker
+    if getattr(tracker, "appearance_mode_set_by", "system") == "system":
+        tracker.appearance_mode = tracker.detect_appearance_mode()
+    _LINUX_PORTAL_DARKDETECT_INSTALLED = True
+
+
+def _calibrate_linux_tk_scaling(
+    root: Any,
+    *,
+    families_fn: Callable[[Any], Sequence[str]] = tkfont.families,
+    measure_fn: Callable[[Any, str, int], int] | None = None,
+) -> float | None:
+    """Align Tk's internal scaling with Xft DPI so CustomTkinter shape fonts match pixel radii.
+
+    Inside Flatpak (or XWayland with HiDPI Xft.dpi), Tk 9 may initialize ``tk scaling``
+    at 96 DPI (1.333) while libXft still renders fonts at e.g. 120 DPI (125%), making
+    CustomTkinter's pixel-sized ``CustomTkinter_shapes_font`` corner circles 25% too
+    large and breaking rounded button borders. Measuring glyph ``'A'`` at ``-100`` px
+    directly detects and corrects the exact ratio without needing ``xrdb``.
+    """
+    try:
+        families = families_fn(root)
+    except Exception:
+        return None
+    if "CustomTkinter_shapes_font" not in families:
+        return None
+    try:
+        if measure_fn is not None:
+            measured = int(measure_fn(root, "CustomTkinter_shapes_font", -100))
+        else:
+            probe = tkfont.Font(root=root, family="CustomTkinter_shapes_font", size=-100)
+            measured = int(probe.measure("A"))
+    except Exception:
+        return None
+    if measured <= 0 or abs(measured - 100) < 4:
+        return None
+    ratio = measured / 100.0
+    if not (0.5 <= ratio <= 4.0):
+        return None
+    try:
+        current = float(root.tk.call("tk", "scaling"))
+        calibrated = current * ratio
+        root.tk.call("tk", "scaling", calibrated)
+        return calibrated
+    except Exception:
+        return None
 
 
 def _resolve_ui_scale(preference: str, auto_scale: float) -> float:
@@ -1503,11 +1626,14 @@ class GenealogyApp(ctk.CTk):
                 pass
         else:
             _disable_linux_scaling_minmax_lock()
+            _install_linux_portal_darkdetect()
         set_language(load_language_preference())
         _set_linux_process_name(app_title())
         ctk.set_appearance_mode(load_appearance_mode(fallback_db=initial_file))
         ctk.set_default_color_theme("blue")
         super().__init__(baseName="lineage-plus", className="lineage-plus")
+        if sys.platform.startswith("linux"):
+            _calibrate_linux_tk_scaling(self)
         self.store: GenealogyStore | None = None
         self.welcome_frame: ctk.CTkFrame | None = None
         self.header_frame: ctk.CTkFrame | None = None

@@ -948,6 +948,79 @@ class UiScalingTests(unittest.TestCase):
         ]
         self.assertEqual(checkbox_calls, [])
 
+    def test_linux_portal_dark_mode_and_tk_scaling_calibration(self):
+        from types import SimpleNamespace
+        from main import (
+            _calibrate_linux_tk_scaling,
+            _detect_linux_portal_color_scheme,
+        )
+
+        self.assertEqual(
+            _detect_linux_portal_color_scheme(
+                runner=lambda *_a, **_kw: SimpleNamespace(
+                    returncode=0, stdout="(<<uint32 1>>,)\n"
+                )
+            ),
+            "Dark",
+        )
+        self.assertEqual(
+            _detect_linux_portal_color_scheme(
+                runner=lambda *_a, **_kw: SimpleNamespace(
+                    returncode=0, stdout="(<<uint32 2>>,)\n"
+                )
+            ),
+            "Light",
+        )
+        self.assertIsNone(
+            _detect_linux_portal_color_scheme(
+                runner=lambda *_a, **_kw: SimpleNamespace(
+                    returncode=0, stdout="(<<uint32 0>>,)\n"
+                )
+            )
+        )
+
+        def fail_runner(*_a, **_kw):
+            raise FileNotFoundError("gdbus")
+
+        self.assertIsNone(_detect_linux_portal_color_scheme(runner=fail_runner))
+
+        # Calibrate Tk scaling when Xft DPI makes -100px shape font render at 125px.
+        class FakeTk:
+            def __init__(self, scaling: float):
+                self.scaling = scaling
+
+            def call(self, *args):
+                if args == ("tk", "scaling"):
+                    return self.scaling
+                if len(args) == 3 and args[:2] == ("tk", "scaling"):
+                    self.scaling = float(args[2])
+                    return self.scaling
+                raise AssertionError(f"Unexpected call: {args}")
+
+        class FakeRoot:
+            def __init__(self, scaling: float):
+                self.tk = FakeTk(scaling)
+
+        flatpak_root = FakeRoot(1.334)
+        calibrated = _calibrate_linux_tk_scaling(
+            flatpak_root,
+            families_fn=lambda _r: ("DejaVu Sans", "CustomTkinter_shapes_font"),
+            measure_fn=lambda _r, _fam, _sz: 125,
+        )
+        self.assertIsNotNone(calibrated)
+        self.assertAlmostEqual(flatpak_root.tk.scaling, 1.334 * 1.25, places=4)
+
+        # Already-calibrated host (100px) should not touch tk scaling.
+        host_root = FakeRoot(1.667)
+        self.assertIsNone(
+            _calibrate_linux_tk_scaling(
+                host_root,
+                families_fn=lambda _r: ("CustomTkinter_shapes_font",),
+                measure_fn=lambda _r, _fam, _sz: 100,
+            )
+        )
+        self.assertAlmostEqual(host_root.tk.scaling, 1.667, places=4)
+
 
 if __name__ == "__main__":
     unittest.main()

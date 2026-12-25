@@ -21,6 +21,23 @@ jobs:
       - name: Check out source
         uses: actions/checkout@v4
 
+      - name: Cache Flatpak runtime and SDK
+        uses: actions/cache@v4
+        with:
+          path: ~/.local/share/flatpak
+          key: flatpak-runtime-25.08-v1
+
+      - name: Cache flatpak-builder modules and downloads
+        uses: actions/cache@v4
+        with:
+          path: |
+            .flatpak-builder/cache
+            .flatpak-builder/downloads
+            .flatpak-builder/git
+          key: flatpak-builder-25.08-${{ hashFiles('packaging/flatpak/net.dobiasovsky.lineageplus.yaml') }}
+          restore-keys: |
+            flatpak-builder-25.08-
+
       - name: Install Flatpak tooling
         run: |
           sudo apt-get update

@@ -20,20 +20,30 @@ jobs:
     container:
       image: fedora:42
     steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Cache Fedora DNF and pip downloads
+        uses: actions/cache@v4
+        with:
+          path: |
+            /var/cache/libdnf5
+            /root/.cache/pip
+          key: fedora42-rpm-deps-${{ hashFiles('requirements.txt', 'packaging/fedora/lineage-plus.spec') }}
+          restore-keys: |
+            fedora42-rpm-deps-
+
       - name: Install Fedora build dependencies
         run: |
-          dnf install -y --setopt=install_weak_deps=False \
+          dnf install -y --setopt=install_weak_deps=False --setopt=keepcache=True \
             git gcc-c++ rpm-build \
             python3 python3-devel python3-pip \
             python3-tkinter python3-pillow python3-pillow-tk \
             python3-reportlab python3-packaging
 
-      - name: Check out source
-        uses: actions/checkout@v4
-
       - name: Install vendored Python dependencies
         run: |
-          python3 -m pip install --no-cache-dir --break-system-packages customtkinter darkdetect
+          python3 -m pip install --break-system-packages customtkinter darkdetect
 
       - name: Build C++ routing extension (abi3)
         run: |
