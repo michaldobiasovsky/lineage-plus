@@ -253,15 +253,29 @@ jobs:
 
   publish-dobiasovsky-apps:
     needs: publish-release
-    if: ${{ inputs.prerelease != true && secrets.FLATPAK_REPO_TOKEN != '' }}
+    if: ${{ inputs.prerelease != true }}
     runs-on: ubuntu-latest
     steps:
+      - name: Check Flatpak repository token
+        id: check-token
+        env:
+          FLATPAK_REPO_TOKEN: ${{ secrets.FLATPAK_REPO_TOKEN }}
+        run: |
+          if [ -n "$FLATPAK_REPO_TOKEN" ]; then
+            echo "has_token=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_token=false" >> "$GITHUB_OUTPUT"
+            echo "FLATPAK_REPO_TOKEN secret is not set; skipping dobiasovsky-apps push."
+          fi
+
       - name: Check out lineage-plus
+        if: steps.check-token.outputs.has_token == 'true'
         uses: actions/checkout@v4
         with:
           path: lineage-plus
 
       - name: Check out dobiasovsky-apps
+        if: steps.check-token.outputs.has_token == 'true'
         uses: actions/checkout@v4
         with:
           repository: michaldobiasovsky/dobiasovsky-apps
@@ -269,6 +283,7 @@ jobs:
           path: dobiasovsky-apps
 
       - name: Update Flatpak manifest and flatpakref in dobiasovsky-apps
+        if: steps.check-token.outputs.has_token == 'true'
         run: |
           mkdir -p dobiasovsky-apps/net.dobiasovsky.lineageplus
           python3 lineage-plus/build_flatpak.py \
@@ -281,6 +296,7 @@ jobs:
             dobiasovsky-apps/net.dobiasovsky.lineageplus/net.dobiasovsky.lineageplus.flatpakref
 
       - name: Commit and push to dobiasovsky-apps
+        if: steps.check-token.outputs.has_token == 'true'
         working-directory: dobiasovsky-apps
         run: |
           git config user.name "github-actions[bot]"
