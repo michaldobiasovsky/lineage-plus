@@ -120,6 +120,7 @@ from ui_widgets import (
     _child_relationship_labels,
     _child_relationship_names,
     _children_count_text,
+    _format_person_list_name,
     _gender_label_to_value,
     _gender_value_to_label,
     _language_option_labels,
@@ -1436,6 +1437,9 @@ class GenealogyApp(
         return " ".join(
             part for part in (person.get("firstName", ""), person.get("lastName", "")) if part
         ) or t("New person")
+
+    def _list_display_name(self, person: dict[str, Any]) -> str:
+        return _format_person_list_name(self._display_name(person), person)
 
     def _close(self) -> None:
         self._flush_person_autosave()

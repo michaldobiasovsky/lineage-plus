@@ -16,6 +16,7 @@ from main import (
     _disable_linux_scaling_minmax_lock,
     _ease_out_cubic,
     _extract_tag_value,
+    _format_person_list_name,
     _format_window_title,
     _graph_font_sizes,
     _graph_line_width,
@@ -54,6 +55,25 @@ class PersonPickerTests(unittest.TestCase):
         self.assertTrue(_person_matches_search(person, "Dvořáková", "Marie Nováková"))
         self.assertTrue(_person_matches_search(person, "1874", "Marie Nováková"))
         self.assertFalse(_person_matches_search(person, "1950", "Marie Nováková"))
+        self.assertIn(
+            "Dvořáková",
+            _format_person_list_name("Marie Nováková", person),
+        )
+        # Same surname or empty maiden name must not append a duplicate.
+        self.assertEqual(
+            _format_person_list_name(
+                "Marie Dvořáková",
+                {"firstName": "Marie", "lastName": "Dvořáková", "maidenName": "Dvořáková"},
+            ),
+            "Marie Dvořáková",
+        )
+        self.assertEqual(
+            _format_person_list_name(
+                "Jan Novák",
+                {"firstName": "Jan", "lastName": "Novák", "maidenName": ""},
+            ),
+            "Jan Novák",
+        )
 
     def test_popup_birth_year_uses_first_four_digit_year_in_date(self):
         self.assertEqual(PersonPicker._birth_year("cca 12. 4. 1874"), "1874")

@@ -564,7 +564,7 @@ class PhotoDialogsMixin:
         drag_start: list[tuple[float, float] | None] = [None]
         draft_rect: list[int | None] = [None]
         annotations: list[dict[str, Any]] = list(photo["people"])
-        people_by_id = {person["id"]: self._display_name(person) for person in people}
+        people_by_id = {person["id"]: self._list_display_name(person) for person in people}
 
         def redraw_tags() -> None:
             for item in tags_frame.winfo_children():

@@ -9,6 +9,7 @@ from typing import Any
 
 import customtkinter as ctk
 
+from graph_cards import maiden_name_line
 from i18n import LANGUAGE_NATIVE_NAMES, SUPPORTED_LANGUAGES, t, tn
 from ui_platform import _prepare_dialog_window
 
@@ -82,6 +83,14 @@ def _people_count_text(count: int) -> str:
 
 def _children_count_text(count: int) -> str:
     return tn("children_count", count)
+
+
+def _format_person_list_name(display_name: str, person: dict[str, Any]) -> str:
+    """Append localized '(née X)' / '(roz. X)' when maiden name differs from surname."""
+    maiden = maiden_name_line(person)
+    if not maiden:
+        return display_name
+    return f"{display_name} ({maiden})"
 
 
 def _person_matches_search(
@@ -158,7 +167,7 @@ class PersonPicker(ctk.CTkFrame):
         return caption[: max_length - 1].rstrip() + "…"
 
     def _person_caption(self, person: dict[str, Any]) -> str:
-        name = self.app._display_name(person)
+        name = _format_person_list_name(self.app._display_name(person), person)
         year = self._birth_year(person.get("birth"))
         return f"{name} — {year or t('birth year unknown')}"
 

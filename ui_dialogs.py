@@ -1546,7 +1546,7 @@ class AppDialogsMixin:
                 years = " – ".join(
                     v for v in (person.get("birth"), person.get("death")) if v
                 )
-                caption = self._display_name(person) + (
+                caption = self._list_display_name(person) + (
                     f"  ·  {years}" if years else ""
                 )
                 searchable = " ".join(

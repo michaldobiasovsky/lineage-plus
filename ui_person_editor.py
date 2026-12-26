@@ -286,7 +286,7 @@ class PersonEditorMixin:
             ).casefold()
             if query and query not in searchable:
                 continue
-            label = self._display_name(person)
+            label = self._list_display_name(person)
             years = " – ".join(value for value in (person["birth"], person["death"]) if value)
             if years:
                 label += f"  ·  {years}"
@@ -667,7 +667,7 @@ class PersonEditorMixin:
 
         people_by_id = {item["id"]: item for item in self.store.list_people()}
         siblings = [people_by_id[sid] for sid in person["siblingIds"] if sid in people_by_id]
-        relatives_text = " · ".join(self._display_name(item) for item in siblings)
+        relatives_text = " · ".join(self._list_display_name(item) for item in siblings)
         self.siblings_label = ctk.CTkLabel(
             self.detail_frame,
             text=t("Siblings: {names}", names=relatives_text) if relatives_text else "",
@@ -735,7 +735,7 @@ class PersonEditorMixin:
             return
         people_by_id = {item["id"]: item for item in self.store.list_people()}
         relatives_text = " · ".join(
-            self._display_name(people_by_id[sibling_id])
+            self._list_display_name(people_by_id[sibling_id])
             for sibling_id in person["siblingIds"]
             if sibling_id in people_by_id
         )
@@ -815,10 +815,10 @@ class PersonEditorMixin:
                 else family["partner1Id"]
             )
             partner = people_by_id.get(partner_id) if partner_id else None
-            partner_name = self._display_name(partner) if partner else t("Partner not set")
+            partner_name = self._list_display_name(partner) if partner else t("Partner not set")
             union_label = union_names.get(family["unionType"], t("Unspecified"))
             child_names = [
-                self._display_name(child)
+                self._list_display_name(child)
                 for item in family["children"]
                 if (child := people_by_id.get(item["childId"])) is not None
             ]
@@ -1039,7 +1039,7 @@ class PersonEditorMixin:
                 cid = item["childId"]
                 child_ids.append(cid)
                 child = people_by_id.get(cid)
-                name = self._display_name(child) if child else cid
+                name = self._list_display_name(child) if child else cid
                 rel = child_names.get(
                     item["relationshipType"], t("Unspecified relationship")
                 )
@@ -1368,7 +1368,7 @@ class PersonEditorMixin:
                 marker = t(" · primary") if child["isPrimary"] else ""
                 child_list.insert(
                     tk.END,
-                    f'{self._display_name(person)} · '
+                    f'{self._list_display_name(person)} · '
                     f'{child_names.get(child["relationshipType"], t("Unspecified relationship"))}{marker}',
                 )
 
@@ -1381,8 +1381,8 @@ class PersonEditorMixin:
                     continue
                 first = people_by_id.get(family["partner1Id"]) if family["partner1Id"] else None
                 second = people_by_id.get(family["partner2Id"]) if family["partner2Id"] else None
-                first_name = self._display_name(first) if first else "?"
-                second_name = self._display_name(second) if second else "?"
+                first_name = self._list_display_name(first) if first else "?"
+                second_name = self._list_display_name(second) if second else "?"
                 family_ids.append(family["id"])
                 family_list.insert(
                     tk.END,
