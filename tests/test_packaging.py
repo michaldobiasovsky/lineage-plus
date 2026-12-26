@@ -90,11 +90,13 @@ class DatabasePathTests(unittest.TestCase):
             def destroy(self):
                 pass
 
+        import ui_platform
+
         ico_path = Path(main.__file__).resolve().parent / "assets" / "lineage_plus.ico"
         orig_root_hook = ctk.CTk._windows_set_titlebar_icon
         orig_top_hook = ctk.CTkToplevel._windows_set_titlebar_icon
-        orig_ico_state = main._APP_WINDOWS_ICO_PATH
-        orig_photos = main._APP_ICON_PHOTOS
+        orig_ico_state = ui_platform._APP_WINDOWS_ICO_PATH
+        orig_photos = ui_platform._APP_ICON_PHOTOS
         try:
             win = FakeWindow()
             main._apply_windows_app_icon(win, ico_path, app_icons=("photo16", "photo32"))
@@ -130,8 +132,8 @@ class DatabasePathTests(unittest.TestCase):
         finally:
             ctk.CTk._windows_set_titlebar_icon = orig_root_hook
             ctk.CTkToplevel._windows_set_titlebar_icon = orig_top_hook
-            main._APP_WINDOWS_ICO_PATH = orig_ico_state
-            main._APP_ICON_PHOTOS = orig_photos
+            ui_platform._APP_WINDOWS_ICO_PATH = orig_ico_state
+            ui_platform._APP_ICON_PHOTOS = orig_photos
 
     def test_fedora_desktop_entry_sets_startup_wm_class_and_linux_process_name(self):
         import sys
@@ -196,6 +198,23 @@ class DatabasePathTests(unittest.TestCase):
         self.assertIn('APP_VERSION = \\"1.2.3\\"', rendered)
         self.assertIn('<release version=\\"1.2.3\\" date=\\"2026-12-25\\"', rendered)
         self.assertNotIn("type: dir", rendered)
+
+    def test_rpm_and_flatpak_bundle_all_ui_modules(self):
+        import build_flatpak
+        import build_rpm
+
+        repo_root = Path(main.__file__).resolve().parent
+        ui_modules = sorted(p.name for p in repo_root.glob("ui_*.py"))
+        self.assertGreaterEqual(len(ui_modules), 4)
+        manifest = (
+            repo_root
+            / "packaging"
+            / "flatpak"
+            / f"{build_flatpak.FLATPAK_APP_ID}.yaml"
+        ).read_text(encoding="utf-8")
+        for mod in ("main.py", *ui_modules):
+            self.assertIn(mod, build_rpm.APP_MODULES)
+            self.assertIn(mod, manifest)
 
 
 if __name__ == "__main__":

@@ -10,7 +10,8 @@ Lineage+ (Czech: Rodokmen+) — Multilingual desktop genealogy app (English cano
 - Build Fedora RPM package: `python build_rpm.py` (produces `dist/lineage-plus-*.rpm` + `.sha256`).
 
 ## Layout
-- `main.py` (UI), `genealogy.py` (data model/storage), `i18n.py` + `locales/*.json` (EN/CS localization + plurals), `graph_routing.py` + `_graph_routing_cpp.cpp` (connector routing), `graph_cards.py`, `pdf_export.py`, `file_support.py` (`.lineage` / legacy `.rodokmen` files & preferences), `updater.py` (GitHub Releases updater for Windows `.exe` and Fedora DNF `.rpm`), `version.py`.
+- UI modules: `main.py` (app entry point & window chrome), `ui_icons.py` (reusable vector icons, union pictograms & partner badges), `ui_platform.py` (OS/DPI scaling, portal dark mode & window/dialog icons), `ui_graph_helpers.py` (pure graph geometry, minimap, easing & scroll helpers), `ui_widgets.py` (`PersonPicker` & localized choice labels), `ui_graph_view.py` (`GraphViewMixin`), `ui_person_editor.py` (`PersonEditorMixin`), `ui_photos.py` (`PhotoDialogsMixin`), `ui_dialogs.py` (`AppDialogsMixin`).
+- Core & packaging: `genealogy.py` (data model/storage), `i18n.py` + `locales/*.json` (EN/CS localization + plurals), `graph_routing.py` + `_graph_routing_cpp.cpp` (connector routing), `graph_cards.py`, `pdf_export.py`, `file_support.py` (`.lineage` / legacy `.rodokmen` files & preferences), `updater.py` (GitHub Releases updater for Windows `.exe` and Fedora DNF `.rpm`), `version.py`.
 - CI builds both Windows single-file executable (`LineagePlus.exe`, PyInstaller `--hidden-import _graph_routing_cpp`, bundles `assets/lineage_plus.png` and `locales/`) and Fedora RPM (`lineage-plus`, `packaging/fedora/`).
 
 ## i18n Rules

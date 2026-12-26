@@ -396,11 +396,10 @@ class UiScalingTests(unittest.TestCase):
         self.assertEqual(
             _resolve_canvas_font_family("", ""), "DejaVu Sans"
         )
-        # Ensure no raw ("TkDefaultFont", ...) font tuples remain in main.py.
-        main_source = (Path(__file__).resolve().parent.parent / "main.py").read_text(
-            encoding="utf-8"
-        )
-        self.assertNotIn('("TkDefaultFont",', main_source)
+        # Ensure no raw ("TkDefaultFont", ...) font tuples remain in any UI module.
+        repo_root = Path(__file__).resolve().parent.parent
+        for ui_file in [repo_root / "main.py", *sorted(repo_root.glob("ui_*.py"))]:
+            self.assertNotIn('("TkDefaultFont",', ui_file.read_text(encoding="utf-8"))
 
     def test_sync_parent_choices_and_clear_detail_skip_destroyed_widgets(self):
         class DeadWidget:
@@ -516,7 +515,6 @@ class UiScalingTests(unittest.TestCase):
                 app.selected_id = veronika_id
                 app._populating_person = False
                 app.person_autosave_job = None
-                app.autosave_status_label = None
                 app.person_heading = None
                 app.gender_menu = FakeField(t("Female"))
                 app.lineage_menu = FakeField(t("Other"))
@@ -555,24 +553,24 @@ class UiScalingTests(unittest.TestCase):
     def test_all_tk_listboxes_disable_exportselection(self):
         import ast
 
-        main_source = (Path(__file__).resolve().parent.parent / "main.py").read_text(
-            encoding="utf-8"
-        )
-        tree = ast.parse(main_source)
-        listbox_calls = [
-            node
-            for node in ast.walk(tree)
-            if isinstance(node, ast.Call)
-            and isinstance(node.func, ast.Attribute)
-            and node.func.attr == "Listbox"
-        ]
+        repo_root = Path(__file__).resolve().parent.parent
+        listbox_calls: list[tuple[str, ast.Call]] = []
+        for ui_file in [repo_root / "main.py", *sorted(repo_root.glob("ui_*.py"))]:
+            tree = ast.parse(ui_file.read_text(encoding="utf-8"))
+            for node in ast.walk(tree):
+                if (
+                    isinstance(node, ast.Call)
+                    and isinstance(node.func, ast.Attribute)
+                    and node.func.attr == "Listbox"
+                ):
+                    listbox_calls.append((ui_file.name, node))
         self.assertGreaterEqual(len(listbox_calls), 5)
-        for call in listbox_calls:
+        for filename, call in listbox_calls:
             kw = {item.arg: item.value for item in call.keywords}
             self.assertIn(
                 "exportselection",
                 kw,
-                f"Listbox at line {call.lineno} missing exportselection=False",
+                f"Listbox in {filename}:{call.lineno} missing exportselection=False",
             )
             self.assertIsInstance(kw["exportselection"], ast.Constant)
             self.assertFalse(kw["exportselection"].value)
@@ -851,13 +849,10 @@ class UiScalingTests(unittest.TestCase):
     def test_optional_tk9_bindings_are_guarded_for_windows_tk86(self):
         import ast
 
-        main_source = (Path(__file__).resolve().parent.parent / "main.py").read_text(
-            encoding="utf-8"
-        )
-        tree = ast.parse(main_source)
+        repo_root = Path(__file__).resolve().parent.parent
         guarded_events = {"<Button-6>", "<Button-7>", "<TouchpadScroll>"}
 
-        def visit(node: ast.AST, in_try: bool = False) -> None:
+        def visit(node: ast.AST, filename: str, in_try: bool = False) -> None:
             if isinstance(node, ast.Try):
                 handles_tcl = any(
                     h.type is None
@@ -866,11 +861,11 @@ class UiScalingTests(unittest.TestCase):
                     for h in node.handlers
                 )
                 for stmt in node.body:
-                    visit(stmt, in_try=in_try or handles_tcl)
+                    visit(stmt, filename, in_try=in_try or handles_tcl)
                 for handler in node.handlers:
-                    visit(handler, in_try=in_try)
+                    visit(handler, filename, in_try=in_try)
                 for stmt in node.orelse + node.finalbody:
-                    visit(stmt, in_try=in_try)
+                    visit(stmt, filename, in_try=in_try)
                 return
             if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
                 if node.func.attr in ("bind", "bind_all") and node.args:
@@ -878,12 +873,13 @@ class UiScalingTests(unittest.TestCase):
                     if isinstance(arg0, ast.Constant) and arg0.value in guarded_events:
                         self.assertTrue(
                             in_try,
-                            f"Unguarded Tk 9/X11 binding {arg0.value!r} at line {node.lineno}",
+                            f"Unguarded Tk 9/X11 binding {arg0.value!r} in {filename}:{node.lineno}",
                         )
             for child in ast.iter_child_nodes(node):
-                visit(child, in_try=in_try)
+                visit(child, filename, in_try=in_try)
 
-        visit(tree)
+        for ui_file in [repo_root / "main.py", *sorted(repo_root.glob("ui_*.py"))]:
+            visit(ast.parse(ui_file.read_text(encoding="utf-8")), ui_file.name)
 
     def test_compute_graph_expands_width_to_include_root_partner_union_hub(self):
         people = [
@@ -931,10 +927,10 @@ class UiScalingTests(unittest.TestCase):
 
         # Regression guard: the Person profiles tab in _export_pdf must not instantiate
         # per-person CTkCheckBox widgets (which froze dialog startup for ~1s on 150+ people).
-        main_source = (Path(__file__).resolve().parent.parent / "main.py").read_text(
-            encoding="utf-8"
-        )
-        tree = ast.parse(main_source)
+        dialogs_source = (
+            Path(__file__).resolve().parent.parent / "ui_dialogs.py"
+        ).read_text(encoding="utf-8")
+        tree = ast.parse(dialogs_source)
         export_fn = next(
             node
             for node in ast.walk(tree)

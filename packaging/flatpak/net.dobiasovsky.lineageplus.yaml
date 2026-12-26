@@ -93,7 +93,7 @@ modules:
       - python3 build_native.py --abi3
       - python3 -c "import graph_routing; assert graph_routing.USING_CPP_ROUTING, 'C++ routing failed'"
       - mkdir -p /app/lib/lineage-plus /app/bin /app/share/applications /app/share/metainfo /app/share/mime/packages /app/share/icons/hicolor/512x512/apps
-      - cp -a main.py genealogy.py graph_cards.py graph_routing.py i18n.py pdf_export.py file_support.py updater.py version.py _graph_routing_cpp.abi3.so /app/lib/lineage-plus/
+      - cp -a main.py ui_icons.py ui_platform.py ui_graph_helpers.py ui_widgets.py ui_graph_view.py ui_person_editor.py ui_photos.py ui_dialogs.py genealogy.py graph_cards.py graph_routing.py i18n.py pdf_export.py file_support.py updater.py version.py _graph_routing_cpp.abi3.so /app/lib/lineage-plus/
       - cp -a locales assets /app/lib/lineage-plus/
       - install -Dm644 packaging/flatpak/net.dobiasovsky.lineageplus.desktop /app/share/applications/net.dobiasovsky.lineageplus.desktop
       - install -Dm644 packaging/flatpak/net.dobiasovsky.lineageplus.metainfo.xml /app/share/metainfo/net.dobiasovsky.lineageplus.metainfo.xml

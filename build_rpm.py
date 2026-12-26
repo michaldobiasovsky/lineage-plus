@@ -19,6 +19,14 @@ ROOT = Path(__file__).resolve().parent
 PACKAGING_DIR = ROOT / "packaging" / "fedora"
 APP_MODULES = (
     "main.py",
+    "ui_icons.py",
+    "ui_platform.py",
+    "ui_graph_helpers.py",
+    "ui_widgets.py",
+    "ui_graph_view.py",
+    "ui_person_editor.py",
+    "ui_photos.py",
+    "ui_dialogs.py",
     "genealogy.py",
     "graph_routing.py",
     "graph_cards.py",
