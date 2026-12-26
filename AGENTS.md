@@ -18,4 +18,5 @@ Lineage+ (Czech: Rodokmen+) — Multilingual desktop genealogy app (English cano
 - Write all new user-facing strings in English via `i18n.t(...)` / `i18n.tn(...)` and add their entries to every locale file in `locales/` (`locales/en.json`, `locales/cs.json`). `tests/test_i18n.py` enforces 100% coverage and matching placeholders across all locale files.
 
 ## Gotchas
+- **Database backward compatibility is mandatory:** real users already have `.lineage` / `.rodokmen` / `.sqlite3` databases and JSON backups in the wild. Any schema, storage, or backup change MUST remain 100% backward-compatible with older user files via automatic, non-destructive migration (never drop, overwrite, or invalidate existing user data, and always create a backup before any automated repair).
 - Root contains the user's real data (`*.sqlite3`, `*.rodokmen`, `*.lineage`, `*.pdf`, `*.json` backups); they are gitignored. Don't modify, delete, or commit them; tests should use temp files.

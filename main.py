@@ -177,6 +177,7 @@ class GenealogyApp(
         self.workspace_built = False
         self.file_path_label: ctk.CTkLabel | None = None
         self.settings_window: ctk.CTkToplevel | None = None
+        self.db_health_window: ctk.CTkToplevel | None = None
         self.update_window: ctk.CTkToplevel | None = None
         self._update_check_job: str | None = None
         self._checking_updates = False
@@ -756,6 +757,7 @@ class GenealogyApp(
                 except tk.TclError:
                     pass
         self.settings_window = None
+        self.db_health_window = None
         self.lineage_window = None
         self.lineage_filter_window = None
         self.pdf_export_window = None
@@ -811,7 +813,58 @@ class GenealogyApp(
             )
             current_mode = "Dark" if ctk.get_appearance_mode() == "Dark" else "Light"
             new_store.appearance_mode = current_mode
-        except (OSError, ValueError, sqlite3.Error) as error:
+        except sqlite3.DatabaseError as error:
+            if (
+                not create_empty
+                and show_errors
+                and target.is_file()
+                and messagebox.askyesno(
+                    t("Corrupted database file"),
+                    t(
+                        "The file could not be opened because the SQLite database appears "
+                        "to be corrupted:\n{error}\n\n"
+                        "Would you like to create a .bak backup and try to recover readable data?",
+                        error=error,
+                    ),
+                    parent=self,
+                )
+            ):
+                try:
+                    recovery = GenealogyStore.recover_corrupted_database(
+                        target, create_backup=True
+                    )
+                    new_store = GenealogyStore(target)
+                    current_mode = (
+                        "Dark" if ctk.get_appearance_mode() == "Dark" else "Light"
+                    )
+                    new_store.appearance_mode = current_mode
+                    backup_note = (
+                        t(
+                            "\nBackup saved to: {path}",
+                            path=recovery["backup_path"].name,
+                        )
+                        if recovery.get("backup_path")
+                        else ""
+                    )
+                    messagebox.showinfo(
+                        t("Database recovered"),
+                        t(
+                            "Database recovery succeeded ({people} people recovered).{backup}",
+                            people=recovery["recovered_people"],
+                            backup=backup_note,
+                        ),
+                        parent=self,
+                    )
+                except (OSError, ValueError, RuntimeError, sqlite3.Error) as rec_err:
+                    messagebox.showerror(
+                        t("Cannot open file"), str(rec_err), parent=self
+                    )
+                    return False
+            else:
+                if show_errors:
+                    messagebox.showerror(t("Cannot open file"), str(error), parent=self)
+                return False
+        except (OSError, ValueError) as error:
             if show_errors:
                 messagebox.showerror(t("Cannot open file"), str(error), parent=self)
             return False
@@ -860,7 +913,33 @@ class GenealogyApp(
         self._refresh_people()
         self._select_initial_person()
         self._draw_graph()
+        if not create_empty and show_errors:
+            self.after(250, self._check_opened_database_health)
         return True
+
+    def _check_opened_database_health(self) -> None:
+        if self.store is None:
+            return
+        try:
+            issues = self.store.check_database_health()
+        except sqlite3.Error:
+            return
+        notable = [
+            item for item in issues if item.get("severity") in ("error", "warning")
+        ]
+        if not notable:
+            return
+        summary_lines = "\n".join(f"• {item['summary']}" for item in notable[:6])
+        if messagebox.askyesno(
+            t("Database check"),
+            t(
+                "Potential database issues were detected:\n\n{details}\n\n"
+                "Open the database check & repair tool? (A backup will be created before any changes.)",
+                details=summary_lines,
+            ),
+            parent=self,
+        ):
+            self._open_database_health_dialog()
 
     def _new_file(self, _event: tk.Event | None = None) -> None:
         path = filedialog.asksaveasfilename(

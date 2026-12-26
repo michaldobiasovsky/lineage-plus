@@ -1888,6 +1888,171 @@ class GenealogyStoreTests(unittest.TestCase):
         self.assertNotIn("d", badges)
         self.assertNotIn("e", badges)
 
+    def test_database_health_check_and_repair_fixes_issues_with_backup(self):
+        # Clean store has zero issues and repair creates no unnecessary backup.
+        father_id = self.store.add_person({"firstName": "Jan", "lastName": "Novák", "gender": "male"})
+        mother_id = self.store.add_person({"firstName": "Anna", "lastName": "Nováková", "gender": "female"})
+        child1_id = self.store.add_person({"firstName": "Petr", "lastName": "Novák", "gender": "male"})
+        child2_id = self.store.add_person({"firstName": "Eva", "lastName": "Nováková", "gender": "female"})
+        self.store.set_root(child1_id)
+        self.assertEqual(self.store.check_database_health(), [])
+        noop = self.store.repair_database(create_backup=True)
+        self.assertIsNone(noop["backup_path"])
+        self.assertEqual(noop["fixed"], [])
+
+        # Inject every auto-fixable inconsistency directly via SQL.
+        conn = self.store.connection
+        conn.execute("PRAGMA foreign_keys = OFF")
+        with conn:
+            # 1. Invalid root_id.
+            conn.execute("UPDATE metadata SET value = 'missing-root' WHERE key = 'root_id'")
+            # 2. Empty unused family.
+            conn.execute(
+                "INSERT INTO families (id, partner1_id, partner2_id, union_type, kind) "
+                "VALUES ('fam-empty', NULL, NULL, 'unknown', 'union')"
+            )
+            # 3. Single-person sibling group.
+            conn.execute(
+                "INSERT INTO families (id, partner1_id, partner2_id, union_type, kind) "
+                "VALUES ('fam-single-sib', NULL, NULL, 'unknown', 'sibling_group')"
+            )
+            conn.execute(
+                "INSERT INTO family_children (family_id, child_id, relationship_type, is_primary) "
+                "VALUES ('fam-single-sib', ?, 'unknown', 0)",
+                (child2_id,),
+            )
+            # 4. Unknown lineage on a person.
+            conn.execute(
+                "UPDATE persons SET lineage = 'deleted-lineage' WHERE id = ?",
+                (child2_id,),
+            )
+            # 5. Duplicate unions for the same couple, each holding different children + an event.
+            conn.execute(
+                "INSERT INTO families (id, partner1_id, partner2_id, union_type, partner1_role, partner2_role, kind) "
+                "VALUES ('fam-dup-unknown', ?, ?, 'unknown', 'father', 'mother', 'union')",
+                (father_id, mother_id),
+            )
+            conn.execute(
+                "INSERT INTO families (id, partner1_id, partner2_id, union_type, partner1_role, partner2_role, kind) "
+                "VALUES ('fam-dup-marriage', ?, ?, 'marriage', 'father', 'mother', 'union')",
+                (mother_id, father_id),
+            )
+            conn.execute(
+                "INSERT INTO family_children (family_id, child_id, relationship_type, is_primary) "
+                "VALUES ('fam-dup-unknown', ?, 'biological', 1)",
+                (child1_id,),
+            )
+            conn.execute(
+                "INSERT INTO family_children (family_id, child_id, relationship_type, is_primary) "
+                "VALUES ('fam-dup-marriage', ?, 'biological', 1)",
+                (child1_id,),
+            )
+            conn.execute(
+                "INSERT INTO family_children (family_id, child_id, relationship_type, is_primary) "
+                "VALUES ('fam-dup-unknown', ?, 'biological', 1)",
+                (child2_id,),
+            )
+            conn.execute(
+                "INSERT INTO events (id, event_type, family_id, date_text, description) "
+                "VALUES ('ev-marriage', 'marriage', 'fam-dup-unknown', '1980', 'Church')"
+            )
+            # 6. Broken foreign key row.
+            conn.execute(
+                "INSERT INTO family_children (family_id, child_id, relationship_type, is_primary) "
+                "VALUES ('fam-dup-marriage', 'ghost-child', 'biological', 0)"
+            )
+        conn.execute("PRAGMA foreign_keys = ON")
+
+        before_issues = self.store.check_database_health()
+        before_by_code = {item["code"]: item for item in before_issues}
+        self.assertTrue(
+            {
+                "foreign_key",
+                "invalid_root",
+                "empty_family",
+                "singleton_sibling_group",
+                "unknown_lineage",
+                "multiple_primary_families",
+                "duplicate_union",
+            }.issubset(before_by_code)
+        )
+        # Every issue must include a human explanation and concrete affected item details.
+        for issue in before_issues:
+            self.assertTrue(issue.get("description"))
+            self.assertTrue(issue.get("items"))
+        self.assertTrue(
+            any("Eva Nováková" in line for line in before_by_code["singleton_sibling_group"]["items"])
+        )
+        self.assertTrue(
+            any("Jan Novák" in line and "Anna Nováková" in line for line in before_by_code["duplicate_union"]["items"])
+        )
+
+        result = self.store.repair_database(create_backup=True)
+        self.assertIsNotNone(result["backup_path"])
+        assert result["backup_path"] is not None
+        self.assertTrue(result["backup_path"].is_file())
+        self.assertEqual(result["remaining"], [])
+        self.assertEqual(self.store.check_database_health(), [])
+
+        # Verify zero user data lost: both children and the union event survived merge into marriage union.
+        families = self.store.list_families()
+        self.assertEqual(len(families), 1)
+        self.assertEqual(families[0]["id"], "fam-dup-marriage")
+        self.assertEqual(families[0]["unionType"], "marriage")
+        self.assertEqual(
+            {ch["childId"] for ch in families[0]["children"]},
+            {child1_id, child2_id},
+        )
+        ev = self.store.connection.execute(
+            "SELECT family_id, date_text FROM events WHERE id = 'ev-marriage'"
+        ).fetchone()
+        self.assertIsNotNone(ev)
+        self.assertEqual(ev["family_id"], "fam-dup-marriage")
+        self.assertEqual(ev["date_text"], "1980")
+
+        # Root is valid and unknown lineage fell back to 'other'.
+        self.assertIsNotNone(self.store.get_person(self.store.root_id or ""))
+        self.assertEqual(self.store.get_person(child2_id)["lineage"], "other")
+
+    def test_ancestry_cycle_is_reported_as_manual_and_recovery_rebuilds_database(self):
+        p1 = self.store.add_person({"firstName": "A"})
+        p2 = self.store.add_person({"firstName": "B"})
+        self.store.set_root(p1)
+        conn = self.store.connection
+        with conn:
+            conn.execute(
+                "INSERT INTO families (id, partner1_id, union_type, kind) VALUES ('f1', ?, 'unknown', 'union')",
+                (p1,),
+            )
+            conn.execute(
+                "INSERT INTO family_children (family_id, child_id, relationship_type, is_primary) VALUES ('f1', ?, 'biological', 1)",
+                (p2,),
+            )
+            conn.execute(
+                "INSERT INTO families (id, partner1_id, union_type, kind) VALUES ('f2', ?, 'unknown', 'union')",
+                (p2,),
+            )
+            conn.execute(
+                "INSERT INTO family_children (family_id, child_id, relationship_type, is_primary) VALUES ('f2', ?, 'biological', 1)",
+                (p1,),
+            )
+        issues = self.store.check_database_health()
+        cycle_issue = next((i for i in issues if i["code"] == "ancestry_cycle"), None)
+        self.assertIsNotNone(cycle_issue)
+        assert cycle_issue is not None
+        self.assertFalse(cycle_issue["auto_fixable"])
+        self.assertEqual(cycle_issue["severity"], "error")
+
+        # Recovery rebuilds a file cleanly while creating a .bak copy of the original.
+        db_path = self.store.path
+        self.store.close()
+        rec = GenealogyStore.recover_corrupted_database(db_path, create_backup=True)
+        self.assertIsNotNone(rec["backup_path"])
+        self.assertTrue(rec["backup_path"].is_file())
+        self.assertEqual(rec["recovered_people"], 2)
+        self.store = GenealogyStore(db_path)
+        self.assertEqual(self.store.count(), 2)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -364,6 +364,30 @@ class AppDialogsMixin:
                 command=self._open_lineage_manager,
             ).grid(row=2, column=0, padx=14, pady=(0, 12), sticky="ew")
 
+            health_section = ctk.CTkFrame(content)
+            health_section.grid(row=section_row, column=0, padx=6, pady=6, sticky="ew")
+            section_row += 1
+            health_section.grid_columnconfigure(0, weight=1)
+            ctk.CTkLabel(
+                health_section,
+                text=t("Database maintenance"),
+                font=ctk.CTkFont(size=17, weight="bold"),
+            ).grid(row=0, column=0, padx=14, pady=(12, 4), sticky="w")
+            ctk.CTkLabel(
+                health_section,
+                text=t(
+                    "Checks SQLite file integrity and family tree consistency. "
+                    "Before repairing, a timestamped .bak backup is automatically saved next to your file."
+                ),
+                wraplength=470,
+                justify="left",
+            ).grid(row=1, column=0, padx=14, pady=(0, 10), sticky="w")
+            ctk.CTkButton(
+                health_section,
+                text=t("Check & repair database…"),
+                command=self._open_database_health_dialog,
+            ).grid(row=2, column=0, padx=14, pady=(0, 12), sticky="ew")
+
         update_section = ctk.CTkFrame(content)
         update_section.grid(row=section_row, column=0, padx=6, pady=6, sticky="ew")
         update_section.grid_columnconfigure(0, weight=1)
@@ -851,6 +875,247 @@ class AppDialogsMixin:
 
         window.protocol("WM_DELETE_WINDOW", close_dialog)
         window.bind("<Escape>", lambda _event: close_dialog())
+
+    def _open_database_health_dialog(self) -> None:
+        if self.store is None:
+            return
+        self._flush_person_autosave()
+        existing = getattr(self, "db_health_window", None)
+        if existing is not None and existing.winfo_exists():
+            existing.lift()
+            existing.focus_force()
+            return
+
+        dialog = ctk.CTkToplevel(self)
+        dialog.title(t("Database check & repair"))
+        dialog.geometry("660x520")
+        dialog.minsize(520, 400)
+        _prepare_dialog_window(dialog, self)
+        dialog.grid_columnconfigure(0, weight=1)
+        dialog.grid_rowconfigure(2, weight=1)
+        self.db_health_window = dialog
+
+        ctk.CTkLabel(
+            dialog,
+            text=t("Database check & repair"),
+            font=ctk.CTkFont(size=20, weight="bold"),
+            anchor="w",
+        ).grid(row=0, column=0, padx=20, pady=(16, 4), sticky="ew")
+
+        status_label = ctk.CTkLabel(
+            dialog,
+            text="",
+            justify="left",
+            anchor="w",
+            wraplength=530,
+        )
+        status_label.grid(row=1, column=0, padx=20, pady=(0, 8), sticky="ew")
+
+        results_box = ctk.CTkScrollableFrame(dialog)
+        results_box.grid(row=2, column=0, padx=20, pady=(0, 10), sticky="nsew")
+        results_box.grid_columnconfigure(0, weight=1)
+
+        actions = ctk.CTkFrame(dialog, fg_color="transparent")
+        actions.grid(row=3, column=0, padx=20, pady=(0, 16), sticky="ew")
+        actions.grid_columnconfigure(0, weight=1)
+
+        recheck_btn = ctk.CTkButton(
+            actions,
+            text=t("Re-check"),
+            fg_color="transparent",
+            border_width=1,
+            text_color=("gray10", "gray90"),
+            width=110,
+        )
+        recheck_btn.grid(row=0, column=0, sticky="w")
+
+        repair_btn = ctk.CTkButton(
+            actions,
+            text=t("Create backup & repair"),
+            width=190,
+        )
+        repair_btn.grid(row=0, column=1, padx=(8, 8), sticky="e")
+
+        close_btn = ctk.CTkButton(
+            actions,
+            text=t("Close"),
+            fg_color="transparent",
+            border_width=1,
+            text_color=("gray10", "gray90"),
+            width=96,
+            command=dialog.destroy,
+        )
+        close_btn.grid(row=0, column=2, sticky="e")
+
+        severity_badges = {
+            "error": ("#c94a4a", t("Error")),
+            "warning": ("#c98a2c", t("Warning")),
+            "info": ("#4a80b5", t("Info")),
+        }
+
+        def render_issues(
+            issues: list[dict[str, Any]],
+            *,
+            banner: str | None = None,
+        ) -> None:
+            for child in results_box.winfo_children():
+                child.destroy()
+
+            fixable_count = sum(1 for item in issues if item.get("auto_fixable"))
+            if banner is not None:
+                status_label.configure(text=banner)
+            elif not issues:
+                status_label.configure(
+                    text=t("Database is healthy — no integrity or consistency issues found.")
+                )
+            elif fixable_count > 0:
+                status_label.configure(
+                    text=t(
+                        "Found {total} issue(s) ({fixable} can be repaired automatically after creating a .bak backup).",
+                        total=len(issues),
+                        fixable=fixable_count,
+                    )
+                )
+            else:
+                status_label.configure(
+                    text=t(
+                        "Found {total} issue(s) requiring manual review.",
+                        total=len(issues),
+                    )
+                )
+
+            if not issues:
+                ctk.CTkLabel(
+                    results_box,
+                    text=t("✓ SQLite file integrity, foreign keys, root person, unions, and lineages are valid."),
+                    text_color=("#1f7a3f", "#6fd494"),
+                    justify="left",
+                    anchor="w",
+                    wraplength=500,
+                ).grid(row=0, column=0, padx=8, pady=12, sticky="ew")
+            else:
+                for row_idx, item in enumerate(issues):
+                    card = ctk.CTkFrame(results_box)
+                    card.grid(row=row_idx, column=0, padx=4, pady=5, sticky="ew")
+                    card.grid_columnconfigure(1, weight=1)
+                    color, badge_text = severity_badges.get(
+                        item.get("severity", "info"), ("#4a80b5", t("Info"))
+                    )
+                    ctk.CTkLabel(
+                        card,
+                        text=badge_text,
+                        fg_color=color,
+                        text_color="#ffffff",
+                        corner_radius=6,
+                        width=76,
+                        font=ctk.CTkFont(size=11, weight="bold"),
+                    ).grid(row=0, column=0, padx=(10, 10), pady=(10, 4), sticky="nw")
+                    ctk.CTkLabel(
+                        card,
+                        text=item["summary"],
+                        font=ctk.CTkFont(size=13, weight="bold"),
+                        justify="left",
+                        anchor="w",
+                        wraplength=470,
+                    ).grid(row=0, column=1, padx=(0, 12), pady=(10, 2), sticky="ew")
+
+                    next_row = 1
+                    description = str(item.get("description") or "").strip()
+                    if description:
+                        ctk.CTkLabel(
+                            card,
+                            text=description,
+                            text_color=("gray30", "gray72"),
+                            font=ctk.CTkFont(size=12),
+                            justify="left",
+                            anchor="w",
+                            wraplength=470,
+                        ).grid(
+                            row=next_row,
+                            column=1,
+                            padx=(0, 12),
+                            pady=(0, 6 if item.get("items") else 10),
+                            sticky="ew",
+                        )
+                        next_row += 1
+
+                    raw_items = list(item.get("items") or ())
+                    if raw_items:
+                        max_shown = 10
+                        shown = [f"• {entry}" for entry in raw_items[:max_shown]]
+                        if len(raw_items) > max_shown:
+                            shown.append(
+                                t("… and {count} more", count=len(raw_items) - max_shown)
+                            )
+                        ctk.CTkLabel(
+                            card,
+                            text="\n".join(shown),
+                            font=ctk.CTkFont(size=12),
+                            justify="left",
+                            anchor="w",
+                            wraplength=470,
+                        ).grid(
+                            row=next_row,
+                            column=1,
+                            padx=(4, 12),
+                            pady=(0, 10),
+                            sticky="ew",
+                        )
+
+            repair_btn.configure(state="normal" if fixable_count > 0 else "disabled")
+
+        def run_check() -> None:
+            if self.store is None:
+                return
+            issues = self.store.check_database_health()
+            render_issues(issues)
+
+        def run_repair() -> None:
+            if self.store is None:
+                return
+            try:
+                result = self.store.repair_database(create_backup=True)
+            except (OSError, ValueError, RuntimeError, sqlite3.Error) as error:
+                messagebox.showerror(
+                    t("Database repair failed"), str(error), parent=dialog
+                )
+                return
+
+            self._sync_parent_choices()
+            self._refresh_people()
+            if self.selected_id and self.store.get_person(self.selected_id):
+                self._render_person()
+            else:
+                self._select_initial_person()
+            self._draw_graph(preserve_view=False)
+
+            backup_path = result.get("backup_path")
+            backup_msg = (
+                t(" Backup saved as {name}.", name=backup_path.name)
+                if backup_path is not None
+                else ""
+            )
+            fixed_count = len(result.get("fixed", []))
+            remaining = result.get("remaining", [])
+            if not remaining:
+                banner = t(
+                    "Repaired {count} issue(s). Database is now healthy.{backup}",
+                    count=fixed_count,
+                    backup=backup_msg,
+                )
+            else:
+                banner = t(
+                    "Repaired {count} issue(s); {remaining} still require manual review.{backup}",
+                    count=fixed_count,
+                    remaining=len(remaining),
+                    backup=backup_msg,
+                )
+            render_issues(remaining, banner=banner)
+
+        recheck_btn.configure(command=run_check)
+        repair_btn.configure(command=run_repair)
+        dialog.bind("<Escape>", lambda _event: dialog.destroy())
+        run_check()
 
     def _open_lineage_manager(self) -> None:
         if self.lineage_window and self.lineage_window.winfo_exists():

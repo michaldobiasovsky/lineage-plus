@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import json
 import base64
+from datetime import datetime
 import hashlib
 from io import BytesIO
 import math
 import os
 import re
+import shutil
 import sqlite3
 import tempfile
 import unicodedata
@@ -3848,6 +3850,807 @@ class GenealogyStore:
                 self.connection.execute(
                     "UPDATE metadata SET value = '' WHERE key = 'root_id'"
                 )
+
+    @staticmethod
+    def _timestamped_backup_path(source_path: Path, suffix: str = ".bak") -> Path:
+        stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+        candidate = source_path.with_name(f"{source_path.name}.{stamp}{suffix}")
+        counter = 1
+        while candidate.exists():
+            candidate = source_path.with_name(
+                f"{source_path.name}.{stamp}-{counter}{suffix}"
+            )
+            counter += 1
+        return candidate
+
+    def create_backup_copy(self, suffix: str = ".bak") -> Path | None:
+        """Create a timestamped backup copy of the database file before repair."""
+        if self._is_memory or not self.path.exists():
+            return None
+        backup_path = self._timestamped_backup_path(self.path, suffix=suffix)
+        try:
+            dest = sqlite3.connect(backup_path)
+            try:
+                self.connection.backup(dest)
+            finally:
+                dest.close()
+        except sqlite3.Error:
+            shutil.copy2(self.path, backup_path)
+        return backup_path
+
+    def _find_duplicate_union_groups(self) -> list[list[sqlite3.Row]]:
+        rows = self.connection.execute(
+            """
+            SELECT f.id, f.partner1_id, f.partner2_id, f.union_type,
+                   (SELECT COUNT(*) FROM family_children fc WHERE fc.family_id = f.id) AS child_count,
+                   (SELECT COUNT(*) FROM events e WHERE e.family_id = f.id) AS event_count
+            FROM families f
+            WHERE f.kind = 'union'
+              AND f.partner1_id IS NOT NULL
+              AND f.partner2_id IS NOT NULL
+            ORDER BY f.rowid
+            """
+        ).fetchall()
+        grouped: dict[tuple[str, str], list[sqlite3.Row]] = defaultdict(list)
+        for row in rows:
+            p1, p2 = str(row["partner1_id"]), str(row["partner2_id"])
+            key = (p1, p2) if p1 < p2 else (p2, p1)
+            grouped[key].append(row)
+        return [group for group in grouped.values() if len(group) > 1]
+
+    def _detect_ancestry_cycle_ids(self) -> list[str]:
+        rows = self.connection.execute(
+            """
+            SELECT fc.child_id, f.partner1_id, f.partner2_id
+            FROM family_children fc
+            JOIN families f ON f.id = fc.family_id
+            WHERE f.kind != 'sibling_group'
+            """
+        ).fetchall()
+        parents_of: dict[str, set[str]] = defaultdict(set)
+        nodes: set[str] = set()
+        for row in rows:
+            child_id = str(row["child_id"])
+            nodes.add(child_id)
+            for key in ("partner1_id", "partner2_id"):
+                pid = row[key]
+                if pid:
+                    parents_of[child_id].add(str(pid))
+                    nodes.add(str(pid))
+
+        state: dict[str, int] = {}  # 0=unvisited, 1=visiting, 2=done
+        in_cycle: set[str] = set()
+        stack: list[str] = []
+
+        def dfs(node: str) -> None:
+            state[node] = 1
+            stack.append(node)
+            for parent in parents_of.get(node, ()):
+                st = state.get(parent, 0)
+                if st == 1:
+                    idx = stack.index(parent)
+                    in_cycle.update(stack[idx:])
+                elif st == 0:
+                    dfs(parent)
+            stack.pop()
+            state[node] = 2
+
+        for node in sorted(nodes):
+            if state.get(node, 0) == 0:
+                dfs(node)
+        return sorted(in_cycle)
+
+    def _health_person_label(self, person_id: str | None) -> str:
+        if not person_id:
+            return t("Unnamed person")
+        row = self.connection.execute(
+            "SELECT given_name, current_surname, birth_surname FROM persons WHERE id = ?",
+            (person_id,),
+        ).fetchone()
+        if row is None:
+            return str(person_id)
+        surname = row["current_surname"] or row["birth_surname"] or ""
+        name = " ".join(part for part in (row["given_name"], surname) if part).strip()
+        return name or t("Unnamed person")
+
+    @staticmethod
+    def _health_union_label(union_type: str | None) -> str:
+        labels = {
+            "marriage": t("Marriage"),
+            "partnership": t("Partnership"),
+            "unmarried": t("Unmarried union"),
+            "biological": t("Biological pair"),
+            "unknown": t("Unspecified"),
+        }
+        return labels.get(str(union_type or "unknown"), t("Unspecified"))
+
+    def check_database_health(self) -> list[dict[str, Any]]:
+        """Run non-destructive SQLite integrity and genealogy consistency checks."""
+        issues: list[dict[str, Any]] = []
+
+        # 1. SQLite physical/page integrity check.
+        try:
+            qc_rows = self.connection.execute("PRAGMA quick_check").fetchall()
+            qc_values = [str(row[0]) for row in qc_rows]
+            if qc_values != ["ok"]:
+                issues.append(
+                    {
+                        "code": "sqlite_integrity",
+                        "severity": "error",
+                        "auto_fixable": not self._is_memory,
+                        "count": len(qc_values),
+                        "summary": t(
+                            "SQLite file integrity check reported errors ({count}).",
+                            count=len(qc_values),
+                        ),
+                        "description": t(
+                            "The underlying SQLite file structure has page or index corruption. "
+                            "Repair creates a .bak copy and rebuilds all readable tables into a fresh database file."
+                        ),
+                        "items": qc_values[:10],
+                    }
+                )
+        except sqlite3.DatabaseError as error:
+            issues.append(
+                {
+                    "code": "sqlite_integrity",
+                    "severity": "error",
+                    "auto_fixable": not self._is_memory,
+                    "count": 1,
+                    "summary": t(
+                        "SQLite file integrity check reported errors ({count}).",
+                        count=1,
+                    ),
+                    "description": t(
+                        "The underlying SQLite file structure has page or index corruption. "
+                        "Repair creates a .bak copy and rebuilds all readable tables into a fresh database file."
+                    ),
+                    "items": [str(error)],
+                }
+            )
+            return issues
+
+        # 2. Foreign-key consistency check.
+        try:
+            fk_rows = self.connection.execute("PRAGMA foreign_key_check").fetchall()
+            if fk_rows:
+                fk_items = [
+                    t(
+                        "Table {table} (row {rowid}) → missing record in {parent}",
+                        table=row[0],
+                        rowid=row[1],
+                        parent=row[2],
+                    )
+                    for row in fk_rows
+                ]
+                issues.append(
+                    {
+                        "code": "foreign_key",
+                        "severity": "error",
+                        "auto_fixable": True,
+                        "count": len(fk_rows),
+                        "summary": t(
+                            "Broken database references found ({count}).",
+                            count=len(fk_rows),
+                        ),
+                        "description": t(
+                            "Some records point to a person, family, place, or photo that no longer exists. "
+                            "Repair clears dangling references and removes broken link rows."
+                        ),
+                        "items": fk_items,
+                    }
+                )
+        except sqlite3.DatabaseError:
+            pass
+
+        # 3. Root person pointer check.
+        person_count = int(
+            self.connection.execute("SELECT COUNT(*) FROM persons").fetchone()[0]
+        )
+        root_row = self.connection.execute(
+            "SELECT value FROM metadata WHERE key = 'root_id'"
+        ).fetchone()
+        raw_root = str(root_row["value"]).strip() if root_row else ""
+        root_exists = bool(
+            raw_root
+            and self.connection.execute(
+                "SELECT 1 FROM persons WHERE id = ?", (raw_root,)
+            ).fetchone()
+        )
+        if (raw_root and not root_exists) or (person_count > 0 and not raw_root):
+            root_detail = (
+                t("Stored root ID: {id} (person not found)", id=raw_root)
+                if raw_root
+                else t("No root person is currently set.")
+            )
+            issues.append(
+                {
+                    "code": "invalid_root",
+                    "severity": "warning",
+                    "auto_fixable": True,
+                    "count": 1,
+                    "summary": t("Root person reference is missing or points to a deleted person."),
+                    "description": t(
+                        "The tree needs a valid root person for graph layout. "
+                        "Repair selects an existing person as root (you can change it anytime)."
+                    ),
+                    "items": [root_detail],
+                }
+            )
+
+        # 4. Empty orphan families (no partners, no children, no events).
+        empty_rows = self.connection.execute(
+            """
+            SELECT f.id, f.kind, f.union_type
+            FROM families f
+            WHERE f.partner1_id IS NULL
+              AND f.partner2_id IS NULL
+              AND NOT EXISTS (SELECT 1 FROM family_children fc WHERE fc.family_id = f.id)
+              AND NOT EXISTS (SELECT 1 FROM events e WHERE e.family_id = f.id)
+            ORDER BY f.rowid
+            """
+        ).fetchall()
+        if empty_rows:
+            empty_items = [
+                (
+                    t("Empty sibling group (ID {id})", id=str(row["id"])[:8])
+                    if row["kind"] == "sibling_group"
+                    else t(
+                        "Empty union ({union}, ID {id})",
+                        union=self._health_union_label(row["union_type"]),
+                        id=str(row["id"])[:8],
+                    )
+                )
+                for row in empty_rows
+            ]
+            issues.append(
+                {
+                    "code": "empty_family",
+                    "severity": "info",
+                    "auto_fixable": True,
+                    "count": len(empty_rows),
+                    "summary": t(
+                        "Empty unused family records found ({count}).",
+                        count=len(empty_rows),
+                    ),
+                    "description": t(
+                        "Leftover family records with no partners, no children, and no events "
+                        "(usually remaining after deleting people). Repair safely removes these empty placeholders without affecting any person."
+                    ),
+                    "items": empty_items,
+                }
+            )
+
+        # 5. Degenerate sibling groups with only 1 member (and no events).
+        singleton_rows = self.connection.execute(
+            """
+            SELECT f.id, fc.child_id
+            FROM families f
+            JOIN family_children fc ON fc.family_id = f.id
+            WHERE f.kind = 'sibling_group'
+              AND f.partner1_id IS NULL
+              AND f.partner2_id IS NULL
+              AND (SELECT COUNT(*) FROM family_children fc2 WHERE fc2.family_id = f.id) = 1
+              AND NOT EXISTS (SELECT 1 FROM events e WHERE e.family_id = f.id)
+            ORDER BY f.rowid
+            """
+        ).fetchall()
+        if singleton_rows:
+            singleton_items = [
+                t(
+                    "{name} (sole remaining member of sibling group {id})",
+                    name=self._health_person_label(row["child_id"]),
+                    id=str(row["id"])[:8],
+                )
+                for row in singleton_rows
+            ]
+            issues.append(
+                {
+                    "code": "singleton_sibling_group",
+                    "severity": "info",
+                    "auto_fixable": True,
+                    "count": len(singleton_rows),
+                    "summary": t(
+                        "Incomplete single-person sibling groups found ({count}).",
+                        count=len(singleton_rows),
+                    ),
+                    "description": t(
+                        "A parentless sibling link now contains only one person (the other sibling was removed or deleted). "
+                        "Repair removes the unused group wrapper; the person itself is not modified."
+                    ),
+                    "items": singleton_items,
+                }
+            )
+
+        # 6. Unknown lineage keys on people.
+        unknown_lineage_rows = self.connection.execute(
+            """
+            SELECT p.id, p.lineage
+            FROM persons p
+            WHERE p.lineage = ''
+               OR NOT EXISTS (SELECT 1 FROM lineages l WHERE l.key = p.lineage)
+            ORDER BY p.rowid
+            """
+        ).fetchall()
+        if unknown_lineage_rows:
+            lineage_items = [
+                t(
+                    "{name} (missing lineage: {lineage})",
+                    name=self._health_person_label(row["id"]),
+                    lineage=row["lineage"] or t("empty"),
+                )
+                for row in unknown_lineage_rows
+            ]
+            issues.append(
+                {
+                    "code": "unknown_lineage",
+                    "severity": "warning",
+                    "auto_fixable": True,
+                    "count": len(unknown_lineage_rows),
+                    "summary": t(
+                        "People referencing a missing lineage ({count}).",
+                        count=len(unknown_lineage_rows),
+                    ),
+                    "description": t(
+                        "These people use a lineage key that no longer exists in the lineages table. "
+                        'Repair reassigns them to the default "Other" lineage.'
+                    ),
+                    "items": lineage_items,
+                }
+            )
+
+        # 7. Children marked with multiple primary parent families.
+        multi_primary_rows = self.connection.execute(
+            """
+            SELECT child_id, COUNT(*) AS cnt
+            FROM family_children
+            WHERE is_primary = 1
+            GROUP BY child_id
+            HAVING COUNT(*) > 1
+            ORDER BY child_id
+            """
+        ).fetchall()
+        if multi_primary_rows:
+            primary_items = [
+                t(
+                    "{name} ({count} primary parent links)",
+                    name=self._health_person_label(row["child_id"]),
+                    count=int(row["cnt"]),
+                )
+                for row in multi_primary_rows
+            ]
+            issues.append(
+                {
+                    "code": "multiple_primary_families",
+                    "severity": "warning",
+                    "auto_fixable": True,
+                    "count": len(multi_primary_rows),
+                    "summary": t(
+                        "People with multiple primary parent families ({count}).",
+                        count=len(multi_primary_rows),
+                    ),
+                    "description": t(
+                        "Each person should have at most one primary parent union. "
+                        "Repair keeps the most complete parent pair as primary and leaves the other links as secondary (no links are deleted)."
+                    ),
+                    "items": primary_items,
+                }
+            )
+
+        # 8. Duplicate union records for the exact same pair of partners.
+        dup_groups = self._find_duplicate_union_groups()
+        if dup_groups:
+            extra_count = sum(len(group) - 1 for group in dup_groups)
+            dup_items = []
+            for group in dup_groups:
+                p1_name = self._health_person_label(group[0]["partner1_id"])
+                p2_name = self._health_person_label(group[0]["partner2_id"])
+                types_text = ", ".join(
+                    self._health_union_label(row["union_type"]) for row in group
+                )
+                dup_items.append(
+                    t(
+                        "{p1} & {p2} ({count} unions: {types})",
+                        p1=p1_name,
+                        p2=p2_name,
+                        count=len(group),
+                        types=types_text,
+                    )
+                )
+            issues.append(
+                {
+                    "code": "duplicate_union",
+                    "severity": "warning",
+                    "auto_fixable": True,
+                    "count": extra_count,
+                    "summary": t(
+                        "Duplicate union records for the same partners ({count}).",
+                        count=extra_count,
+                    ),
+                    "description": t(
+                        "The same pair of partners has multiple separate union records. "
+                        "Repair merges them into the most specific union while keeping all children and events."
+                    ),
+                    "items": dup_items,
+                }
+            )
+
+        # 9. Ancestry cycles (reported for manual review; never guessed/cut automatically).
+        cycle_ids = self._detect_ancestry_cycle_ids()
+        if cycle_ids:
+            cycle_items = [
+                self._health_person_label(person_id) for person_id in cycle_ids
+            ]
+            issues.append(
+                {
+                    "code": "ancestry_cycle",
+                    "severity": "error",
+                    "auto_fixable": False,
+                    "count": len(cycle_ids),
+                    "summary": t(
+                        "Ancestry cycle detected involving {count} people (manual review required).",
+                        count=len(cycle_ids),
+                    ),
+                    "description": t(
+                        "A person is linked as their own ancestor through parent relationships. "
+                        "Automatic repair will not guess which link to remove — please review the parents of the people below."
+                    ),
+                    "items": cycle_items,
+                }
+            )
+
+        return issues
+
+    def _repair_foreign_keys(self) -> None:
+        self.connection.execute("PRAGMA foreign_keys = OFF")
+        try:
+            with self.connection:
+                self.connection.execute(
+                    "UPDATE places SET parent_place_id = NULL "
+                    "WHERE parent_place_id IS NOT NULL "
+                    "AND parent_place_id NOT IN (SELECT id FROM places)"
+                )
+                self.connection.execute(
+                    "UPDATE families SET partner1_id = NULL "
+                    "WHERE partner1_id IS NOT NULL "
+                    "AND partner1_id NOT IN (SELECT id FROM persons)"
+                )
+                self.connection.execute(
+                    "UPDATE families SET partner2_id = NULL "
+                    "WHERE partner2_id IS NOT NULL "
+                    "AND partner2_id NOT IN (SELECT id FROM persons)"
+                )
+                self.connection.execute(
+                    "DELETE FROM family_children "
+                    "WHERE family_id NOT IN (SELECT id FROM families) "
+                    "OR child_id NOT IN (SELECT id FROM persons)"
+                )
+                self.connection.execute(
+                    "UPDATE events SET place_id = NULL "
+                    "WHERE place_id IS NOT NULL "
+                    "AND place_id NOT IN (SELECT id FROM places)"
+                )
+                self.connection.execute(
+                    "DELETE FROM events "
+                    "WHERE (person_id IS NOT NULL AND person_id NOT IN (SELECT id FROM persons)) "
+                    "OR (family_id IS NOT NULL AND family_id NOT IN (SELECT id FROM families))"
+                )
+                self.connection.execute(
+                    "DELETE FROM citations "
+                    "WHERE source_id NOT IN (SELECT id FROM sources) "
+                    "OR event_id NOT IN (SELECT id FROM events)"
+                )
+                self.connection.execute(
+                    "DELETE FROM photo_people "
+                    "WHERE photo_id NOT IN (SELECT id FROM photos) "
+                    "OR person_id NOT IN (SELECT id FROM persons)"
+                )
+        finally:
+            self.connection.execute("PRAGMA foreign_keys = ON")
+
+    @classmethod
+    def recover_corrupted_database(
+        cls, source_path: str | Path, *, create_backup: bool = True
+    ) -> dict[str, Any]:
+        """Attempt to rebuild a corrupted SQLite file into a fresh database.
+
+        Always preserves the original file in a timestamped ``.bak`` copy when
+        ``create_backup`` is True before atomically replacing ``source_path``.
+        """
+        path = Path(source_path).expanduser().resolve()
+        if not path.is_file():
+            raise ValueError(t('File "{path}" does not exist.', path=path))
+        backup_path: Path | None = None
+        if create_backup:
+            backup_path = cls._timestamped_backup_path(path)
+            shutil.copy2(path, backup_path)
+
+        fd, tmp_name = tempfile.mkstemp(
+            prefix=f".{path.stem}-recover-", suffix=".tmp", dir=str(path.parent)
+        )
+        os.close(fd)
+        temp_path = Path(tmp_name)
+        recovered_tables = 0
+        try:
+            src_conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+            dst_conn = sqlite3.connect(temp_path)
+            try:
+                dst_conn.execute("PRAGMA foreign_keys = OFF")
+                dumped_ok = False
+                try:
+                    for sql in src_conn.iterdump():
+                        if sql.strip().upper() in ("BEGIN TRANSACTION;", "COMMIT;"):
+                            continue
+                        try:
+                            dst_conn.execute(sql)
+                        except sqlite3.Error:
+                            continue
+                    dst_conn.commit()
+                    dumped_ok = True
+                except sqlite3.Error:
+                    dumped_ok = False
+
+                if not dumped_ok:
+                    dst_conn.close()
+                    temp_path.unlink(missing_ok=True)
+                    rebuilt = cls.create_empty(temp_path)
+                    rebuilt.connection.execute("PRAGMA foreign_keys = OFF")
+                    table_order = (
+                        "metadata",
+                        "lineages",
+                        "places",
+                        "persons",
+                        "families",
+                        "family_children",
+                        "events",
+                        "sources",
+                        "citations",
+                        "photos",
+                        "photo_people",
+                    )
+                    for table in table_order:
+                        try:
+                            cursor = src_conn.execute(f"SELECT * FROM {table}")
+                            cols = [desc[0] for desc in cursor.description or ()]
+                            rows = cursor.fetchall()
+                        except sqlite3.Error:
+                            continue
+                        if not cols or not rows:
+                            continue
+                        placeholders = ", ".join("?" for _ in cols)
+                        col_list = ", ".join(cols)
+                        rebuilt.connection.executemany(
+                            f"INSERT OR REPLACE INTO {table} ({col_list}) VALUES ({placeholders})",
+                            rows,
+                        )
+                        recovered_tables += 1
+                    rebuilt.connection.commit()
+                    rebuilt.close()
+                    dst_conn = sqlite3.connect(temp_path)
+                else:
+                    recovered_tables = int(
+                        dst_conn.execute(
+                            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'"
+                        ).fetchone()[0]
+                    )
+
+                qc = [row[0] for row in dst_conn.execute("PRAGMA quick_check").fetchall()]
+                if qc != ["ok"]:
+                    raise RuntimeError(
+                        t("Could not recover a valid SQLite database from this file.")
+                    )
+            finally:
+                src_conn.close()
+                dst_conn.close()
+
+            # Ensure normalized schema + application_id + consistent FKs on rebuilt file.
+            store = cls(temp_path)
+            try:
+                store._repair_foreign_keys()
+                people_count = store.count()
+            finally:
+                store.close()
+
+            os.replace(temp_path, path)
+            return {
+                "backup_path": backup_path,
+                "recovered_tables": recovered_tables,
+                "recovered_people": people_count,
+            }
+        except Exception:
+            temp_path.unlink(missing_ok=True)
+            raise
+
+    def repair_database(self, *, create_backup: bool = True) -> dict[str, Any]:
+        """Safely repair auto-fixable issues after creating a timestamped backup."""
+        before = self.check_database_health()
+        fixable = [item for item in before if item["auto_fixable"]]
+        if not fixable:
+            return {
+                "backup_path": None,
+                "before": before,
+                "fixed": [],
+                "remaining": before,
+            }
+
+        backup_path = self.create_backup_copy() if create_backup else None
+        fixable_codes = {item["code"] for item in fixable}
+
+        if "sqlite_integrity" in fixable_codes and not self._is_memory:
+            self.connection.close()
+            self.recover_corrupted_database(self.path, create_backup=False)
+            self.connection = sqlite3.connect(self.path)
+            self.connection.row_factory = sqlite3.Row
+            self.connection.execute("PRAGMA foreign_keys = ON")
+            fixable_codes |= {
+                item["code"]
+                for item in self.check_database_health()
+                if item["auto_fixable"]
+            }
+
+        if "foreign_key" in fixable_codes or "sqlite_integrity" in fixable_codes:
+            self._repair_foreign_keys()
+            fixable_codes |= {
+                item["code"]
+                for item in self.check_database_health()
+                if item["auto_fixable"]
+            }
+
+        with self.connection:
+            self._repair_empty_partner_roles()
+
+            # Fix invalid or missing root_id.
+            if "invalid_root" in fixable_codes:
+                first_person = self.connection.execute(
+                    "SELECT id FROM persons ORDER BY rowid LIMIT 1"
+                ).fetchone()
+                new_root = str(first_person["id"]) if first_person else ""
+                self.connection.execute(
+                    "INSERT INTO metadata(key, value) VALUES ('root_id', ?) "
+                    "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    (new_root,),
+                )
+
+            # Remove empty families with no partners, no children, and no events.
+            if "empty_family" in fixable_codes:
+                self.connection.execute(
+                    """
+                    DELETE FROM families
+                    WHERE partner1_id IS NULL
+                      AND partner2_id IS NULL
+                      AND NOT EXISTS (SELECT 1 FROM family_children fc WHERE fc.family_id = families.id)
+                      AND NOT EXISTS (SELECT 1 FROM events e WHERE e.family_id = families.id)
+                    """
+                )
+
+            # Remove single-member sibling groups with no partners and no events.
+            if "singleton_sibling_group" in fixable_codes:
+                self.connection.execute(
+                    """
+                    DELETE FROM families
+                    WHERE kind = 'sibling_group'
+                      AND partner1_id IS NULL
+                      AND partner2_id IS NULL
+                      AND (SELECT COUNT(*) FROM family_children fc WHERE fc.family_id = families.id) = 1
+                      AND NOT EXISTS (SELECT 1 FROM events e WHERE e.family_id = families.id)
+                    """
+                )
+
+            # Repair unknown lineage keys by falling back to 'other'.
+            if "unknown_lineage" in fixable_codes:
+                self.connection.execute(
+                    """
+                    INSERT OR IGNORE INTO lineages (key, label, color, sort_order)
+                    VALUES ('other', ?, '#7c7265', 999)
+                    """,
+                    (t("Other"),),
+                )
+                self.connection.execute(
+                    """
+                    UPDATE persons
+                    SET lineage = 'other'
+                    WHERE lineage = ''
+                       OR NOT EXISTS (SELECT 1 FROM lineages l WHERE l.key = persons.lineage)
+                    """
+                )
+
+            # Keep a single primary parent family per child without removing any links.
+            if "multiple_primary_families" in fixable_codes:
+                dup_children = self.connection.execute(
+                    """
+                    SELECT child_id
+                    FROM family_children
+                    WHERE is_primary = 1
+                    GROUP BY child_id
+                    HAVING COUNT(*) > 1
+                    """
+                ).fetchall()
+                for child_row in dup_children:
+                    child_id = str(child_row["child_id"])
+                    candidates = self.connection.execute(
+                        """
+                        SELECT fc.family_id,
+                               (CASE WHEN f.kind != 'sibling_group' THEN 1 ELSE 0 END) AS is_union,
+                               ((CASE WHEN f.partner1_id IS NOT NULL THEN 1 ELSE 0 END)
+                                + (CASE WHEN f.partner2_id IS NOT NULL THEN 1 ELSE 0 END)) AS parent_count
+                        FROM family_children fc
+                        JOIN families f ON f.id = fc.family_id
+                        WHERE fc.child_id = ? AND fc.is_primary = 1
+                        ORDER BY is_union DESC, parent_count DESC, fc.rowid ASC
+                        """,
+                        (child_id,),
+                    ).fetchall()
+                    keep_family = str(candidates[0]["family_id"])
+                    self.connection.execute(
+                        "UPDATE family_children SET is_primary = 0 "
+                        "WHERE child_id = ? AND family_id != ?",
+                        (child_id, keep_family),
+                    )
+
+            # Merge duplicate partner unions, preserving all children and events.
+            if "duplicate_union" in fixable_codes:
+                for group in self._find_duplicate_union_groups():
+                    ordered = sorted(
+                        group,
+                        key=lambda r: (
+                            _UNION_BADGE_PRIORITY.get(str(r["union_type"]), 4),
+                            -int(r["child_count"]),
+                            -int(r["event_count"]),
+                        ),
+                    )
+                    keeper_id = str(ordered[0]["id"])
+                    for dup in ordered[1:]:
+                        dup_id = str(dup["id"])
+                        dup_children = self.connection.execute(
+                            "SELECT child_id, relationship_type, is_primary "
+                            "FROM family_children WHERE family_id = ?",
+                            (dup_id,),
+                        ).fetchall()
+                        for ch in dup_children:
+                            existing = self.connection.execute(
+                                "SELECT is_primary FROM family_children "
+                                "WHERE family_id = ? AND child_id = ?",
+                                (keeper_id, ch["child_id"]),
+                            ).fetchone()
+                            if existing is None:
+                                self.connection.execute(
+                                    "INSERT INTO family_children "
+                                    "(family_id, child_id, relationship_type, is_primary) "
+                                    "VALUES (?, ?, ?, ?)",
+                                    (
+                                        keeper_id,
+                                        ch["child_id"],
+                                        ch["relationship_type"],
+                                        ch["is_primary"],
+                                    ),
+                                )
+                            elif ch["is_primary"] and not existing["is_primary"]:
+                                self.connection.execute(
+                                    "UPDATE family_children SET is_primary = 1 "
+                                    "WHERE family_id = ? AND child_id = ?",
+                                    (keeper_id, ch["child_id"]),
+                                )
+                        self.connection.execute(
+                            "UPDATE events SET family_id = ? WHERE family_id = ?",
+                            (keeper_id, dup_id),
+                        )
+                        self.connection.execute(
+                            "DELETE FROM families WHERE id = ?", (dup_id,)
+                        )
+
+        remaining = self.check_database_health()
+        remaining_codes = {item["code"] for item in remaining}
+        fixed = [
+            item["summary"]
+            for item in fixable
+            if item["code"] not in remaining_codes
+        ]
+        return {
+            "backup_path": backup_path,
+            "before": before,
+            "fixed": fixed,
+            "remaining": remaining,
+        }
 
     def close(self) -> None:
         self.connection.close()
