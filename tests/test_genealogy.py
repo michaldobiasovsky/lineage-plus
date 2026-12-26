@@ -13,6 +13,7 @@ from genealogy import (
     GenealogyStore,
     build_graph_layout,
     compute_branch_controls,
+    compute_partner_badges,
     select_visible_graph_people,
     format_life_date,
     resolve_graph_genders,
@@ -1824,6 +1825,68 @@ class GenealogyStoreTests(unittest.TestCase):
             self.store.add_shared_child("missing-family")
         with self.assertRaises(ValueError):
             self.store.add_shared_child(family_id, relationship_type="invalid")
+
+    def test_compute_partner_badges_covers_unions_dedupes_and_skips_non_pairs(self):
+        people = [
+            {"id": "a", "firstName": "Jan"},
+            {"id": "b", "firstName": "Jana"},
+            {"id": "c", "firstName": "Eva"},
+            {"id": "d", "firstName": "Petr"},
+            {"id": "e", "firstName": "Solo"},
+        ]
+        families = [
+            # Duplicate union for (a, b): marriage should win over unknown.
+            {
+                "id": "f0",
+                "kind": "union",
+                "partner1Id": "a",
+                "partner2Id": "b",
+                "unionType": "unknown",
+                "children": [],
+            },
+            {
+                "id": "f1",
+                "kind": "union",
+                "partner1Id": "a",
+                "partner2Id": "b",
+                "unionType": "marriage",
+                "children": [],
+            },
+            # Second partner for a.
+            {
+                "id": "f2",
+                "kind": "union",
+                "partner1Id": "a",
+                "partner2Id": "c",
+                "unionType": "partnership",
+                "children": [],
+            },
+            # Single parent without a second partner -> no badge.
+            {
+                "id": "f3",
+                "kind": "union",
+                "partner1Id": "e",
+                "partner2Id": None,
+                "unionType": "unknown",
+                "children": [{"childId": "d"}],
+            },
+            # Sibling group -> no badge.
+            {
+                "id": "f4",
+                "kind": "sibling_group",
+                "partner1Id": None,
+                "partner2Id": None,
+                "unionType": "unknown",
+                "children": [{"childId": "d"}, {"childId": "e"}],
+            },
+        ]
+
+        badges = compute_partner_badges(people, families)
+        self.assertEqual(badges["a"], [("b", "marriage"), ("c", "partnership")])
+        self.assertEqual(badges["b"], [("a", "marriage")])
+        self.assertEqual(badges["c"], [("a", "partnership")])
+        self.assertNotIn("d", badges)
+        self.assertNotIn("e", badges)
 
 
 if __name__ == "__main__":

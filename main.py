@@ -58,6 +58,7 @@ from genealogy import (
     GenealogyStore,
     build_graph_layout,
     compute_branch_controls,
+    compute_partner_badges,
     select_visible_graph_people,
     format_life_date,
     resolve_graph_genders,
@@ -767,6 +768,30 @@ def _minimap_viewport_rect(
     return rx0, ry0, rx1, ry1
 
 
+def _ease_out_cubic(progress: float) -> float:
+    """Smooth cubic ease-out curve in [0.0, 1.0]."""
+    t_val = max(0.0, min(1.0, float(progress)))
+    return 1.0 - (1.0 - t_val) ** 3
+
+
+def _interpolate_scroll_view(
+    start: tuple[float, float],
+    target: tuple[float, float],
+    progress: float,
+) -> tuple[float, float]:
+    """Return eased (xview, yview) scroll fractions between start and target."""
+    eased = _ease_out_cubic(progress)
+    return (
+        start[0] + (target[0] - start[0]) * eased,
+        start[1] + (target[1] - start[1]) * eased,
+    )
+
+
+def _pan_animation_duration(distance_px: float) -> float:
+    """Return adaptive smooth pan duration in seconds for a pixel travel distance."""
+    return max(0.18, min(0.38, abs(float(distance_px)) / 2200.0))
+
+
 def _minimap_point_to_scroll(
     mx: float,
     my: float,
@@ -1264,6 +1289,106 @@ UNION_PICTOGRAM_ORDER = (
     "unknown",
 )
 
+UNION_PICTOGRAM_COLORS: dict[str, tuple[str, str]] = {
+    "marriage": ("#e2b45a", "#a97214"),
+    "partnership": ("#e27c92", "#b8435e"),
+    "unmarried": ("#9aa8b6", "#556270"),
+    "biological": ("#64c2a2", "#287f62"),
+    "unknown": ("#b9c1c9", "#56616a"),
+}
+
+
+def _branch_toggle_label(direction: str, action: str, count: int) -> str:
+    """Return the label shown inside a card's +/- branch toggle badge."""
+    if action == "expand":
+        if direction == "siblings" and count > 0:
+            return f"+{count}"
+        return "+"
+    return "−"
+
+
+def _capsule_polygon_points(
+    cx: float,
+    cy: float,
+    half_w: float,
+    half_h: float,
+    steps: int = 10,
+) -> tuple[float, ...]:
+    """Return flat (x, y, ...) polygon vertices for a horizontal stadium/pill shape."""
+    from math import cos, pi, sin
+
+    r = max(1.0, float(half_h))
+    straight = max(0.0, float(half_w) - r)
+    n = max(4, int(steps))
+    pts: list[float] = []
+    # Right semicircle: top (-pi/2) -> bottom (+pi/2)
+    for idx in range(n + 1):
+        ang = -pi / 2.0 + pi * idx / n
+        pts.extend((cx + straight + r * cos(ang), cy + r * sin(ang)))
+    # Left semicircle: bottom (+pi/2) -> top (3*pi/2)
+    for idx in range(n + 1):
+        ang = pi / 2.0 + pi * idx / n
+        pts.extend((cx - straight + r * cos(ang), cy + r * sin(ang)))
+    return tuple(pts)
+
+
+def _partner_badge_geometry(
+    left: float,
+    top: float,
+    right: float,
+    stripe_width: float,
+    count: int,
+    scale: float,
+) -> tuple[float, float, list[tuple[float, float]]]:
+    """Return ``(radius, pad, [(cx, cy), ...])`` for partner badges fully inside a card."""
+    badge_r = max(8.5, 11.5 * scale)
+    badge_pad = max(3.5, 5.5 * scale)
+    if count <= 0:
+        return badge_r, badge_pad, []
+    cy = top + badge_pad + badge_r
+    max_cx = right - badge_pad - badge_r
+    min_cx = left + stripe_width + badge_pad + badge_r
+    default_step = badge_r * 2.0 + max(2.5, 4.0 * scale)
+    if count > 1 and max_cx > min_cx:
+        step = min(default_step, (max_cx - min_cx) / (count - 1))
+    else:
+        step = default_step
+    centers = [(max(min_cx, max_cx - idx * step), cy) for idx in range(count)]
+    return badge_r, badge_pad, centers
+
+
+def _render_partner_badge_image(
+    union_type: str, diameter: int, *, dark: bool
+) -> Any:
+    """Render a crisp supersampled circular partner badge with centered union pictogram."""
+    from PIL import Image, ImageDraw
+
+    norm_type = union_type if union_type in UNION_PICTOGRAM_ORDER else "unknown"
+    dark_hex, light_hex = UNION_PICTOGRAM_COLORS.get(
+        norm_type, UNION_PICTOGRAM_COLORS["unknown"]
+    )
+    outline_color = dark_hex if dark else light_hex
+    fill_color = "#22262b" if dark else "#ffffff"
+
+    s = 128
+    img = Image.new("RGBA", (s, s), (0, 0, 0, 0))
+    d = ImageDraw.Draw(img)
+    border_w = 10 if diameter <= 20 else 8
+    d.ellipse(
+        (4, 4, s - 5, s - 5),
+        fill=fill_color,
+        outline=outline_color,
+        width=border_w,
+    )
+
+    inner = 82
+    offset = (s - inner) // 2
+    pictogram = _render_union_pictogram_image(norm_type, inner, dark=dark)
+    img.alpha_composite(pictogram, (offset, offset))
+
+    target = max(14, int(round(diameter)))
+    return img.resize((target, target), Image.Resampling.LANCZOS)
+
 
 def _union_hub_half_size(hub_radius: float, scale: float) -> float:
     """Return half-size of the enlarged union pictogram badge."""
@@ -1277,14 +1402,9 @@ def _render_union_pictogram_image(
     from math import cos, pi, sin
     from PIL import Image, ImageDraw
 
-    palette = {
-        "marriage": ("#e2b45a", "#a97214"),
-        "partnership": ("#e27c92", "#b8435e"),
-        "unmarried": ("#9aa8b6", "#556270"),
-        "biological": ("#64c2a2", "#287f62"),
-        "unknown": ("#b9c1c9", "#56616a"),
-    }
-    dark_hex, light_hex = palette.get(union_type, palette["unknown"])
+    dark_hex, light_hex = UNION_PICTOGRAM_COLORS.get(
+        union_type, UNION_PICTOGRAM_COLORS["unknown"]
+    )
     color = dark_hex if dark else light_hex
 
     s = 96
@@ -1680,12 +1800,14 @@ class GenealogyApp(ctk.CTk):
         self.hover_person_id: str | None = None
         self.hover_family_id: str | None = None
         self.hover_branch_control: tuple[str, str] | None = None
+        self.hover_partner_badge: tuple[str, str, str] | None = None
         self.hover_job: str | None = None
         self.hover_pointer = (0, 0)
         self.graph_scale = 0.62
         self.graph_positions: dict[str, tuple[float, float]] = {}
         self.graph_gender_by_id: dict[str, str] = {}
         self.graph_branch_controls: dict[str, dict[str, tuple[str, int]]] = {}
+        self.graph_partner_badge_targets: dict[str, tuple[str, str, str]] = {}
         self.collapsed_ancestors: set[str] = set()
         self.expanded_ancestors: set[str] = set()
         self.collapsed_descendants: set[str] = set()
@@ -1705,10 +1827,12 @@ class GenealogyApp(ctk.CTk):
         self.graph_avatar_photos: list[Any] = []
         self._avatar_photo_cache: dict[tuple[int, int], Any] = {}
         self._union_photo_cache: dict[tuple[str, bool, int], Any] = {}
+        self._partner_badge_photo_cache: dict[tuple[str, bool, int], Any] = {}
         self.avatar_cache: AvatarCache | None = None
         self._cached_graph_base: dict[str, Any] | None = None
         self._rendered_canvas_scale: float = 0.0
         self._zoom_redraw_job: str | None = None
+        self._pan_anim_job: str | None = None
         self.graph_show_siblings = False
         self.graph_show_side_branches = False
         self.graph_toolbar: ctk.CTkFrame | None = None
@@ -2041,6 +2165,7 @@ class GenealogyApp(ctk.CTk):
         self.graph_avatar_photos.clear()
         self._avatar_photo_cache.clear()
         self._union_photo_cache.clear()
+        self._partner_badge_photo_cache.clear()
         self._cancel_zoom_redraw()
         self._cached_graph_base = None
         self._rendered_canvas_scale = 0.0
@@ -2979,7 +3104,7 @@ class GenealogyApp(ctk.CTk):
         )
         text_wrap = max(160, viewport - 36)
         if self.person_heading is not None and self.person_heading.winfo_exists():
-            self.person_heading.configure(wraplength=text_wrap)
+            self.person_heading.configure(wraplength=max(140, viewport - 82))
         if self.siblings_label is not None and self.siblings_label.winfo_exists():
             self.siblings_label.configure(wraplength=text_wrap)
         card_wrap = max(120, viewport - 135)
@@ -3420,7 +3545,17 @@ class GenealogyApp(ctk.CTk):
             self.busy_bar.stop()
             self.busy_overlay.place_forget()
 
+    def _cancel_pan_animation(self) -> None:
+        job = self.__dict__.get("_pan_anim_job")
+        if job is not None:
+            try:
+                self.after_cancel(job)
+            except tk.TclError:
+                pass
+            self._pan_anim_job = None
+
     def _cancel_zoom_redraw(self) -> None:
+        self._cancel_pan_animation()
         if self._zoom_redraw_job is not None:
             try:
                 self.after_cancel(self._zoom_redraw_job)
@@ -3449,7 +3584,7 @@ class GenealogyApp(ctk.CTk):
         from PIL import ImageTk
 
         norm_type = union_type if union_type in UNION_PICTOGRAM_ORDER else "unknown"
-        px = max(12, int(round(size)))
+        px = max(8, int(round(size)))
         key = (norm_type, dark, px)
         cached = self._union_photo_cache.get(key)
         if cached is not None:
@@ -3460,6 +3595,25 @@ class GenealogyApp(ctk.CTk):
             _render_union_pictogram_image(norm_type, px, dark=dark)
         )
         self._union_photo_cache[key] = photo
+        return photo
+
+    def _get_partner_badge_photo(
+        self, union_type: str, *, dark: bool, diameter: int
+    ) -> Any:
+        from PIL import ImageTk
+
+        norm_type = union_type if union_type in UNION_PICTOGRAM_ORDER else "unknown"
+        px = max(14, int(round(diameter)))
+        key = (norm_type, dark, px)
+        cached = self._partner_badge_photo_cache.get(key)
+        if cached is not None:
+            return cached
+        if len(self._partner_badge_photo_cache) > 250:
+            self._partner_badge_photo_cache.clear()
+        photo = ImageTk.PhotoImage(
+            _render_partner_badge_image(norm_type, px, dark=dark)
+        )
+        self._partner_badge_photo_cache[key] = photo
         return photo
 
     def _draw_graph(
@@ -3587,6 +3741,7 @@ class GenealogyApp(ctk.CTk):
             visible_ids,
             expanded_siblings=expanded_siblings,
         )
+        partner_badges = compute_partner_badges(all_people, all_families)
         people = [person for person in people if person["id"] in visible_ids]
         families = [
             family
@@ -3613,6 +3768,7 @@ class GenealogyApp(ctk.CTk):
             "layout": layout,
             "gender_by_id": resolve_graph_genders(people, families),
             "branch_controls": branch_controls,
+            "partner_badges": partner_badges,
             "scale": scale,
             "routes": [],
         }
@@ -3693,6 +3849,8 @@ class GenealogyApp(ctk.CTk):
             canvas.configure(background="#1c1e22" if dark else "#f5f3ed")
             self._rendered_canvas_scale = 0.0
             self.graph_gender_by_id = gender_by_id
+            self.graph_branch_controls = {}
+            self.graph_partner_badge_targets.clear()
             self.graph_positions.clear()
             empty_message = (
                 t("No people match the active lineage filter.")
@@ -3748,6 +3906,8 @@ class GenealogyApp(ctk.CTk):
         self.graph_base_size = graph_base_size
         self.graph_gender_by_id = gender_by_id
         self.graph_branch_controls = data.get("branch_controls", {})
+        partner_badges = data.get("partner_badges", {})
+        self.graph_partner_badge_targets.clear()
         self.graph_positions.clear()
         self.graph_positions.update(positions)
         link_width = _graph_line_width(scale)
@@ -3835,6 +3995,7 @@ class GenealogyApp(ctk.CTk):
                 tags=("graph-item", "family-link", "bridge"),
             )
 
+        stripe_width = _lineage_stripe_width(scale)
         generation_names = {
             0: t("Gen 0 · Root / other branches"),
             1: t("Gen 1 · Parents"),
@@ -3876,7 +4037,6 @@ class GenealogyApp(ctk.CTk):
                     width=max(1, round(2 * scale)),
                     tags=("graph-item", person_tag, f"card:{person_id}"),
                 )
-                stripe_width = _lineage_stripe_width(scale)
                 canvas.create_rectangle(
                     left,
                     top,
@@ -3941,57 +4101,138 @@ class GenealogyApp(ctk.CTk):
                         tags=("graph-item", person_tag),
                     )
                 text_x = avatar_box[2] + 8 * scale
-                text_width = max(30, right - text_x - 6 * scale)
+                person_badges = partner_badges.get(person_id) or ()
+                badge_r, badge_pad, _badge_centers = _partner_badge_geometry(
+                    left, top, right, stripe_width, len(person_badges), scale
+                )
+                badge_bottom = (
+                    top + badge_pad + badge_r * 2.0 + max(2.0, 2.5 * scale)
+                    if person_badges
+                    else top
+                )
+                right_text_pad = (
+                    badge_pad + badge_r * 2.0 + max(4.0, 5.0 * scale)
+                    if len(person_badges) == 1
+                    else 6 * scale
+                )
+                text_width = max(30, right - text_x - right_text_pad)
                 dates_color = "#c5cdd5" if dark else "#525b64"
-                if dates:
-                    primary_id = canvas.create_text(
+                v_pad = max(5.0, 7.0 * scale)
+                top_limit = (
+                    max(top + v_pad, badge_bottom)
+                    if len(person_badges) > 1
+                    else top + v_pad
+                )
+                bottom_limit = bottom - v_pad
+                available_h = max(10.0, bottom_limit - top_limit)
+                gap = max(1.5, 2.5 * scale)
+                card_px = font_sizes["card"]
+                dates_px = font_sizes["card_dates"]
+                min_card_px = max(6, round(card_px * 0.55))
+
+                primary_id = canvas.create_text(
+                    text_x,
+                    top_limit,
+                    anchor="nw",
+                    text=primary_text,
+                    width=text_width,
+                    fill=text_color,
+                    justify="left",
+                    font=self._canvas_font(card_px),
+                    tags=("graph-item", person_tag),
+                )
+                dates_id = (
+                    canvas.create_text(
                         text_x,
-                        center_y,
-                        anchor="nw",
-                        text=primary_text,
-                        width=text_width,
-                        fill=text_color,
-                        justify="left",
-                        font=self._canvas_font(font_sizes["card"]),
-                        tags=("graph-item", person_tag),
-                    )
-                    dates_id = canvas.create_text(
-                        text_x,
-                        center_y,
+                        top_limit,
                         anchor="nw",
                         text=dates,
                         width=text_width,
                         fill=dates_color,
                         justify="left",
-                        font=self._canvas_font(font_sizes["card_dates"]),
+                        font=self._canvas_font(dates_px),
                         tags=("graph-item", person_tag),
                     )
+                    if dates
+                    else None
+                )
+                for _attempt in range(6):
                     b1 = canvas.bbox(primary_id)
-                    b2 = canvas.bbox(dates_id)
-                    h1 = (b1[3] - b1[1]) if b1 else font_sizes["card"]
-                    h2 = (b2[3] - b2[1]) if b2 else font_sizes["card_dates"]
-                    gap = max(1.5, 2.5 * scale)
-                    start_y = center_y - (h1 + gap + h2) / 2.0
-                    canvas.coords(primary_id, text_x, start_y)
+                    h1 = (b1[3] - b1[1]) if b1 else card_px
+                    if dates_id is not None:
+                        b2 = canvas.bbox(dates_id)
+                        h2 = (b2[3] - b2[1]) if b2 else dates_px
+                        total_h = h1 + gap + h2
+                    else:
+                        h2 = 0.0
+                        total_h = h1
+                    if total_h <= available_h or card_px <= min_card_px:
+                        break
+                    next_px = max(min_card_px, min(card_px - 1, round(card_px * 0.88)))
+                    if next_px == card_px:
+                        break
+                    card_px = next_px
+                    canvas.itemconfigure(primary_id, font=self._canvas_font(card_px))
+                    if dates_id is not None:
+                        dates_px = max(
+                            6,
+                            round(
+                                font_sizes["card_dates"]
+                                * (card_px / font_sizes["card"])
+                            ),
+                        )
+                        canvas.itemconfigure(dates_id, font=self._canvas_font(dates_px))
+                start_y = top_limit + max(0.0, (available_h - total_h) / 2.0)
+                canvas.coords(primary_id, text_x, start_y)
+                if dates_id is not None:
                     canvas.coords(dates_id, text_x, start_y + h1 + gap)
-                else:
-                    canvas.create_text(
-                        text_x,
-                        center_y,
-                        anchor="w",
-                        text=primary_text,
-                        width=text_width,
-                        fill=text_color,
-                        justify="left",
-                        font=self._canvas_font(font_sizes["card"]),
-                        tags=("graph-item", person_tag),
-                    )
+
+        badge_seq = 0
+        for person_id in self.graph_positions:
+            badges = partner_badges.get(person_id)
+            if not badges:
+                continue
+            center_x, center_y = self.graph_positions[person_id]
+            left = center_x - card_width / 2
+            right = center_x + card_width / 2
+            top = center_y - card_height / 2
+            partner_badge_r, _pad, badge_centers = _partner_badge_geometry(
+                left, top, right, stripe_width, len(badges), scale
+            )
+            badge_diameter = max(14, round(partner_badge_r * 2.0))
+            for (bx, by), (partner_id, union_type) in zip(badge_centers, badges):
+                badge_key = str(badge_seq)
+                badge_seq += 1
+                self.graph_partner_badge_targets[badge_key] = (
+                    person_id,
+                    partner_id,
+                    union_type,
+                )
+                badge_tags = (
+                    "graph-item",
+                    "partner-badge",
+                    f"partner_badge:{badge_key}",
+                )
+                badge_photo = self._get_partner_badge_photo(
+                    union_type, dark=dark, diameter=badge_diameter
+                )
+                self.graph_avatar_photos.append(badge_photo)
+                canvas.create_image(
+                    bx,
+                    by,
+                    image=badge_photo,
+                    tags=badge_tags,
+                )
 
         btn_radius = max(7.0, 10.5 * scale)
         btn_fill = "#292d32" if dark else "#fffefa"
         btn_outline = "#c8a878" if dark else "#9a7b4f"
         btn_fg = "#e3c89e" if dark else "#8a6a3e"
         btn_font = self._canvas_font(font_sizes["branch"], "bold")
+        btn_count_font = self._canvas_font(
+            max(7, round(font_sizes["branch"] * 0.8)), "bold"
+        )
+        btn_outline_w = max(1, round(1.8 * scale))
         for person_id, controls in self.graph_branch_controls.items():
             if person_id not in self.graph_positions:
                 continue
@@ -4004,29 +4245,52 @@ class GenealogyApp(ctk.CTk):
                 "descendants": (right, center_y),
                 "siblings": (center_x, bottom),
             }
-            for direction, (action, _count) in controls.items():
+            for direction, (action, count) in controls.items():
                 if direction not in anchors:
                     continue
                 bx, by = anchors[direction]
                 btn_tags = ("graph-item", "branch-toggle", f"branch:{direction}:{person_id}")
-                canvas.create_oval(
-                    bx - btn_radius,
-                    by - btn_radius,
-                    bx + btn_radius,
-                    by + btn_radius,
-                    fill=btn_fill,
-                    outline=btn_outline,
-                    width=max(1, round(1.8 * scale)),
-                    tags=btn_tags,
-                )
-                canvas.create_text(
-                    bx,
-                    by,
-                    text="+" if action == "expand" else "−",
-                    fill=btn_fg,
-                    font=btn_font,
-                    tags=btn_tags,
-                )
+                label = _branch_toggle_label(direction, action, count)
+                if len(label) > 1:
+                    text_w = float(btn_count_font.measure(label))
+                    pill_half_w = max(
+                        btn_radius, text_w / 2.0 + max(4.5, 6.0 * scale)
+                    )
+                    canvas.create_polygon(
+                        *_capsule_polygon_points(bx, by, pill_half_w, btn_radius),
+                        fill=btn_fill,
+                        outline=btn_outline,
+                        width=btn_outline_w,
+                        joinstyle=tk.ROUND,
+                        tags=btn_tags,
+                    )
+                    canvas.create_text(
+                        bx,
+                        by,
+                        text=label,
+                        fill=btn_fg,
+                        font=btn_count_font,
+                        tags=btn_tags,
+                    )
+                else:
+                    canvas.create_oval(
+                        bx - btn_radius,
+                        by - btn_radius,
+                        bx + btn_radius,
+                        by + btn_radius,
+                        fill=btn_fill,
+                        outline=btn_outline,
+                        width=btn_outline_w,
+                        tags=btn_tags,
+                    )
+                    canvas.create_text(
+                        bx,
+                        by,
+                        text=label,
+                        fill=btn_fg,
+                        font=btn_font,
+                        tags=btn_tags,
+                    )
         canvas.configure(scrollregion=(0, 0, width, height))
         self.graph_hint.configure(
             text=t(
@@ -4056,7 +4320,7 @@ class GenealogyApp(ctk.CTk):
         if preserve_view:
             self._update_graph_minimap_viewport()
         else:
-            self.after_idle(self._center_graph_root)
+            self.after_idle(lambda: self._center_graph_root(animate=False))
 
     def _clear_graph_minimap(self) -> None:
         self._minimap_state = None
@@ -4414,10 +4678,13 @@ class GenealogyApp(ctk.CTk):
         if hasattr(self, "detail_frame") and self.detail_frame.winfo_exists():
             self.detail_frame._parent_canvas.yview_moveto(0)
 
-    def _center_graph_root(self) -> None:
-        self._center_graph_on(self.store.root_id)
+    def _center_graph_root(self, *, animate: bool = True) -> None:
+        self._center_graph_on(self.store.root_id, animate=animate)
 
-    def _center_graph_on(self, person_id: str | None) -> None:
+    def _center_graph_on(
+        self, person_id: str | None, *, animate: bool = True
+    ) -> None:
+        self._cancel_pan_animation()
         if person_id not in self.graph_positions:
             return
         canvas = self.graph_canvas
@@ -4427,11 +4694,45 @@ class GenealogyApp(ctk.CTk):
         if not region:
             return
         _, _, width, height = (float(value) for value in canvas.tk.splitlist(region))
-        view_width = max(1, canvas.winfo_width())
-        view_height = max(1, canvas.winfo_height())
-        canvas.xview_moveto(max(0, min(1, (x - view_width / 2) / max(1, width))))
-        canvas.yview_moveto(max(0, min(1, (y - view_height / 2) / max(1, height))))
-        self._update_graph_minimap_viewport()
+        safe_w = max(1.0, width)
+        safe_h = max(1.0, height)
+        view_width = max(1.0, float(canvas.winfo_width()))
+        view_height = max(1.0, float(canvas.winfo_height()))
+        max_x = max(0.0, 1.0 - view_width / safe_w)
+        max_y = max(0.0, 1.0 - view_height / safe_h)
+        target_x = max(0.0, min(max_x, (x - view_width / 2.0) / safe_w))
+        target_y = max(0.0, min(max_y, (y - view_height / 2.0) / safe_h))
+
+        start_x = float(canvas.xview()[0])
+        start_y = float(canvas.yview()[0])
+        dist_sq = ((target_x - start_x) * safe_w) ** 2 + (
+            (target_y - start_y) * safe_h
+        ) ** 2
+        if not animate or dist_sq < 16.0:
+            canvas.xview_moveto(target_x)
+            canvas.yview_moveto(target_y)
+            self._update_graph_minimap_viewport()
+            return
+
+        duration = _pan_animation_duration(dist_sq ** 0.5)
+        start_time = time.monotonic()
+
+        def step() -> None:
+            self._pan_anim_job = None
+            if not canvas.winfo_exists():
+                return
+            elapsed = time.monotonic() - start_time
+            progress = min(1.0, elapsed / duration)
+            cur_x, cur_y = _interpolate_scroll_view(
+                (start_x, start_y), (target_x, target_y), progress
+            )
+            canvas.xview_moveto(cur_x)
+            canvas.yview_moveto(cur_y)
+            self._update_graph_minimap_viewport()
+            if progress < 1.0:
+                self._pan_anim_job = self.after(16, step)
+
+        self._pan_anim_job = self.after(16, step)
 
     def _finish_deferred_zoom_render(self) -> None:
         self._zoom_redraw_job = None
@@ -4563,6 +4864,7 @@ class GenealogyApp(ctk.CTk):
         self._draw_graph()
 
     def _graph_mousewheel(self, event: tk.Event) -> str:
+        self._cancel_pan_animation()
         if event.state & 0x0004:
             factor = 1.12 if event.delta > 0 else 1 / 1.12
             self._zoom_graph(factor, event)
@@ -4577,6 +4879,7 @@ class GenealogyApp(ctk.CTk):
         return "break"
 
     def _graph_mousewheel_linux(self, event: tk.Event) -> str:
+        self._cancel_pan_animation()
         if event.num in (6, 7):
             delta = -60 if event.num == 6 else 60
             self.graph_canvas.xview_scroll(delta, "units")
@@ -4594,6 +4897,7 @@ class GenealogyApp(ctk.CTk):
         return "break"
 
     def _start_graph_drag(self, event: tk.Event) -> str:
+        self._cancel_pan_animation()
         self._hide_graph_tooltip()
         hit = self._minimap_hit(event)
         if hit is not None:
@@ -4640,6 +4944,52 @@ class GenealogyApp(ctk.CTk):
                 direction, person_id = raw.split(":", 1)
                 return direction, person_id
         return None
+
+    def _graph_partner_badge_at(
+        self, x: float, y: float, radius: float = 3.0
+    ) -> tuple[str, str, str] | None:
+        for item in reversed(
+            self.graph_canvas.find_overlapping(
+                x - radius, y - radius, x + radius, y + radius
+            )
+        ):
+            badge_key = _extract_tag_value(
+                self.graph_canvas.gettags(item), "partner_badge:"
+            )
+            if badge_key is not None:
+                target = self.graph_partner_badge_targets.get(badge_key)
+                if target is not None:
+                    return target
+        return None
+
+    def _graph_branch_or_partner_at(
+        self, x: float, y: float, radius: float = 3.0
+    ) -> tuple[tuple[str, str] | None, tuple[str, str, str] | None]:
+        """Return ``(branch, partner_badge)`` preferring an exact hit over padded hit."""
+        for pad in (0.0, radius) if radius > 0.0 else (0.0,):
+            for item in reversed(
+                self.graph_canvas.find_overlapping(
+                    x - pad, y - pad, x + pad, y + pad
+                )
+            ):
+                tags = self.graph_canvas.gettags(item)
+                raw = _extract_tag_value(tags, "branch:")
+                if raw is not None and ":" in raw:
+                    direction, person_id = raw.split(":", 1)
+                    return (direction, person_id), None
+                badge_key = _extract_tag_value(tags, "partner_badge:")
+                if badge_key is not None:
+                    target = self.graph_partner_badge_targets.get(badge_key)
+                    if target is not None:
+                        return None, target
+        return None, None
+
+    def _jump_to_partner(self, partner_id: str) -> None:
+        if self.store is None or self.store.get_person(partner_id) is None:
+            return
+        self._select_person(partner_id)
+        self._focus_person_editor()
+        self._show_person_in_graph(partner_id)
 
     def _toggle_graph_branch(self, direction: str, person_id: str) -> None:
         control = self.graph_branch_controls.get(person_id, {}).get(direction)
@@ -4753,10 +5103,15 @@ class GenealogyApp(ctk.CTk):
         if not was_dragged:
             x = self.graph_canvas.canvasx(event.x)
             y = self.graph_canvas.canvasy(event.y)
-            branch = self._graph_branch_at(x, y)
+            branch, partner_badge = self._graph_branch_or_partner_at(x, y)
             if branch is not None:
                 self._hide_graph_tooltip()
                 self._toggle_graph_branch(*branch)
+                return "break"
+            if partner_badge is not None:
+                self._hide_graph_tooltip()
+                _person_id, partner_id, _union_type = partner_badge
+                self._jump_to_partner(partner_id)
                 return "break"
             family_id = self._graph_family_at(x, y)
             if family_id is not None:
@@ -4885,7 +5240,8 @@ class GenealogyApp(ctk.CTk):
             return "break"
         x = self.graph_canvas.canvasx(event.x)
         y = self.graph_canvas.canvasy(event.y)
-        if self._graph_branch_at(x, y) is not None:
+        branch, partner_badge = self._graph_branch_or_partner_at(x, y)
+        if branch is not None or partner_badge is not None:
             return "break"
         person_id = self._graph_person_at(x, y)
         if person_id is not None:
@@ -4908,29 +5264,48 @@ class GenealogyApp(ctk.CTk):
         self._set_minimap_hovered(False)
         x = self.graph_canvas.canvasx(event.x)
         y = self.graph_canvas.canvasy(event.y)
-        branch = self._graph_branch_at(x, y)
-        person_id = None if branch is not None else self._graph_person_at(x, y)
+        branch, partner_badge = self._graph_branch_or_partner_at(x, y)
+        person_id = (
+            None
+            if (branch is not None or partner_badge is not None)
+            else self._graph_person_at(x, y)
+        )
         family_id = (
             None
-            if (branch is not None or person_id is not None)
+            if (
+                branch is not None
+                or partner_badge is not None
+                or person_id is not None
+            )
             else self._graph_family_at(x, y)
         )
-        clickable = branch is not None or family_id is not None
+        clickable = (
+            branch is not None
+            or partner_badge is not None
+            or family_id is not None
+        )
         self.graph_canvas.configure(cursor="hand2" if clickable else "")
         self.hover_pointer = (event.x_root, event.y_root)
         if (
             branch == self.hover_branch_control
+            and partner_badge == self.hover_partner_badge
             and person_id == self.hover_person_id
             and family_id == self.hover_family_id
         ):
             return
         self._hide_graph_tooltip()
         self.hover_branch_control = branch
+        self.hover_partner_badge = partner_badge
         self.hover_person_id = person_id
         self.hover_family_id = family_id
         if branch is not None:
             self.hover_job = self.after(
                 220, lambda target=branch: self._show_branch_tooltip(*target)
+            )
+        elif partner_badge is not None:
+            self.hover_job = self.after(
+                220,
+                lambda target=partner_badge: self._show_partner_badge_tooltip(*target),
             )
         elif person_id:
             self.hover_job = self.after(
@@ -4946,6 +5321,36 @@ class GenealogyApp(ctk.CTk):
             self._set_minimap_hovered(False)
         self.graph_canvas.configure(cursor="")
         self._hide_graph_tooltip()
+
+    def _show_partner_badge_tooltip(
+        self, person_id: str, partner_id: str, union_type: str
+    ) -> None:
+        if (
+            self.hover_partner_badge != (person_id, partner_id, union_type)
+            or self.store is None
+        ):
+            return
+        partner = self.store.get_person(partner_id)
+        if partner is None:
+            return
+        self.hover_job = None
+        union_label = _union_type_names().get(union_type, t("Unspecified"))
+        details = [
+            union_label,
+            t("Click to jump to partner and open details."),
+        ]
+        self.graph_tooltip_heading.configure(text=self._display_name(partner))
+        self.graph_tooltip_details.configure(text="\n".join(details))
+        self.graph_tooltip.update_idletasks()
+        width = self.graph_tooltip.winfo_width()
+        height = self.graph_tooltip.winfo_height()
+        screen_width = self.winfo_screenwidth()
+        screen_height = self.winfo_screenheight()
+        pos_x = min(self.hover_pointer[0] + 16, screen_width - width - 8)
+        pos_y = min(self.hover_pointer[1] + 16, screen_height - height - 8)
+        self.graph_tooltip.geometry(f"+{max(0, pos_x)}+{max(0, pos_y)}")
+        self.graph_tooltip.deiconify()
+        self.graph_tooltip.lift()
 
     def _show_branch_tooltip(self, direction: str, person_id: str) -> None:
         if self.hover_branch_control != (direction, person_id):
@@ -5099,6 +5504,7 @@ class GenealogyApp(ctk.CTk):
         self.hover_person_id = None
         self.hover_family_id = None
         self.hover_branch_control = None
+        self.hover_partner_badge = None
         if (
             hasattr(self, "graph_tooltip")
             and self.graph_tooltip.winfo_exists()
@@ -5299,7 +5705,9 @@ class GenealogyApp(ctk.CTk):
             self.graph_show_side_branches = True
             self.side_branches_button.configure(text=t("Hide side branches"))
         self.depth_menu.set(t("Depth: All"))
-        self._draw_graph(on_drawn=lambda: self._center_graph_on(person_id))
+        self._draw_graph(
+            on_drawn=lambda: self._center_graph_on(person_id, animate=False)
+        )
 
     def _cancel_person_autosave(self) -> None:
         if self.person_autosave_job is not None:
@@ -5371,9 +5779,19 @@ class GenealogyApp(ctk.CTk):
             font=ctk.CTkFont(size=22, weight="bold"),
             anchor="w",
             justify="left",
-            wraplength=420,
+            wraplength=380,
         )
-        self.person_heading.grid(row=0, column=0, columnspan=2, sticky="ew")
+        self.person_heading.grid(row=0, column=0, sticky="ew")
+        locate_btn = ctk.CTkButton(
+            heading,
+            text="",
+            image=self._ui_icons["center_root_white"],
+            width=36,
+            height=32,
+            command=self._focus_selected_in_graph,
+        )
+        locate_btn.grid(row=0, column=1, padx=(8, 0), pady=0, sticky="e")
+        self._attach_button_tooltip(locate_btn, lambda: t("Show in graph"))
         heading.bind("<Configure>", self._resize_person_heading)
         root_text = (
             t("Root person") if person["id"] == self.store.root_id else t("Set as root")
@@ -5824,9 +6242,16 @@ class GenealogyApp(ctk.CTk):
         )
         window.bind("<Escape>", lambda _event: window.destroy())
 
+    def _focus_selected_in_graph(self) -> None:
+        if self.store is None or not self.selected_id:
+            return
+        if self.store.get_person(self.selected_id) is None:
+            return
+        self._show_person_in_graph(self.selected_id)
+
     def _resize_person_heading(self, event: tk.Event) -> None:
         if self.person_heading is not None:
-            self.person_heading.configure(wraplength=max(180, event.width - 16))
+            self.person_heading.configure(wraplength=max(140, event.width - 56))
 
     def _populate_person_editor(self, person: dict[str, Any]) -> None:
         self._cancel_person_autosave()

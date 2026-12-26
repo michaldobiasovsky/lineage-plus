@@ -7,25 +7,32 @@ from main import (
     GenealogyApp,
     PersonPicker,
     _blend_hex,
+    _branch_toggle_label,
     _bridge_arch_points,
     _bridge_radius,
+    _capsule_polygon_points,
     _decode_touchpad_scroll,
     _detect_auto_ui_scale,
     _disable_linux_scaling_minmax_lock,
+    _ease_out_cubic,
     _extract_tag_value,
     _format_window_title,
     _graph_font_sizes,
     _graph_line_width,
+    _interpolate_scroll_view,
     _lineage_stripe_width,
     _minimap_local_coords,
     _minimap_point_to_scroll,
     _minimap_transform,
     _minimap_viewport_rect,
+    _pan_animation_duration,
     _parse_xft_dpi,
+    _partner_badge_geometry,
     _person_context_menu_spec,
     _person_matches_search,
     _prepare_dialog_window,
     _prune_dead_scaling_callbacks,
+    _render_partner_badge_image,
     _resolve_canvas_font_family,
     _resolve_ui_scale,
     _scroll_pixels_from_wheel,
@@ -1020,6 +1027,132 @@ class UiScalingTests(unittest.TestCase):
             )
         )
         self.assertAlmostEqual(host_root.tk.scaling, 1.667, places=4)
+
+
+class SiblingCountAndPartnerBadgeTests(unittest.TestCase):
+    def test_branch_toggle_label_shows_count_on_sibling_expand(self):
+        self.assertEqual(_branch_toggle_label("siblings", "expand", 1), "+1")
+        self.assertEqual(_branch_toggle_label("siblings", "expand", 4), "+4")
+        self.assertEqual(_branch_toggle_label("siblings", "expand", 12), "+12")
+        self.assertEqual(_branch_toggle_label("siblings", "collapse", 4), "−")
+        self.assertEqual(_branch_toggle_label("ancestors", "expand", 3), "+")
+        self.assertEqual(_branch_toggle_label("ancestors", "collapse", 3), "−")
+        self.assertEqual(_branch_toggle_label("descendants", "expand", 2), "+")
+        self.assertEqual(_branch_toggle_label("descendants", "collapse", 2), "−")
+
+    def test_capsule_polygon_points_matches_expected_bounds(self):
+        pts = _capsule_polygon_points(100.0, 50.0, half_w=24.0, half_h=10.0, steps=8)
+        xs = pts[0::2]
+        ys = pts[1::2]
+        self.assertEqual(len(xs), len(ys))
+        self.assertAlmostEqual(min(xs), 76.0, places=5)
+        self.assertAlmostEqual(max(xs), 124.0, places=5)
+        self.assertAlmostEqual(min(ys), 40.0, places=5)
+        self.assertAlmostEqual(max(ys), 60.0, places=5)
+
+    def test_partner_badge_hit_detection_and_jump_to_partner(self):
+        class FakeCanvas:
+            def find_overlapping(self, *_args):
+                return (1, 2)
+
+            def gettags(self, item):
+                if item == 1:
+                    return ("graph-item", "person:p1")
+                if item == 2:
+                    return ("graph-item", "partner-badge", "partner_badge:0")
+                return ()
+
+        class FakeStore:
+            def get_person(self, pid):
+                return {"id": pid, "firstName": "Partner"} if pid == "p2" else None
+
+        calls: list[tuple[str, str | None]] = []
+        app = object.__new__(GenealogyApp)
+        app.graph_canvas = FakeCanvas()
+        app.graph_partner_badge_targets = {"0": ("p1", "p2", "marriage")}
+        app.store = FakeStore()
+        app._select_person = lambda pid: calls.append(("select", pid))
+        app._focus_person_editor = lambda: calls.append(("focus_editor", None))
+        app._show_person_in_graph = lambda pid: calls.append(("show_in_graph", pid))
+
+        self.assertEqual(app._graph_partner_badge_at(10.0, 20.0), ("p1", "p2", "marriage"))
+
+        app._jump_to_partner("p2")
+        self.assertEqual(
+            calls,
+            [
+                ("select", "p2"),
+                ("focus_editor", None),
+                ("show_in_graph", "p2"),
+            ],
+        )
+
+        # Missing partner ID is safely ignored.
+        calls.clear()
+        app._jump_to_partner("missing")
+        self.assertEqual(calls, [])
+
+        # Detail panel "Show in graph" button centers on selected person (and ignores missing).
+        app.selected_id = "p2"
+        app._focus_selected_in_graph()
+        self.assertEqual(calls, [("show_in_graph", "p2")])
+
+        calls.clear()
+        app.selected_id = "missing"
+        app._focus_selected_in_graph()
+        self.assertEqual(calls, [])
+
+    def test_partner_badges_stay_fully_inside_card_rectangle(self):
+        from graph_routing import CARD_WIDTH, MIN_CARD_HEIGHT
+
+        for scale in (0.45, 0.62, 1.0, 1.5, 2.0):
+            left, top = 100.0, 80.0
+            right = left + CARD_WIDTH * scale
+            bottom = top + MIN_CARD_HEIGHT * scale
+            center_y = (top + bottom) / 2.0
+            btn_radius = max(7.0, 10.5 * scale)
+            stripe_w = _lineage_stripe_width(scale)
+            for count in (1, 2, 4):
+                radius, _pad, centers = _partner_badge_geometry(
+                    left, top, right, stripe_w, count, scale
+                )
+                self.assertEqual(len(centers), count)
+                for cx, cy in centers:
+                    self.assertGreaterEqual(cx - radius, left + stripe_w)
+                    self.assertLessEqual(cx + radius, right)
+                    self.assertGreaterEqual(cy - radius, top)
+                    self.assertLessEqual(cy + radius, bottom)
+                    # Must stay clear above the right-edge descendants +/- toggle.
+                    self.assertLess(cy + radius, center_y - btn_radius)
+
+    def test_partner_badge_image_renders_crisply_at_all_sizes(self):
+        for union_type in ("marriage", "partnership", "unmarried", "biological", "unknown"):
+            for diameter in (17, 23, 34):
+                img = _render_partner_badge_image(union_type, diameter, dark=True)
+                self.assertEqual(img.size, (diameter, diameter))
+                self.assertEqual(img.mode, "RGBA")
+                # Center circle must have opaque pixels while corners stay transparent.
+                self.assertEqual(img.getpixel((0, 0))[3], 0)
+                self.assertGreater(img.getpixel((diameter // 2, diameter // 2))[3], 200)
+
+    def test_smooth_pan_animation_easing_and_duration(self):
+        self.assertEqual(_ease_out_cubic(0.0), 0.0)
+        self.assertEqual(_ease_out_cubic(1.0), 1.0)
+        # Cubic ease-out accelerates quickly and decelerates smoothly near 1.0.
+        self.assertGreater(_ease_out_cubic(0.5), 0.8)
+        self.assertEqual(
+            _interpolate_scroll_view((0.1, 0.2), (0.5, 0.8), 0.0), (0.1, 0.2)
+        )
+        self.assertEqual(
+            _interpolate_scroll_view((0.1, 0.2), (0.5, 0.8), 1.0), (0.5, 0.8)
+        )
+        mid_x, mid_y = _interpolate_scroll_view((0.0, 0.0), (1.0, 0.5), 0.5)
+        self.assertAlmostEqual(mid_x, 0.875, places=5)
+        self.assertAlmostEqual(mid_y, 0.4375, places=5)
+
+        self.assertAlmostEqual(_pan_animation_duration(50.0), 0.18, places=5)
+        self.assertAlmostEqual(_pan_animation_duration(5000.0), 0.38, places=5)
+        self.assertGreater(_pan_animation_duration(600.0), _pan_animation_duration(50.0))
 
 
 if __name__ == "__main__":

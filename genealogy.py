@@ -962,6 +962,58 @@ def compute_branch_controls(
     return controls
 
 
+_UNION_BADGE_PRIORITY = {
+    "marriage": 0,
+    "partnership": 1,
+    "unmarried": 2,
+    "biological": 3,
+    "unknown": 4,
+}
+
+
+def compute_partner_badges(
+    people: list[dict[str, Any]],
+    families: list[dict[str, Any]],
+) -> dict[str, list[tuple[str, str]]]:
+    """Return per-person partner badges: {person_id: [(partner_id, union_type), ...]}.
+
+    Includes every distinct two-partner union (excluding sibling groups) so cards
+    can display a clickable union pictogram for each partner even when that
+    partner is currently hidden in a collapsed or side branch.
+    """
+    valid_ids = {person["id"] for person in people}
+    per_person: dict[str, dict[str, str]] = {}
+    for family in families:
+        if family.get("kind") == "sibling_group":
+            continue
+        p1 = family.get("partner1Id")
+        p2 = family.get("partner2Id")
+        if (
+            not p1
+            or not p2
+            or p1 == p2
+            or p1 not in valid_ids
+            or p2 not in valid_ids
+        ):
+            continue
+        union_type = family.get("unionType")
+        if union_type not in UNION_TYPES:
+            union_type = "unknown"
+        for src, dst in ((p1, p2), (p2, p1)):
+            existing_map = per_person.setdefault(src, {})
+            prev = existing_map.get(dst)
+            if (
+                prev is None
+                or _UNION_BADGE_PRIORITY[union_type] < _UNION_BADGE_PRIORITY[prev]
+            ):
+                existing_map[dst] = union_type
+    return {
+        person_id: list(partners.items())
+        for person_id, partners in per_person.items()
+        if partners
+    }
+
+
 def resolve_graph_genders(
     people: list[dict[str, Any]],
     families: list[dict[str, Any]],

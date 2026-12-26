@@ -21,8 +21,8 @@ except ImportError:
 USING_CPP_ROUTING = _graph_routing_cpp is not None
 
 
-CARD_WIDTH = 270
-MIN_CARD_HEIGHT = 118
+CARD_WIDTH = 296
+MIN_CARD_HEIGHT = 140
 STEP_COST = 1
 BEND_COST = 2
 CROSSING_COST = 36
