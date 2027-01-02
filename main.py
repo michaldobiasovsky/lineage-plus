@@ -20,15 +20,19 @@ from file_support import (
     ensure_lineage_extension,
     load_appearance_mode,
     load_auto_check_updates,
+    load_detail_panel_width,
     load_language_preference,
+    load_people_panel_width,
     load_show_detail_panel,
     load_show_people_panel,
     load_ui_scale_preference,
     open_filetypes,
     record_recent_file,
     resolve_startup_file,
+    save_detail_panel_width,
     save_filetypes,
     save_language_preference,
+    save_people_panel_width,
     save_show_detail_panel,
     save_show_people_panel,
     save_ui_scale_preference,
@@ -43,14 +47,23 @@ from graph_cards import AvatarCache
 from i18n import app_title, get_language, set_language, t
 from ui_dialogs import AppDialogsMixin
 from ui_graph_helpers import (
+    DETAIL_PANEL_DEFAULT_WIDTH,
+    DETAIL_PANEL_MAX_WIDTH,
+    DETAIL_PANEL_MIN_WIDTH,
+    GRAPH_PANEL_MIN_WIDTH,
     MINIMAP_HEIGHT,
     MINIMAP_MARGIN,
     MINIMAP_PADDING,
     MINIMAP_WIDTH,
+    PEOPLE_PANEL_DEFAULT_WIDTH,
+    PEOPLE_PANEL_MAX_WIDTH,
+    PEOPLE_PANEL_MIN_WIDTH,
+    SASH_WIDTH,
     _branch_toggle_label,
     _bridge_arch_points,
     _bridge_radius,
     _capsule_polygon_points,
+    _clamp_panel_widths,
     _decode_touchpad_scroll,
     _ease_out_cubic,
     _extract_tag_value,
@@ -171,6 +184,19 @@ class GenealogyApp(
         self.people_panel: ctk.CTkFrame | None = None
         self.graph_panel: ctk.CTkFrame | None = None
         self.detail_panel: ctk.CTkFrame | None = None
+        self.left_sash: ctk.CTkFrame | None = None
+        self.right_sash: ctk.CTkFrame | None = None
+        self._left_sash_grip: ctk.CTkFrame | None = None
+        self._right_sash_grip: ctk.CTkFrame | None = None
+        self._sash_drag: tuple[str, int, int] | None = None
+        self._rendered_people_width = (
+            load_people_panel_width() or PEOPLE_PANEL_DEFAULT_WIDTH
+        )
+        self._rendered_detail_width = (
+            load_detail_panel_width() or DETAIL_PANEL_DEFAULT_WIDTH
+        )
+        self.people_panel_width = self._rendered_people_width
+        self.detail_panel_width = self._rendered_detail_width
         self.people_panel_visible = load_show_people_panel()
         self.detail_panel_visible = load_show_detail_panel()
         self.toggle_people_button: ctk.CTkButton | None = None
@@ -541,6 +567,11 @@ class GenealogyApp(
         self.people_panel = None
         self.graph_panel = None
         self.detail_panel = None
+        self.left_sash = None
+        self.right_sash = None
+        self._left_sash_grip = None
+        self._right_sash_grip = None
+        self._sash_drag = None
         self.toggle_people_button = None
         self.toggle_detail_button = None
         self.lineage_filter_button = None
@@ -1130,24 +1161,231 @@ class GenealogyApp(
         workspace = ctk.CTkFrame(self, fg_color="transparent")
         workspace.grid(row=1, column=0, padx=14, pady=(0, 14), sticky="nsew")
         self.workspace_frame = workspace
-        workspace.grid_columnconfigure(0, weight=2, minsize=180)
-        workspace.grid_columnconfigure(1, weight=7, minsize=320)
-        workspace.grid_columnconfigure(2, weight=4, minsize=300)
+        workspace.grid_columnconfigure(0, weight=0, minsize=0)
+        workspace.grid_columnconfigure(1, weight=0, minsize=0)
+        workspace.grid_columnconfigure(2, weight=1, minsize=0)
+        workspace.grid_columnconfigure(3, weight=0, minsize=0)
+        workspace.grid_columnconfigure(4, weight=0, minsize=0)
         workspace.grid_rowconfigure(0, weight=1)
+        workspace.bind("<Configure>", self._on_workspace_configure)
 
-        people_panel = ctk.CTkFrame(workspace, fg_color="transparent")
-        people_panel.grid(row=0, column=0, padx=(0, 8), sticky="nsew")
+        people_panel = ctk.CTkFrame(
+            workspace, fg_color="transparent", width=self.people_panel_width
+        )
+        people_panel.grid(row=0, column=0, sticky="nsew")
+        people_panel.grid_propagate(False)
+
+        left_sash, left_grip = self._create_panel_sash(workspace, "left")
+        left_sash.grid(row=0, column=1, sticky="ns")
+
         graph_panel = ctk.CTkFrame(workspace, fg_color="transparent")
-        graph_panel.grid(row=0, column=1, padx=8, sticky="nsew")
-        detail_panel = ctk.CTkFrame(workspace, fg_color="transparent")
-        detail_panel.grid(row=0, column=2, padx=(8, 0), sticky="nsew")
+        graph_panel.grid(row=0, column=2, sticky="nsew")
+
+        right_sash, right_grip = self._create_panel_sash(workspace, "right")
+        right_sash.grid(row=0, column=3, sticky="ns")
+
+        detail_panel = ctk.CTkFrame(
+            workspace, fg_color="transparent", width=self.detail_panel_width
+        )
+        detail_panel.grid(row=0, column=4, sticky="nsew")
+        detail_panel.grid_propagate(False)
+
         self.people_panel = people_panel
+        self.left_sash = left_sash
+        self._left_sash_grip = left_grip
         self.graph_panel = graph_panel
+        self.right_sash = right_sash
+        self._right_sash_grip = right_grip
         self.detail_panel = detail_panel
         self._build_people_tab(people_panel)
         self._build_graph_tab(graph_panel)
         self._build_detail_panel(detail_panel)
         self._apply_panel_visibility()
+
+    def _create_panel_sash(
+        self, parent: ctk.CTkFrame, side: str
+    ) -> tuple[ctk.CTkFrame, ctk.CTkFrame]:
+        sash = ctk.CTkFrame(
+            parent,
+            width=SASH_WIDTH,
+            fg_color="transparent",
+            cursor="sb_h_double_arrow",
+        )
+        sash.grid_propagate(False)
+        sash.grid_columnconfigure(0, weight=1)
+        sash.grid_rowconfigure(0, weight=1)
+        grip = ctk.CTkFrame(
+            sash,
+            width=3,
+            height=44,
+            corner_radius=2,
+            fg_color=("gray78", "gray30"),
+            cursor="sb_h_double_arrow",
+        )
+        grip.grid(row=0, column=0)
+
+        def set_highlight(active: bool) -> None:
+            if not grip.winfo_exists():
+                return
+            grip.configure(
+                fg_color=("#2b79c2", "#4c9ae8") if active else ("gray78", "gray30")
+            )
+
+        for widget in (sash, grip):
+            widget.bind(
+                "<Enter>", lambda _e: set_highlight(True), add="+"
+            )
+            widget.bind(
+                "<Leave>",
+                lambda _e: set_highlight(
+                    self._sash_drag is not None and self._sash_drag[0] == side
+                ),
+                add="+",
+            )
+            widget.bind(
+                "<ButtonPress-1>",
+                lambda event, s=side: self._start_sash_drag(s, event),
+                add="+",
+            )
+            widget.bind(
+                "<B1-Motion>",
+                lambda event, s=side: self._drag_sash(s, event),
+                add="+",
+            )
+            widget.bind(
+                "<ButtonRelease-1>",
+                lambda event, s=side: self._finish_sash_drag(s, event),
+                add="+",
+            )
+            widget.bind(
+                "<Double-Button-1>",
+                lambda _event, s=side: self._reset_sash_width(s),
+                add="+",
+            )
+        return sash, grip
+
+    def _workspace_logical_width(self, physical_width: int | None = None) -> int:
+        ws = self.workspace_frame
+        if ws is None or not ws.winfo_exists():
+            return 0
+        raw = physical_width if physical_width is not None else ws.winfo_width()
+        if raw <= 1:
+            return 0
+        return max(0, int(ws._reverse_widget_scaling(raw)))
+
+    def _set_sash_grip_active(self, side: str, active: bool) -> None:
+        grip = self._left_sash_grip if side == "left" else self._right_sash_grip
+        if grip is not None and grip.winfo_exists():
+            grip.configure(
+                fg_color=("#2b79c2", "#4c9ae8") if active else ("gray78", "gray30")
+            )
+
+    def _apply_panel_widths(
+        self,
+        *,
+        workspace_width: int | None = None,
+        active_side: str | None = None,
+    ) -> None:
+        if (
+            self.workspace_frame is None
+            or self.people_panel is None
+            or self.detail_panel is None
+            or not self.workspace_frame.winfo_exists()
+        ):
+            return
+        ws_w = (
+            workspace_width
+            if workspace_width is not None
+            else self._workspace_logical_width()
+        )
+        p_w, d_w = _clamp_panel_widths(
+            self.people_panel_width,
+            self.detail_panel_width,
+            ws_w,
+            people_visible=self.people_panel_visible,
+            detail_visible=self.detail_panel_visible,
+            active_side=active_side,
+        )
+        if active_side == "left":
+            self.people_panel_width = p_w
+        elif active_side == "right":
+            self.detail_panel_width = d_w
+        self._rendered_people_width = p_w
+        self._rendered_detail_width = d_w
+        if self.people_panel_visible and self.people_panel.winfo_exists():
+            self.people_panel.configure(width=p_w)
+        if self.detail_panel_visible and self.detail_panel.winfo_exists():
+            self.detail_panel.configure(width=d_w)
+
+    def _on_workspace_configure(self, event: tk.Event) -> None:
+        if self._sash_drag is not None:
+            return
+        ws_w = self._workspace_logical_width(event.width)
+        if ws_w > 0:
+            self._apply_panel_widths(workspace_width=ws_w)
+
+    def _start_sash_drag(self, side: str, event: tk.Event) -> str:
+        self._hide_button_tooltip()
+        self._hide_graph_tooltip()
+        start_w = (
+            self._rendered_people_width
+            if side == "left"
+            else self._rendered_detail_width
+        )
+        self._sash_drag = (side, int(event.x_root), int(start_w))
+        self._set_sash_grip_active(side, True)
+        return "break"
+
+    def _drag_sash(self, side: str, event: tk.Event) -> str:
+        if (
+            self._sash_drag is None
+            or self._sash_drag[0] != side
+            or self.workspace_frame is None
+            or not self.workspace_frame.winfo_exists()
+        ):
+            return "break"
+        _drag_side, start_x, start_w = self._sash_drag
+        delta_phys = float(event.x_root - start_x)
+        delta_logical = float(
+            self.workspace_frame._reverse_widget_scaling(delta_phys)
+        )
+        proposed = int(round(start_w + delta_logical if side == "left" else start_w - delta_logical))
+        if side == "left":
+            self.people_panel_width = proposed
+        else:
+            self.detail_panel_width = proposed
+        self._apply_panel_widths(active_side=side)
+        return "break"
+
+    def _finish_sash_drag(self, side: str, _event: tk.Event) -> str:
+        if self._sash_drag is None or self._sash_drag[0] != side:
+            return "break"
+        self._sash_drag = None
+        self._set_sash_grip_active(side, False)
+        if side == "left":
+            save_people_panel_width(self.people_panel_width)
+        else:
+            save_detail_panel_width(self.detail_panel_width)
+        self.after_idle(self._reflow_graph_toolbar)
+        self.after_idle(self._update_graph_minimap_viewport)
+        self.after_idle(self._on_detail_canvas_configure)
+        return "break"
+
+    def _reset_sash_width(self, side: str) -> str:
+        self._sash_drag = None
+        self._set_sash_grip_active(side, False)
+        if side == "left":
+            self.people_panel_width = PEOPLE_PANEL_DEFAULT_WIDTH
+            self._apply_panel_widths(active_side="left")
+            save_people_panel_width(self.people_panel_width)
+        else:
+            self.detail_panel_width = DETAIL_PANEL_DEFAULT_WIDTH
+            self._apply_panel_widths(active_side="right")
+            save_detail_panel_width(self.detail_panel_width)
+        self.after_idle(self._reflow_graph_toolbar)
+        self.after_idle(self._update_graph_minimap_viewport)
+        self.after_idle(self._on_detail_canvas_configure)
+        return "break"
 
     def _hide_button_tooltip(self, _event: tk.Event | None = None) -> None:
         if self._button_tooltip_job is not None:
@@ -1227,22 +1465,24 @@ class GenealogyApp(
         ):
             return
         if self.people_panel_visible:
-            self.workspace_frame.grid_columnconfigure(0, weight=2, minsize=180)
             self.people_panel.grid()
+            if self.left_sash is not None and self.left_sash.winfo_exists():
+                self.left_sash.grid()
         else:
             self.people_panel.grid_remove()
-            self.workspace_frame.grid_columnconfigure(0, weight=0, minsize=0)
+            if self.left_sash is not None and self.left_sash.winfo_exists():
+                self.left_sash.grid_remove()
 
         if self.detail_panel_visible:
-            self.workspace_frame.grid_columnconfigure(2, weight=4, minsize=300)
             self.detail_panel.grid()
+            if self.right_sash is not None and self.right_sash.winfo_exists():
+                self.right_sash.grid()
         else:
             self.detail_panel.grid_remove()
-            self.workspace_frame.grid_columnconfigure(2, weight=0, minsize=0)
+            if self.right_sash is not None and self.right_sash.winfo_exists():
+                self.right_sash.grid_remove()
 
-        left_pad = 8 if self.people_panel_visible else 0
-        right_pad = 8 if self.detail_panel_visible else 0
-        self.graph_panel.grid_configure(padx=(left_pad, right_pad))
+        self._apply_panel_widths()
 
         if (
             self.toggle_people_button is not None

@@ -227,6 +227,48 @@ def save_show_detail_panel(
     _save_config_dict(data, config_path)
 
 
+def load_people_panel_width(config_path: Path | None = None) -> int | None:
+    """Return the stored logical width of the left people sidebar, or None."""
+    data = _load_config_dict(config_path)
+    value = data.get("people_panel_width")
+    if isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0:
+        return int(round(value))
+    return None
+
+
+def save_people_panel_width(
+    width: int, config_path: Path | None = None
+) -> None:
+    """Persist the user's preferred logical width of the left people sidebar."""
+    cleaned = int(round(width))
+    if cleaned <= 0:
+        return
+    data = _load_config_dict(config_path)
+    data["people_panel_width"] = cleaned
+    _save_config_dict(data, config_path)
+
+
+def load_detail_panel_width(config_path: Path | None = None) -> int | None:
+    """Return the stored logical width of the right details sidebar, or None."""
+    data = _load_config_dict(config_path)
+    value = data.get("detail_panel_width")
+    if isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0:
+        return int(round(value))
+    return None
+
+
+def save_detail_panel_width(
+    width: int, config_path: Path | None = None
+) -> None:
+    """Persist the user's preferred logical width of the right details sidebar."""
+    cleaned = int(round(width))
+    if cleaned <= 0:
+        return
+    data = _load_config_dict(config_path)
+    data["detail_panel_width"] = cleaned
+    _save_config_dict(data, config_path)
+
+
 def load_appearance_mode(
     config_path: Path | None = None,
     *,

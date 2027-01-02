@@ -13,6 +13,92 @@ MINIMAP_HEIGHT = 140
 MINIMAP_PADDING = 8.0
 MINIMAP_MARGIN = 12.0
 
+PEOPLE_PANEL_DEFAULT_WIDTH = 260
+PEOPLE_PANEL_MIN_WIDTH = 180
+PEOPLE_PANEL_MAX_WIDTH = 480
+DETAIL_PANEL_DEFAULT_WIDTH = 390
+DETAIL_PANEL_MIN_WIDTH = 300
+DETAIL_PANEL_MAX_WIDTH = 640
+GRAPH_PANEL_MIN_WIDTH = 320
+SASH_WIDTH = 10
+
+
+def _clamp_panel_widths(
+    people_width: int,
+    detail_width: int,
+    workspace_width: int,
+    *,
+    people_visible: bool,
+    detail_visible: bool,
+    active_side: str | None = None,
+) -> tuple[int, int]:
+    """Clamp left/right panel logical widths to safe min/max bounds without crowding the graph."""
+    p = max(
+        PEOPLE_PANEL_MIN_WIDTH,
+        min(PEOPLE_PANEL_MAX_WIDTH, int(round(people_width))),
+    )
+    d = max(
+        DETAIL_PANEL_MIN_WIDTH,
+        min(DETAIL_PANEL_MAX_WIDTH, int(round(detail_width))),
+    )
+    if workspace_width <= 0:
+        return p, d
+
+    sash_total = (SASH_WIDTH if people_visible else 0) + (
+        SASH_WIDTH if detail_visible else 0
+    )
+    side_budget = max(0, int(workspace_width) - GRAPH_PANEL_MIN_WIDTH - sash_total)
+
+    if people_visible and not detail_visible:
+        p = max(
+            PEOPLE_PANEL_MIN_WIDTH,
+            min(p, max(PEOPLE_PANEL_MIN_WIDTH, side_budget)),
+        )
+        return p, d
+
+    if detail_visible and not people_visible:
+        d = max(
+            DETAIL_PANEL_MIN_WIDTH,
+            min(d, max(DETAIL_PANEL_MIN_WIDTH, side_budget)),
+        )
+        return p, d
+
+    if not people_visible and not detail_visible:
+        return p, d
+
+    if p + d <= side_budget:
+        return p, d
+
+    min_sum = PEOPLE_PANEL_MIN_WIDTH + DETAIL_PANEL_MIN_WIDTH
+    if side_budget <= min_sum:
+        return PEOPLE_PANEL_MIN_WIDTH, DETAIL_PANEL_MIN_WIDTH
+
+    if active_side == "left":
+        max_p = max(PEOPLE_PANEL_MIN_WIDTH, side_budget - d)
+        p = min(p, max_p)
+        if p + d > side_budget:
+            d = max(DETAIL_PANEL_MIN_WIDTH, side_budget - p)
+        return p, d
+
+    if active_side == "right":
+        max_d = max(DETAIL_PANEL_MIN_WIDTH, side_budget - p)
+        d = min(d, max_d)
+        if p + d > side_budget:
+            p = max(PEOPLE_PANEL_MIN_WIDTH, side_budget - d)
+        return p, d
+
+    # Window was narrowed: trim excess above minimum widths proportionally.
+    extra_budget = side_budget - min_sum
+    extra_p = p - PEOPLE_PANEL_MIN_WIDTH
+    extra_d = d - DETAIL_PANEL_MIN_WIDTH
+    total_extra = extra_p + extra_d
+    if total_extra > 0:
+        new_extra_p = int(round(extra_budget * (extra_p / total_extra)))
+        new_extra_d = extra_budget - new_extra_p
+        p = PEOPLE_PANEL_MIN_WIDTH + max(0, min(extra_p, new_extra_p))
+        d = DETAIL_PANEL_MIN_WIDTH + max(0, min(extra_d, new_extra_d))
+    return p, d
+
 
 def _graph_font_sizes(
     render_scale: float, display_scale: float = 1.0

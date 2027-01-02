@@ -4,6 +4,12 @@ from pathlib import Path
 
 import file_support
 from main import (
+    DETAIL_PANEL_MAX_WIDTH,
+    DETAIL_PANEL_MIN_WIDTH,
+    GRAPH_PANEL_MIN_WIDTH,
+    PEOPLE_PANEL_MAX_WIDTH,
+    PEOPLE_PANEL_MIN_WIDTH,
+    SASH_WIDTH,
     GenealogyApp,
     PersonPicker,
     _blend_hex,
@@ -11,6 +17,7 @@ from main import (
     _bridge_arch_points,
     _bridge_radius,
     _capsule_polygon_points,
+    _clamp_panel_widths,
     _decode_touchpad_scroll,
     _detect_auto_ui_scale,
     _disable_linux_scaling_minmax_lock,
@@ -1169,6 +1176,72 @@ class SiblingCountAndPartnerBadgeTests(unittest.TestCase):
         self.assertAlmostEqual(_pan_animation_duration(50.0), 0.18, places=5)
         self.assertAlmostEqual(_pan_animation_duration(5000.0), 0.38, places=5)
         self.assertGreater(_pan_animation_duration(600.0), _pan_animation_duration(50.0))
+
+    def test_resizable_panel_width_clamping_and_persistence(self):
+        # Static min/max bounds enforced on wide windows.
+        self.assertEqual(
+            _clamp_panel_widths(
+                50, 1000, 1800, people_visible=True, detail_visible=True
+            ),
+            (PEOPLE_PANEL_MIN_WIDTH, DETAIL_PANEL_MAX_WIDTH),
+        )
+        self.assertEqual(
+            _clamp_panel_widths(
+                900, 100, 1800, people_visible=True, detail_visible=True
+            ),
+            (PEOPLE_PANEL_MAX_WIDTH, DETAIL_PANEL_MIN_WIDTH),
+        )
+
+        # Dragging left sash respects center graph min width without shrinking right panel.
+        ws_w = 1000
+        p, d = _clamp_panel_widths(
+            480,
+            400,
+            ws_w,
+            people_visible=True,
+            detail_visible=True,
+            active_side="left",
+        )
+        self.assertEqual(d, 400)
+        self.assertEqual(p, ws_w - GRAPH_PANEL_MIN_WIDTH - 2 * SASH_WIDTH - d)
+        self.assertGreaterEqual(p, PEOPLE_PANEL_MIN_WIDTH)
+
+        # Dragging right sash respects center graph min width without shrinking left panel.
+        p, d = _clamp_panel_widths(
+            300,
+            600,
+            ws_w,
+            people_visible=True,
+            detail_visible=True,
+            active_side="right",
+        )
+        self.assertEqual(p, 300)
+        self.assertEqual(d, ws_w - GRAPH_PANEL_MIN_WIDTH - 2 * SASH_WIDTH - p)
+        self.assertGreaterEqual(d, DETAIL_PANEL_MIN_WIDTH)
+
+        # Window narrowing shrinks both panels proportionally while honoring minimums.
+        p, d = _clamp_panel_widths(
+            450, 550, 900, people_visible=True, detail_visible=True
+        )
+        self.assertGreaterEqual(p, PEOPLE_PANEL_MIN_WIDTH)
+        self.assertGreaterEqual(d, DETAIL_PANEL_MIN_WIDTH)
+        self.assertLessEqual(p + d + 2 * SASH_WIDTH + GRAPH_PANEL_MIN_WIDTH, 900)
+
+        # Hidden opposite panel frees space up to the panel's static max.
+        p, _d = _clamp_panel_widths(
+            480, 500, 900, people_visible=True, detail_visible=False
+        )
+        self.assertEqual(p, PEOPLE_PANEL_MAX_WIDTH)
+
+        # Preferences persist cleanly in config JSON.
+        with tempfile.TemporaryDirectory() as directory:
+            config = Path(directory) / "recent.json"
+            self.assertIsNone(file_support.load_people_panel_width(config))
+            self.assertIsNone(file_support.load_detail_panel_width(config))
+            file_support.save_people_panel_width(310, config)
+            file_support.save_detail_panel_width(470, config)
+            self.assertEqual(file_support.load_people_panel_width(config), 310)
+            self.assertEqual(file_support.load_detail_panel_width(config), 470)
 
 
 if __name__ == "__main__":
